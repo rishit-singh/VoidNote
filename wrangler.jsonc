@@ -226,7 +226,15 @@
         ],
       },
       "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
-      "secrets": { "required": ["SUPABASE_PUBLISHABLE_KEY", "RECORDING_CAPABILITY_SECRET"] },
+      "secrets": {
+        "required": [
+          "SUPABASE_PUBLISHABLE_KEY",
+          "RECORDING_CAPABILITY_SECRET",
+          "PYANNOTE_API_KEY",
+          "FIRECRAWL_API_KEY",
+          "LOGFIRE_TOKEN",
+        ],
+      },
       "vars": {
         "NEXT_OTEL_FETCH_DISABLED": "1",
         "LOGFIRE_ENVIRONMENT": "staging",

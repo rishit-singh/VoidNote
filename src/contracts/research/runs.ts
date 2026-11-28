@@ -2,6 +2,8 @@ import { z } from "zod";
 
 import type { Principal } from "../workspace";
 
+export const RESEARCH_MAIN_QUESTION_MAX_CHARACTERS = 2000;
+
 export const researchRunStatusSchema = z.enum([
   "queued",
   "running",
@@ -82,7 +84,7 @@ export const requestResearchRunSchema = z
   .object({
     workspaceId: z.uuid(),
     commandId: z.uuid(),
-    question: z.string().trim().min(3).max(2000),
+    question: z.string().trim().min(3).max(RESEARCH_MAIN_QUESTION_MAX_CHARACTERS),
     subquestions: z.array(z.string().trim().min(3).max(500)).max(5).default([]),
     noteId: z.uuid().nullable().optional(),
     personId: z.uuid().nullable().optional(),

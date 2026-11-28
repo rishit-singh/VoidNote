@@ -1,6 +1,10 @@
 import { z } from "zod";
 
-import { type ResearchRunFinding, researchRunFindingSchema } from "./runs";
+import {
+  RESEARCH_MAIN_QUESTION_MAX_CHARACTERS,
+  type ResearchRunFinding,
+  researchRunFindingSchema,
+} from "./runs";
 
 export const researchAgentScopeSchema = z
   .object({
@@ -8,13 +12,14 @@ export const researchAgentScopeSchema = z
     workspaceId: z.uuid(),
     actorId: z.uuid(),
     operationId: z.string().min(1).max(200),
-    question: z.string().min(1).max(2000),
+    question: z.string().min(1).max(RESEARCH_MAIN_QUESTION_MAX_CHARACTERS),
     questions: z
       .array(
         z
           .object({
             id: z.uuid(),
-            question: z.string().min(1).max(500),
+            // Persisted questions include the accepted main question as well as subquestions.
+            question: z.string().min(1).max(RESEARCH_MAIN_QUESTION_MAX_CHARACTERS),
           })
           .strict(),
       )

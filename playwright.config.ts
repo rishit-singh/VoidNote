@@ -22,7 +22,8 @@ export default defineConfig({
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
     // build:worker must run first; this serves its output through workerd.
-    command: "bun run preview:worker --env production --ip 127.0.0.1 --port 8788",
+    command:
+      "bun x wrangler dev --config wrangler.jsonc --env production --local --ip 127.0.0.1 --port 8788",
     url: baseURL,
     // A dev server on this port must never stand in for the Worker preview.
     reuseExistingServer: false,

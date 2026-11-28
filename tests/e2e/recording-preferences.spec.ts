@@ -257,7 +257,7 @@ test("live speech stays a scoped preview while titles autosave and audio keeps i
   expect(started?.noteId).toBe(note.id);
 
   await emitSpeech(page, "First provisional words");
-  const transcript = page.getByRole("region", { name: "Transcript", exact: true });
+  const transcript = page.getByRole("region", { name: "Transcript content", exact: true });
   await expect(transcript.getByText("Live preview", { exact: true })).toBeVisible();
   await expect(transcript.getByText("First provisional words", { exact: true })).toBeVisible();
   let releaseSave!: () => void;

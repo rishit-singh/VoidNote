@@ -270,9 +270,9 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
           }
         >
           {recoveryError && (
-            <Alert variant="notice">
-              <AlertDescription>
-                {recoveryError}
+            <Alert variant="notice" className="min-[761px]:pr-40">
+              <AlertDescription className="flex flex-col items-start gap-2">
+                <span>{recoveryError}</span>
                 {recoveryHydration === "error" && (
                   <Button variant="link" onClick={() => void retryRecovery()}>
                     Retry recovery

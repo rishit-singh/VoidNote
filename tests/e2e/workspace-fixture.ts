@@ -11,6 +11,7 @@ import { assistantOutputScopeSchema, assistantScopeSchema } from "../../src/cont
 import { contactDetailsSchema } from "../../src/contracts/contacts";
 import { conversationSummaryScopeSchema } from "../../src/contracts/conversation-summaries";
 import { recordingOverviewSchema } from "../../src/contracts/recording-processing";
+import { researchRunListInputSchema } from "../../src/contracts/research/runs";
 import { personAppearancesSchema } from "../../src/contracts/transcript-corrections";
 import { toPersonListItem } from "../../src/contracts/people";
 import { selfProfileGetSchema } from "../../src/contracts/self-profile";
@@ -317,6 +318,14 @@ export class WorkspaceFixture {
       return;
     }
     this.requests.push(`${method} ${path}${url.search}`);
+    if (method === "GET" && path === "/api/researchRuns.list") {
+      const input = researchRunListInputSchema
+        .extend({ workspaceId: z.uuid() })
+        .parse(JSON.parse(url.searchParams.get("input") ?? "null"));
+      if (input.workspaceId !== this.session?.workspace.id) return block();
+      await route.fulfill({ json: { result: { data: [] } } });
+      return;
+    }
     if (method === "GET" && path === "/api/selfProfile.get") {
       const input = selfProfileGetSchema.parse(JSON.parse(url.searchParams.get("input") ?? "null"));
       if (input.workspaceId !== this.session?.workspace.id) return block();

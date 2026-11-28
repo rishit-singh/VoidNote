@@ -338,7 +338,14 @@ void test(
     await worker.request("/start");
     await worker.modelStarted;
     worker.send({ content: "Provisional answer" });
-    assert.deepEqual(await output.next(), { type: "snapshot", turnId, text: "Provisional answer" });
+    let snapshot = await output.next();
+    // Native submission may expose its initial empty text before the first delta.
+    // The output protocol emits changed snapshots, so only one empty frame is valid.
+    if (snapshot?.type === "snapshot" && snapshot.text === "") {
+      assert.deepEqual(snapshot, { type: "snapshot", turnId, text: "" });
+      snapshot = await output.next();
+    }
+    assert.deepEqual(snapshot, { type: "snapshot", turnId, text: "Provisional answer" });
     worker.finish();
     await worker.published;
     assert.deepEqual(await output.next(), { type: "terminal", turnId, status: "failed" });

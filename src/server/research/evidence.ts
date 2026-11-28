@@ -10,7 +10,7 @@ import { publishResearchAgentReport } from "../../db/research/agent-publication"
 import { createResearchRunsRepository } from "../../db/research/runs";
 import { createServiceBudgetRepository } from "../../db/service-budgets";
 import { executionTrace } from "../../telemetry/execution";
-import { scrape } from "../../ai/research/firecrawl/index";
+import { scrape, type FirecrawlScrapeFailure } from "../../ai/research/firecrawl/index";
 import {
   createResearchAgentTools,
   type ResearchAgentToolOperationId,
@@ -42,6 +42,55 @@ type FirecrawlSearchUsage = {
   creditsUsed: number;
   operationId: string;
 };
+
+type RetrievalDiagnostic =
+  | "source_limit_reached"
+  | "source_out_of_scope"
+  | "provider_credential_missing"
+  | "provider_budget_missing"
+  | "reservation_existing"
+  | "reservation_settled"
+  | "reservation_error"
+  | "adapter_exception"
+  | "source_persistence_error";
+
+type SafeErrorName =
+  | "AbortError"
+  | "Error"
+  | "NetworkError"
+  | "RangeError"
+  | "ReferenceError"
+  | "SyntaxError"
+  | "TimeoutError"
+  | "TypeError"
+  | "Other";
+
+const SAFE_ERROR_NAMES = new Set<SafeErrorName>([
+  "AbortError",
+  "Error",
+  "NetworkError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "TimeoutError",
+  "TypeError",
+]);
+
+function safeErrorName(error: unknown): SafeErrorName {
+  if (!(error instanceof Error)) {
+    return "Other";
+  }
+
+  try {
+    const name: unknown = error.name;
+
+    return typeof name === "string" && SAFE_ERROR_NAMES.has(name as SafeErrorName)
+      ? (name as SafeErrorName)
+      : "Other";
+  } catch {
+    return "Other";
+  }
+}
 
 type SnapshotSource = ResearchSource & {
   title?: string;
@@ -583,7 +632,13 @@ export function createResearchAgentEvidenceTools(
           | {
               failure: "blocked" | "not-found" | "temporal-ineligible" | "unavailable";
             }
-        ) & { usage?: FirecrawlSearchUsage; providerRequestId?: string }
+        ) & {
+          usage?: FirecrawlSearchUsage;
+          providerRequestId?: string;
+          adapterFailure?: FirecrawlScrapeFailure;
+          diagnostic?: RetrievalDiagnostic;
+          errorName?: SafeErrorName;
+        }
       >(
         "retrieve_source",
         { url: input.url },
@@ -605,18 +660,39 @@ export function createResearchAgentEvidenceTools(
             work.sources.reduce((total, source) => total + sourceByteLength(source), 0) >=
               sourceSnapshotLimit
           ) {
-            return { failure: "unavailable" as const };
+            return {
+              failure: "unavailable" as const,
+              diagnostic: "source_limit_reached" as const,
+            };
           }
 
           await assertActive();
           let source: ResearchSource;
-          let receipt: { usage?: FirecrawlSearchUsage; providerRequestId?: string } = {};
+          let receipt: {
+            usage?: FirecrawlSearchUsage;
+            providerRequestId?: string;
+            adapterFailure?: FirecrawlScrapeFailure;
+            errorName?: SafeErrorName;
+          } = {};
+          let diagnostic: RetrievalDiagnostic = "adapter_exception";
 
           try {
             if (policy.executionVersion === "research-workflow-v3") {
-              if (!env.FIRECRAWL_API_KEY || !policy.serviceBudgetId) {
-                return { failure: "unavailable" as const };
+              if (!env.FIRECRAWL_API_KEY) {
+                return {
+                  failure: "unavailable" as const,
+                  diagnostic: "provider_credential_missing" as const,
+                };
               }
+
+              if (!policy.serviceBudgetId) {
+                return {
+                  failure: "unavailable" as const,
+                  diagnostic: "provider_budget_missing" as const,
+                };
+              }
+
+              diagnostic = "reservation_error";
               const reservation = await withResearchRunDatabase(env, (db) =>
                 createServiceBudgetRepository(db).reserve({
                   workspaceId: currentScope.workspaceId,
@@ -626,17 +702,45 @@ export function createResearchAgentEvidenceTools(
                   maximumUnits: policy.scrapeUnitBound,
                 }),
               );
+
               if (reservation.status !== "created") {
-                return { failure: "unavailable" as const };
+                return {
+                  failure: "unavailable" as const,
+                  diagnostic:
+                    reservation.status === "settled"
+                      ? "reservation_settled"
+                      : "reservation_existing",
+                };
               }
-              const fetched = await scrape({
-                url: input.url,
-                apiKey: env.FIRECRAWL_API_KEY,
-                signal: AbortSignal.timeout(policy.sourceTimeoutMs),
-                timeoutMs: policy.sourceTimeoutMs,
-                maxResponseBytes: policy.maxResponseBytes,
-                maxSourceBytes: policy.maxSourceBytes,
-              });
+
+              diagnostic = "adapter_exception";
+              const traced = await executionTrace(
+                env,
+                {
+                  workspaceId: currentScope.workspaceId,
+                  runId: currentScope.runId,
+                  actorId: currentScope.actorId,
+                },
+                "research.agent.scrape",
+                async () => {
+                  const result = await scrape({
+                    url: input.url,
+                    apiKey: env.FIRECRAWL_API_KEY!,
+                    signal: AbortSignal.timeout(policy.sourceTimeoutMs),
+                    timeoutMs: policy.sourceTimeoutMs,
+                    maxResponseBytes: policy.maxResponseBytes,
+                    maxSourceBytes: policy.maxSourceBytes,
+                  });
+
+                  return {
+                    status: result.ok ? ("completed" as const) : ("failed" as const),
+                    result,
+                  };
+                },
+                { stage: "retrieve", policyVersion: "research-workflow-v3" },
+              );
+              const fetched = traced.result;
+
               receipt = {
                 ...(fetched.providerRequestId
                   ? { providerRequestId: fetched.providerRequestId }
@@ -651,11 +755,18 @@ export function createResearchAgentEvidenceTools(
                       },
                     }),
               };
+
               if (!fetched.ok) {
-                return { failure: "unavailable" as const, ...receipt };
+                return {
+                  failure: "unavailable" as const,
+                  adapterFailure: fetched.failure,
+                  ...receipt,
+                };
               }
+
               source = fetched.source;
             } else {
+              diagnostic = "adapter_exception";
               source = await executionTrace(
                 env,
                 {
@@ -673,12 +784,21 @@ export function createResearchAgentEvidenceTools(
                 { stage: "retrieve", policyVersion: "research-agent-v2" },
               );
             }
-          } catch {
-            return { failure: "unavailable" as const, ...receipt };
+          } catch (error) {
+            return {
+              failure: "unavailable" as const,
+              diagnostic,
+              errorName: safeErrorName(error),
+              ...receipt,
+            };
           }
 
           if (!sourceIsInScope(currentScope, source)) {
-            return { failure: "blocked" as const, ...receipt };
+            return {
+              failure: "blocked" as const,
+              diagnostic: "source_out_of_scope" as const,
+              ...receipt,
+            };
           }
 
           if (researchAgentTemporalEligibility(source, currentScope) !== "eligible") {
@@ -686,6 +806,7 @@ export function createResearchAgentEvidenceTools(
           }
 
           try {
+            diagnostic = "source_persistence_error";
             const savedSourceId = await saveRunSource(source, "retrieved");
 
             if (!savedSourceId) {
@@ -693,8 +814,13 @@ export function createResearchAgentEvidenceTools(
             }
 
             return { sourceId: savedSourceId, ...receipt };
-          } catch {
-            return { failure: "unavailable" as const, ...receipt };
+          } catch (error) {
+            return {
+              failure: "unavailable" as const,
+              diagnostic: "source_persistence_error" as const,
+              errorName: safeErrorName(error),
+              ...receipt,
+            };
           }
         },
         { usage: (completed) => completed.usage },

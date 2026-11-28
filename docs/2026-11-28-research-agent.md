@@ -2,10 +2,12 @@
 
 ## Current status
 
-### V3 implementation in progress
+### V3 deployed to staging; useful-answer acceptance blocked
 
 The newly approved orchestration supersedes the V2-only design below for new
-runs. This V3 candidate is local and has not been deployed.
+runs. Commit `6566c0de48676c19cb46a8a7011f9f67e6f8e5b6` passed CI
+`46183817721` and was deployed to isolated staging as Worker version
+`fbdbb3bd-ef31-40ca-92b1-a4bd16e74a32`. Production promotion remains unapproved.
 
 ```text
 accepted Postgres run → ThinkWorkflow → Think investigation with batched tools
@@ -45,7 +47,26 @@ and hosted acceptance remain separate gates.
 The broader DB suite exposed a Workers SDK eager-import regression and a
 clock-dependent activity fixture. Both affected suites passed after fixing the
 import boundary and making the fixture explicitly due. Deployment and hosted
-acceptance remain in progress.
+acceptance remain distinct gates.
+
+Hosted V3 evidence (November 28):
+
+- Real magic-link authentication accepted run `19a566d2-0e95-5558-81ea-91f9483a54e5`.
+  It published an honest **insufficient-evidence** report, which survived reload
+  unchanged. This fails the required useful NASA comparison acceptance.
+- All 11 source retrieval operations returned `unavailable`; each had a
+  Firecrawl reservation, but the stored results omitted the underlying failure.
+  No source snapshots were obtained. Diagnostics are being added before another
+  full paid acceptance run.
+- Local, budget-reserved calls using the application scrape adapter retrieved the
+  Curiosity page with both 60-second and the exact 10-second staging timeout.
+  These are provider diagnostics, not proof of hosted Worker retrieval.
+- All ten research inference receipts settled ($0.016889 for this run).
+  Cumulative assistant/research settled inference is $0.183285 with no inference
+  holds. Ordinary scrape reservations remain held because actual usage is unknown.
+- Logfire received staging research model-usage spans. Discovery, evidence reuse,
+  cancellation/recovery, activity delivery, citations and useful-answer acceptance
+  remain outstanding.
 
 ### Previously deployed V2 evidence
 

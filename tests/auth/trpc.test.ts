@@ -279,6 +279,9 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
       if (name === "@/db/assistant") {
         return { createAssistantRepository: unexpectedRuntimeService };
       }
+      if (name === "@/db/research") {
+        return { readSummaryResearchStatus: unexpectedRuntimeService };
+      }
       if (name === "@/db/activity") {
         return {
           createActivityRepository: () => ({

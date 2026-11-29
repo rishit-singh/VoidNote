@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import type { Principal } from "../workspace";
-import { researchFactRequestSchema } from "./index";
+import { researchFactRequestSchema } from "./index.ts";
 
 export const researchSummaryOriginSchema = z
   .object({

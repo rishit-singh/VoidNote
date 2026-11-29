@@ -185,18 +185,18 @@ export function NoteEditor({
   return (
     <section
       className={cn(
-        "vn-content-enter mx-auto flex min-h-0 min-w-0 w-full max-w-[960px] flex-1 flex-col overflow-hidden px-14 pb-6 [@media(max-width:760px)]:px-6 [@media(max-width:760px)]:pb-4 [@media(max-height:600px)]:!py-3 [@media(max-height:480px)]:!py-1 [@media(max-height:480px)]:overflow-y-auto [@media(max-height:480px)]:overscroll-contain",
+        "vn-content-enter mx-auto flex min-h-0 min-w-0 w-full max-w-[960px] flex-1 flex-col overflow-hidden px-14 pb-6 [@media(max-width:760px)]:px-6 [@media(max-width:760px)]:pb-4 [@media(max-height:600px)]:!py-3 [@media(max-height:480px)]:!py-1",
         assistantOpen && wideLayout && "max-w-none px-8",
       )}
       aria-labelledby="note-editor-title"
     >
       <Tabs
         defaultValue="transcript"
-        className="flex min-h-0 min-w-0 flex-1 flex-col gap-5 [@media(max-height:600px)]:gap-3 [@media(max-height:480px)]:min-h-48 [@media(max-height:480px)]:shrink-0"
+        className="flex min-h-0 min-w-0 flex-1 flex-col gap-5 [@media(max-height:600px)]:gap-3 [@media(max-height:480px)]:!gap-1"
       >
         <div
           data-note-header
-          className="flex shrink-0 flex-col gap-5 bg-vn-page pt-8 [@media(max-width:760px)]:gap-4 [@media(max-width:760px)]:pt-4 [@media(max-height:600px)]:!gap-3 [@media(max-height:600px)]:!pt-0 [@media(max-height:480px)]:!gap-1"
+          className="flex shrink-0 flex-col gap-5 bg-vn-page pt-8 [@media(max-width:760px)]:gap-4 [@media(max-width:760px)]:pt-4 [@media(max-height:600px)]:!gap-3 [@media(max-height:600px)]:!pt-0 [@media(max-height:480px)]:!gap-1 [@media(max-height:480px)]:grid [@media(max-height:480px)]:grid-cols-[auto_minmax(0,1fr)] [@media(max-height:480px)]:items-center"
         >
           <Link
             href="/"
@@ -205,7 +205,7 @@ export function NoteEditor({
           >
             ← Notes
           </Link>
-          <div className="flex shrink-0 items-start justify-between gap-5 [@media(min-width:761px)]:pr-32">
+          <div className="flex min-w-0 shrink-0 items-start justify-between gap-5 [@media(min-width:761px)]:pr-32 [@media(max-height:480px)]:col-start-2">
             <div className="flex min-w-0 flex-1 flex-col gap-2">
               <h1 id="note-editor-title" className="sr-only">
                 {note.title || "Untitled note"}
@@ -242,8 +242,12 @@ export function NoteEditor({
               <NoteActions noteId={note.id} />
             </div>
           </div>
-          <div className="flex shrink-0 items-center justify-between gap-4 border-b border-vn-stroke">
-            <TabsList variant="line" aria-label="Note content" className="border-b-0">
+          <div className="flex shrink-0 items-center justify-between gap-4 border-b border-vn-stroke [@media(max-height:480px)]:col-span-2">
+            <TabsList
+              variant="line"
+              aria-label="Note content"
+              className="border-b-0 [@media(max-height:480px)]:h-8 [@media(max-height:480px)]:[&>button]:h-8"
+            >
               <TabsTrigger variant="line" value="transcript">
                 Transcript
               </TabsTrigger>

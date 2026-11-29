@@ -3,6 +3,7 @@ import { expect, test } from "./workspace-fixture";
 for (const viewport of [
   { width: 1440, height: 900 },
   { width: 390, height: 844 },
+  { width: 320, height: 640 },
   { width: 820, height: 900 },
 ]) {
   test(`workspace navigation and new note at ${viewport.width}px`, async ({ page, workspace }) => {
@@ -20,6 +21,17 @@ for (const viewport of [
     expect(response?.status()).toBe(200);
     await expect(page).toHaveTitle("VoidNote");
     await expect(page.getByRole("list", { name: "Notes", exact: true })).toBeVisible();
+    if (viewport.width <= 760) {
+      const activity = page.getByRole("button", { name: /^Activity/ });
+      await expect(activity).toBeInViewport({ ratio: 1 });
+      const activityBox = await activity.boundingBox();
+      const navigation = page.getByRole("navigation", { name: "Mobile workspace navigation" });
+      for (const link of await navigation.getByRole("link").all()) {
+        await expect(link).toBeInViewport({ ratio: 1 });
+        const bounds = await link.boundingBox();
+        expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(activityBox!.x);
+      }
+    }
     await page.screenshot({ path: test.info().outputPath("home.png"), fullPage: true });
     await expect(page.getByRole("button", { name: "New note", exact: true })).toHaveCount(1);
     await page.getByRole("button", { name: "New note", exact: true }).click();
@@ -46,7 +58,7 @@ for (const viewport of [
     await expect(page.getByLabel("Display name", { exact: true })).toHaveValue("Alex Rivera");
     expect(
       (await page.getByLabel("Description", { exact: true }).boundingBox())?.width,
-    ).toBeGreaterThan(300);
+    ).toBeGreaterThan(Math.min(300, viewport.width - 80));
     await page.screenshot({ path: test.info().outputPath("profile.png"), fullPage: true });
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
@@ -54,9 +66,9 @@ for (const viewport of [
   });
 }
 
-for (const width of [760, 761]) {
+for (const width of [760, 761, 1100, 1101]) {
   for (const routeType of ["note", "profiles", "profile", "settings"] as const) {
-    test(`${routeType} route Back link is mobile-only at ${width}px`, async ({
+    test(`${routeType} route Back link follows its navigation breakpoint at ${width}px`, async ({
       page,
       workspace,
     }) => {
@@ -76,9 +88,10 @@ for (const width of [760, 761]) {
       await page.goto(route.path);
       if (route.ready) await expect(page.getByLabel(route.ready, { exact: true })).toBeVisible();
       else await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
-      const back = page
-        .getByRole("main")
-        .getByRole("link", { name: /Back to/, includeHidden: true });
+      const back = page.getByRole("main").getByRole("link", {
+        name: /Back to/,
+        includeHidden: true,
+      });
       await expect(back).toHaveCount(1);
       await expect(back).toHaveAttribute("href", route.destination);
       if (width <= 760) {

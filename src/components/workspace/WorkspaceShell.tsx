@@ -276,7 +276,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
                     : "Notes"
           }
         >
-          <div className="max-h-[20dvh] shrink-0 overflow-y-auto">
+          <div className="max-h-[20dvh] shrink-0 overflow-y-auto [@media(min-width:761px)]:pr-48">
             {recoveryError && (
               <Alert variant="notice">
                 <AlertDescription>
@@ -307,6 +307,8 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
             )}
           </div>
           <div
+            role={selectedSection === "/my-profile" ? "region" : undefined}
+            aria-label={selectedSection === "/my-profile" ? "My profile content" : undefined}
             className={cn(
               "flex min-h-0 min-w-0 flex-1 flex-col",
               selectedSection === "/my-profile"
@@ -319,7 +321,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
           <RecordingDock {...(noteId ? { noteId } : {})} />
         </main>
         <nav
-          className="hidden min-h-[calc(56px+env(safe-area-inset-bottom))] shrink-0 items-center justify-around border-t border-vn-stroke bg-vn-sidebar px-3.5 pb-[env(safe-area-inset-bottom)] pt-1 [@media(max-width:760px)]:flex"
+          className="hidden min-h-[calc(56px+env(safe-area-inset-bottom))] shrink-0 items-center justify-around border-t border-vn-stroke bg-vn-sidebar pl-3.5 pr-16 pb-[env(safe-area-inset-bottom)] pt-1 [@media(max-width:760px)]:flex"
           aria-label="Mobile workspace navigation"
         >
           {navigation.map(({ href, label, icon: Icon }) => (
@@ -327,7 +329,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
               key={href}
               href={href}
               className={cn(
-                "flex min-h-11 min-w-16 flex-col items-center justify-center gap-0.5 text-[10px] text-vn-muted",
+                "flex min-h-11 min-w-12 flex-1 flex-col items-center justify-center gap-0.5 text-[10px] text-vn-muted",
                 selectedSection === href && "text-vn-text",
               )}
               aria-current={selectedSection === href ? "page" : undefined}
@@ -339,7 +341,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
           <Link
             href={selfProfileHref}
             aria-current={selectedSection === "/my-profile" ? "page" : undefined}
-            className="flex min-h-11 min-w-16 flex-col items-center justify-center gap-0.5 text-[10px] text-vn-muted"
+            className="flex min-h-11 min-w-12 flex-1 flex-col items-center justify-center gap-0.5 text-[10px] text-vn-muted"
           >
             <PersonIcon className="size-[17px]" aria-hidden="true" />
             <span>My profile</span>

@@ -23,7 +23,6 @@ import { WorkspaceError } from "@/contracts/workspace";
 import { createAssistantRepository } from "@/db/assistant";
 import { withDatabase } from "@/db/client";
 import { createConversationSummaryRepository } from "@/db/conversation-summaries";
-import { createInferenceRepository } from "@/db/inference";
 import {
   assistantPolicy,
   createAssistantOutputLease,
@@ -65,30 +64,13 @@ export const assistantRouter = router({
         if (!policy) {
           return {
             enabled: false,
-            reason: "Assistant inference needs a configured model and approved allowance.",
+            reason: "Assistant inference needs an enabled, configured model.",
           };
         }
 
-        const ledger = createInferenceRepository(db);
-
-        const allowance = await ledger.getBudgetAvailability({
-          workspaceId: input.workspaceId,
-          budgetId: policy.budgetId,
-        });
-
-        const rate = await ledger.getRate(policy.rateVersionId);
-
-        const enabled = Boolean(
-          allowance?.approved &&
-          allowance.availableMicroUsd > 0 &&
-          allowance.rateVersionId === policy.rateVersionId &&
-          rate?.provider === "workers-ai" &&
-          rate.model === policy.model,
-        );
-
         return {
-          enabled,
-          reason: enabled ? null : "Assistant allowance is unavailable or exhausted.",
+          enabled: true,
+          reason: null,
         };
       });
     }),

@@ -32,10 +32,6 @@ export function readConnectorPolicy(env: ConnectorEnvironment): ConnectorPolicy 
     apiKey: env.COMPOSIO_API_KEY,
     slackAuthConfigId: env.COMPOSIO_SLACK_AUTH_CONFIG_ID,
     slackToolVersion: env.COMPOSIO_SLACK_TOOL_VERSION,
-    serviceBudgetId: env.COMPOSIO_SERVICE_BUDGET_ID,
-    operationUnitBound: env.COMPOSIO_OPERATION_UNIT_BOUND
-      ? Number(env.COMPOSIO_OPERATION_UNIT_BOUND)
-      : undefined,
   });
 
   if (!result.success) {
@@ -50,8 +46,6 @@ export function isConnectorAvailable(policy: ConnectorPolicy): boolean {
     policy.enabled &&
     Boolean(policy.apiKey) &&
     Boolean(policy.slackAuthConfigId) &&
-    Boolean(policy.slackToolVersion && policy.slackToolVersion !== "latest") &&
-    Boolean(policy.serviceBudgetId) &&
-    Boolean(policy.operationUnitBound)
+    Boolean(policy.slackToolVersion && policy.slackToolVersion !== "latest")
   );
 }

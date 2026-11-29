@@ -79,10 +79,6 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
 
   protected observeSummaryAIBinding(binding: Ai): Ai {
     return observeSummaryUsage(requestInferenceStreamUsage(binding), async (usage) => {
-      if (!this.#scope().policy.budgetId) {
-        return;
-      }
-
       // Persist only authoritative raw provider counts. The observer finalizes
       // streams before SDK completion; recovery never needs response content.
       this.setState({
@@ -132,9 +128,7 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
           transformParams: async ({ params }) => {
             // Runs after Think adds the final-answer instruction/schema and the
             // SDK filters tools. Count the actual request, not just the transcript.
-            await this.#reserveInference(
-              scope.policy.budgetAccounting ? summaryInputTokenBound(params) : undefined,
-            );
+            await this.#reserveInference(summaryInputTokenBound(params));
 
             return params;
           },
@@ -153,7 +147,7 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     };
   }
 
-  async #reserveInference(inputTokenBound?: number): Promise<void> {
+  async #reserveInference(inputTokenBound: number): Promise<void> {
     const scope = this.#scope();
     if (
       this.state.inferenceStarted ||
@@ -181,13 +175,13 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
         "blocked",
         error instanceof WorkspaceError
           ? error.message
-          : "Summary inference allowance is unavailable or already reserved. No new model request was sent.",
+          : "Summary inference could not be claimed. No new model request was sent.",
       );
       throw error;
     }
 
     if (this.state.cancelled) {
-      throw new Error("Summary execution was cancelled after reserving its allowance.");
+      throw new Error("Summary execution was cancelled after claiming its inference request.");
     }
 
     // Commit before returning control to the SDK/provider. Even an unexpected

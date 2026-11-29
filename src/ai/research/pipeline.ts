@@ -6,7 +6,7 @@ import type {
   ResearchExecutionKey,
   ResearchExecutionStore,
   ResearchExtractionProvider,
-  ResearchServiceBudgetPort,
+  ResearchServiceUsagePort,
   SourceResearchProvider,
 } from "./ports";
 
@@ -14,7 +14,7 @@ export type ResearchPipelinePorts = {
   store: ResearchExecutionStore;
   sources: SourceResearchProvider;
   discovery?: ResearchDiscoveryProvider | undefined;
-  serviceBudget?: ResearchServiceBudgetPort | undefined;
+  serviceUsage?: ResearchServiceUsagePort | undefined;
   extraction: ResearchExtractionProvider;
   admission: ResearchAdmissionPort;
   enabled: () => boolean;
@@ -118,11 +118,11 @@ export async function runResearchItem(
 
     if (execution.discovery.state === "completed") {
       if (execution.discovery.creditsUsed !== null && !execution.discovery.settled) {
-        if (!ports.serviceBudget) {
-          throw new Error("Research service-budget settlement port is unavailable.");
+        if (!ports.serviceUsage) {
+          throw new Error("Research service usage recording port is unavailable.");
         }
 
-        await ports.serviceBudget.settle({
+        await ports.serviceUsage.record({
           workspaceId: key.workspaceId,
           operationId: execution.discovery.operationId,
           actualUnits: execution.discovery.creditsUsed,
@@ -136,25 +136,17 @@ export async function runResearchItem(
         return;
       }
 
-      if (
-        !ports.serviceBudget ||
-        !execution.policy.serviceBudgetId ||
-        !execution.policy.searchUnitBound
-      ) {
+      if (!ports.serviceUsage) {
         await ports.store.finish(
           key,
           "needs-input",
-          "Source discovery needs a configured service-unit allowance.",
+          "Source discovery usage recording is unavailable.",
         );
 
         return;
       }
 
-      const serviceBudget = ports.serviceBudget;
-
-      const budgetId = execution.policy.serviceBudgetId;
-
-      const searchUnitBound = execution.policy.searchUnitBound;
+      const serviceUsage = ports.serviceUsage;
 
       if (execution.discovery.state === "pending") {
         if (!(await ports.store.claimDiscovery(key))) {
@@ -172,11 +164,9 @@ export async function runResearchItem(
         let reservation;
 
         try {
-          reservation = await serviceBudget.reserve({
+          reservation = await serviceUsage.claim({
             workspaceId: key.workspaceId,
-            budgetId,
             operationId: execution.discovery.operationId,
-            maximumUnits: searchUnitBound,
           });
         } catch (error) {
           // No network submission is allowed before state becomes `started`.
@@ -195,12 +185,12 @@ export async function runResearchItem(
           return;
         }
 
-        if (reservation.status === "settled") {
+        if (reservation.status !== "created") {
           await ports.store.resetDiscoveryReservation(key);
           await ports.store.finish(
             key,
             "needs-input",
-            "This discovery operation already has a settled service receipt and cannot be submitted again.",
+            "This discovery operation already has a service usage claim and cannot be submitted again.",
           );
 
           return;
@@ -240,10 +230,6 @@ export async function runResearchItem(
             execution.policy,
             AbortSignal.timeout(execution.policy.discoveryTimeoutMs),
           );
-
-          if (discovery.creditsUsed !== null && discovery.creditsUsed > searchUnitBound) {
-            throw new Error("Provider usage exceeded the reserved bound.");
-          }
         } catch {
           await ports.store.finish(
             key,
@@ -261,7 +247,7 @@ export async function runResearchItem(
         );
 
         if (discovery.creditsUsed !== null) {
-          await serviceBudget.settle({
+          await serviceUsage.record({
             workspaceId: key.workspaceId,
             operationId: execution.discovery.operationId,
             actualUnits: discovery.creditsUsed,

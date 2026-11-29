@@ -43,14 +43,13 @@ export interface ResearchDiscoveryProvider {
   ): Promise<{ sources: ResearchSource[]; creditsUsed: number | null }>;
 }
 
-export interface ResearchServiceBudgetPort {
-  reserve(input: {
+export interface ResearchServiceUsagePort {
+  claim(input: {
     workspaceId: string;
-    budgetId: string;
     operationId: string;
-    maximumUnits: number;
+    maximumUnits?: number;
   }): Promise<{ status: "created" | "existing-held" | "settled" }>;
-  settle(input: { workspaceId: string; operationId: string; actualUnits: number }): Promise<void>;
+  record(input: { workspaceId: string; operationId: string; actualUnits: number }): Promise<void>;
 }
 
 export type ResearchExtractionInput = {

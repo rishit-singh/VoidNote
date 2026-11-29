@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 
+import { createUsageRepository } from "../../db/usage";
 import type { ContextReference } from "../context";
 import { contextReferenceSchema, readSummarySnapshot, validateSummaryContext } from "../context";
-import { withAnalysisDatabase, withSummaryBudgetDatabase } from "../jobs";
+import { withAnalysisDatabase, withJobDatabase, withSummaryInferenceDatabase } from "../jobs";
 import type { SummaryPolicy, SummaryUsage } from "../runtime";
-import { summaryPolicySchema, summaryReservationMicroUsd } from "../runtime";
+import { summaryPolicySchema } from "../runtime";
 import type { SummaryEnvironment } from "./agent";
 import { renderSummaryPrompt } from "./instructions";
 import { interpretSummaryOutput, SummaryOutputValidationError } from "./output";
@@ -25,37 +26,15 @@ export async function reserveSummaryInference(
   workspaceId: string,
   jobId: string,
   policy: SummaryPolicy,
-  inputTokenBound?: number,
+  inputTokenBound: number,
 ): Promise<void> {
-  const budgetId = policy.budgetId;
-  if (!budgetId) {
-    // Preserve the historical isolated proof, but never let a budgetless old job
-    // consume a newly enabled application's allowance.
-    if (env.SUMMARY_BUDGET_ID) {
-      throw new Error("This summary has no pinned inference allowance. Request a new summary.");
-    }
-
-    return;
-  }
-
-  if (policy.budgetAccounting && inputTokenBound === undefined) {
-    throw new Error("The complete model request is required for Summary admission.");
-  }
-
-  const reservationMicroUsd = summaryReservationMicroUsd(
-    policy,
-    policy.budgetAccounting ? inputTokenBound : undefined,
-  );
-  await withSummaryBudgetDatabase(env, (repo) =>
-    repo.reserve({
-      budgetId,
+  await withSummaryInferenceDatabase(env, (repo) =>
+    repo.claimInference({
       workspaceId,
       jobId,
       model: policy.model,
-      reservationMicroUsd,
-      ...(policy.budgetAccounting
-        ? { accountingVersion: policy.budgetAccounting, inputTokenBound }
-        : {}),
+      inputTokenBound,
+      maxOutputTokens: policy.maxOutputTokens,
     }),
   );
 }
@@ -66,7 +45,9 @@ export async function settleSummaryInference(
   jobId: string,
   usage: SummaryUsage,
 ): Promise<void> {
-  await withSummaryBudgetDatabase(env, (repo) => repo.settle({ workspaceId, jobId, ...usage }));
+  await withJobDatabase(env, (db) =>
+    createUsageRepository(db).recordInference({ workspaceId, requestId: jobId, ...usage }),
+  );
 }
 
 export async function prepareSummaryContext(

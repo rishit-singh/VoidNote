@@ -19,6 +19,8 @@ import {
 } from "drizzle-orm/pg-core";
 import type { NoteRecord, PersonRecord } from "../contracts/workspace";
 
+export { inferenceUsage, serviceUsage } from "./usage-schema";
+
 export const DEFAULT_BRANCH = "default";
 const time = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 const recordColumns = () => ({

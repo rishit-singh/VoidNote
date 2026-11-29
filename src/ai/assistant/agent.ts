@@ -1302,13 +1302,8 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
   #assertEnabled(policy: AssistantPolicy): void {
     const configured = readAssistantPolicy(this.env);
 
-    if (
-      !configured ||
-      configured.model !== policy.model ||
-      configured.budgetId !== policy.budgetId ||
-      configured.rateVersionId !== policy.rateVersionId
-    ) {
-      throw new Error("Assistant inference is disabled or its selected allowance changed.");
+    if (!configured || configured.model !== policy.model) {
+      throw new Error("Assistant inference is disabled or its selected model changed.");
     }
   }
 

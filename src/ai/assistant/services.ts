@@ -84,9 +84,9 @@ export interface AssistantServices {
     input: unknown,
     context: AssistantToolContext,
   ): Promise<AssistantToolOutput>;
-  /** Must atomically reserve a NEW immutable request receipt or throw, even if
+  /** Must atomically claim a NEW immutable request receipt or throw, even if
    * the same request ID already exists. An unknown outcome retains its hold.
-   * No Summary allowance fallback is permitted.
+   * An existing receipt never authorizes another provider request.
    */
   admitModelRequest(
     input: AssistantTurnInput & {

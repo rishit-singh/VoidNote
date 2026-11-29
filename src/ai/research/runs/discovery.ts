@@ -149,13 +149,6 @@ export async function searchResearchCandidates(input: {
     throw new Error("Research discovery returned an invalid result.");
   }
 
-  if (
-    parsed.data.creditsUsed !== undefined &&
-    parsed.data.creditsUsed > (input.policy.searchUnitBound ?? 0)
-  ) {
-    throw new Error("Research discovery exceeded its reserved service allowance.");
-  }
-
   const candidates: ResearchCandidate[] = [];
 
   const seen = new Set<string>();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { after, before, it } from "node:test";
 
 import { createAssistantReaders } from "../../src/ai/assistant-context";
@@ -62,8 +63,6 @@ void it("context tool uses the accepted thread and returns real paged transcript
     version: "assistant-v1",
     skillVersion: "assistant-skills-v5",
     model: "@cf/fixture/local-only",
-    budgetId: crypto.randomUUID(),
-    rateVersionId: crypto.randomUUID(),
   });
   await assistant.requestTurn(
     owner.principal,
@@ -78,8 +77,6 @@ void it("context tool uses the accepted thread and returns real paged transcript
     HYPERDRIVE: { connectionString: process.env.TEST_DATABASE_URL! },
     ASSISTANT_ENABLED: "true",
     ASSISTANT_MODEL: policy.model,
-    ASSISTANT_BUDGET_ID: policy.budgetId,
-    ASSISTANT_RATE_VERSION_ID: policy.rateVersionId,
   } as Cloudflare.Env);
   const scope = {
     workspaceId: owner.workspaceId,

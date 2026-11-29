@@ -1,5 +1,5 @@
-import { createInferenceRepository } from "../../db/inference";
 import { createResearchAgentOperationsRepository } from "../../db/research/agent-operations";
+import { createUsageRepository } from "../../db/usage";
 import { executionTrace } from "../../telemetry/execution";
 import { observeScopedInferenceUsage, requestInferenceStreamUsage } from "../inference";
 import { ResearchAgent as NativeResearchAgent } from "./agent";
@@ -91,7 +91,7 @@ export class ResearchAgent extends NativeResearchAgent {
           };
 
           await operations.complete(key, { result: { usageObserved: true }, usage });
-          await createInferenceRepository(db).settle(receipt);
+          await createUsageRepository(db).recordInference(receipt);
           await operations.markUsageSettled(key);
         });
         await this.ctx.storage.delete(storageKey);

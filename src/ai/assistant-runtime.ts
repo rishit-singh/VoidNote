@@ -1,5 +1,5 @@
 import { createAssistantRepository } from "../db/assistant";
-import { createInferenceRepository } from "../db/inference";
+import { createUsageRepository } from "../db/usage";
 import { executionTrace, tracedOperations } from "../telemetry/execution";
 import { AssistantAgent as AssistantRuntime, assistantAgentName } from "./assistant";
 import { createAssistantServices } from "./assistant-services";
@@ -63,8 +63,8 @@ export class AssistantAgent extends AssistantRuntime {
 
     for (const [key, receipt] of pending) {
       try {
-        await executionTrace(this.env, receipt, "assistant.inference-budget.settle", () =>
-          withJobDatabase(this.env, (db) => createInferenceRepository(db).settle(receipt)),
+        await executionTrace(this.env, receipt, "assistant.inference-usage.record", () =>
+          withJobDatabase(this.env, (db) => createUsageRepository(db).recordInference(receipt)),
         );
         await this.ctx.storage.delete(key);
       } catch {

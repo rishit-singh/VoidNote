@@ -363,8 +363,6 @@ function fixture(
               value: String(options.contextSummary !== undefined),
             },
             ASSISTANT_MODEL: { type: "text", value: policy.model },
-            ASSISTANT_BUDGET_ID: { type: "text", value: budgetId },
-            ASSISTANT_RATE_VERSION_ID: { type: "text", value: policy.rateVersionId },
             ASSISTANT_AGENT: {
               type: "durable-object",
               worker: "assistant-runtime-test",

@@ -80,14 +80,9 @@ function scope(env: ProofEnvironment) {
     throw new Error("Proof requires its dedicated acceptance database.");
   }
   if (
-    env.ASSISTANT_BUDGET_ID !== proof.budgets.chat ||
-    env.RESEARCH_BUDGET_ID !== proof.budgets.research ||
-    env.SUMMARY_BUDGET_ID !== proof.budgets.legacySummary ||
-    env.ASSISTANT_RATE_VERSION_ID !== proof.rateVersionId ||
-    env.RESEARCH_RATE_VERSION_ID !== proof.rateVersionId ||
     [env.ASSISTANT_MODEL, env.RESEARCH_MODEL, env.SUMMARY_MODEL].some((value) => value !== model)
   ) {
-    throw new Error("Proof environment must match the fixed manifest allowances and model.");
+    throw new Error("Proof environment must match the fixed model.");
   }
   return proof;
 }

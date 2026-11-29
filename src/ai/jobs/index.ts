@@ -1,1 +1,1 @@
-export { withAnalysisDatabase, withJobDatabase, withSummaryBudgetDatabase } from "./database";
+export { withAnalysisDatabase, withJobDatabase, withSummaryInferenceDatabase } from "./database";

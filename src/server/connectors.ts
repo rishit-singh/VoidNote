@@ -7,8 +7,7 @@ import { readConnectorPolicy, isConnectorAvailable } from "@/config/connectors";
 import { WorkspaceError, type Principal } from "@/contracts/workspace";
 import { withDatabase } from "@/db/client";
 import { createConnectorRepository } from "@/db/connectors/repository";
-import { createServiceBudgetRepository } from "@/db/service-budgets";
-import type { ServiceBudgetReservation } from "@/db/service-budgets/repository";
+import { createUsageRepository, type ServiceUsageClaim } from "@/db/usage";
 
 function policy() {
   const { env } = getCloudflareContext();
@@ -40,7 +39,6 @@ export async function getSlackConnectorStatus(principal: Principal, workspaceId:
       configured: false,
       provider: "slack" as const,
       connection: "unavailable" as const,
-      budgetConfigured: false,
       receipts: storedReceipts.map((receipt) => ({
         ...receipt,
         status: receipt.status === "in_flight" ? ("unknown" as const) : receipt.status,
@@ -98,7 +96,6 @@ export async function getSlackConnectorStatus(principal: Principal, workspaceId:
     configured: true,
     provider: "slack" as const,
     connection: status.connection,
-    budgetConfigured: Boolean(config.serviceBudgetId && config.operationUnitBound),
     receipts: receipts.map((receipt) => ({
       ...receipt,
       status: receipt.status === "in_flight" ? ("unknown" as const) : receipt.status,
@@ -151,27 +148,22 @@ export async function createSlackConnection(
       usageStatus: "unreported" as const,
     };
   }
-  let reservation: ServiceBudgetReservation;
+  let claim: ServiceUsageClaim;
   try {
-    reservation = await withDatabase((db) =>
-      createServiceBudgetRepository(db).reserve({
+    claim = await withDatabase((db) =>
+      createUsageRepository(db).claimService({
         workspaceId,
         provider: "composio",
-        budgetId: config.serviceBudgetId!,
         operationId,
-        maximumUnits: config.operationUnitBound!,
       }),
     );
   } catch {
     await withDatabase((db) =>
       createConnectorRepository(db).finishLink(workspaceId, operationId, { status: "failed" }),
     );
-    throw new WorkspaceError(
-      "service_unavailable",
-      "The configured workspace service allowance is unavailable.",
-    );
+    throw new WorkspaceError("service_unavailable", "The service operation could not be recorded.");
   }
-  if (reservation.status !== "created") {
+  if (claim.status !== "created") {
     await withDatabase((db) =>
       createConnectorRepository(db).finishLink(workspaceId, operationId, { status: "unknown" }),
     );
@@ -240,7 +232,7 @@ export async function shareSavedBrief(input: {
   if (!isConnectorAvailable(config)) {
     throw new WorkspaceError(
       "service_unavailable",
-      "Slack sharing requires connector and service-budget configuration.",
+      "Slack sharing requires connector configuration.",
     );
   }
   const prepared = await withDatabase((db) =>
@@ -260,15 +252,13 @@ export async function shareSavedBrief(input: {
     } as const;
   }
 
-  let reservation: ServiceBudgetReservation;
+  let claim: ServiceUsageClaim;
   try {
-    reservation = await withDatabase((db) =>
-      createServiceBudgetRepository(db).reserve({
+    claim = await withDatabase((db) =>
+      createUsageRepository(db).claimService({
         workspaceId: input.workspaceId,
         provider: "composio",
-        budgetId: config.serviceBudgetId!,
         operationId: input.operationId,
-        maximumUnits: config.operationUnitBound!,
       }),
     );
   } catch {
@@ -280,12 +270,9 @@ export async function shareSavedBrief(input: {
         messageUrl: null,
       }),
     );
-    throw new WorkspaceError(
-      "service_unavailable",
-      "The configured workspace service allowance is unavailable.",
-    );
+    throw new WorkspaceError("service_unavailable", "The service operation could not be recorded.");
   }
-  if (reservation.status !== "created") {
+  if (claim.status !== "created") {
     await withDatabase((db) =>
       createConnectorRepository(db).finishShare(input.workspaceId, input.operationId, {
         status: "unknown",

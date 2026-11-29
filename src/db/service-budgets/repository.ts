@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 
 import { idSchema, WorkspaceError } from "../../contracts/workspace";
 import type { Database } from "../repository";
+import { serviceUsage } from "../usage-schema";
 import {
   serviceBudgetOperations,
   serviceBudgets,
@@ -95,6 +96,19 @@ export function createServiceBudgetRepository(db: Database) {
 
       return db.transaction(async (tx) => {
         await lockOperation(tx, input);
+        const [usage] = await tx
+          .select()
+          .from(serviceUsage)
+          .where(
+            and(
+              eq(serviceUsage.workspaceId, input.workspaceId),
+              eq(serviceUsage.provider, input.provider),
+              eq(serviceUsage.operationId, input.operationId),
+            ),
+          );
+        if (usage) {
+          throw new WorkspaceError("conflict", "Service operation already has a usage claim.");
+        }
         const existing = await readOperation(tx, input);
         if (existing) {
           if (
@@ -182,6 +196,25 @@ export function createServiceBudgetRepository(db: Database) {
 
       return db.transaction(async (tx) => {
         await lockOperation(tx, input);
+        const [usage] = await tx
+          .select()
+          .from(serviceUsage)
+          .where(
+            and(
+              eq(serviceUsage.workspaceId, input.workspaceId),
+              eq(serviceUsage.provider, input.provider),
+              eq(serviceUsage.operationId, input.operationId),
+            ),
+          );
+        if (usage) {
+          if (usage.settledAt === null || usage.actualUnits !== input.actualUnits) {
+            throw new WorkspaceError(
+              "conflict",
+              "Service usage conflicts with its current receipt.",
+            );
+          }
+          return usage;
+        }
         const operation = await readOperation(tx, input);
         if (!operation) {
           throw new WorkspaceError("conflict", "Service usage has no matching reservation.");

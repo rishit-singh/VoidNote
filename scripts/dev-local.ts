@@ -7,7 +7,6 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 import { z } from "zod";
-import { summaryBudgetPricing, summaryPolicy, summaryReservationMicroUsd } from "../src/ai/runtime";
 
 const execute = promisify(execFile);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -145,10 +144,6 @@ async function readVariables(status: Awaited<ReturnType<typeof localStatus>>) {
   if (variables.SUMMARY_ENABLED === "true" && !variables.SUMMARY_MODEL?.trim()) {
     throw new Error("Select SUMMARY_MODEL before enabling paid development inference.");
   }
-  if (variables.SUMMARY_ENABLED === "true") {
-    const budgetId = z.uuid().parse(variables.SUMMARY_BUDGET_ID);
-    summaryReservationMicroUsd(summaryPolicy(variables.SUMMARY_MODEL!, budgetId));
-  }
   if (variables.PYANNOTE_API_KEY && app.protocol !== "https:") {
     throw new Error(
       "Real transcription requires an HTTPS tunnel APP_URL. See docs/local-development.md.",
@@ -190,53 +185,6 @@ async function setup() {
       "Mailpit: http://localhost:54324\nStudio: http://localhost:54323\n" +
       "Start the app: bun run dev:local",
   );
-}
-
-async function initializeSummaryBudget() {
-  const budgetId = z.uuid().parse(process.argv[3]);
-  const dollars = z.coerce.number().min(0.01).max(1000).multipleOf(0.01).parse(process.argv[4]);
-  const limitMicroUsd = Math.round(dollars * 1_000_000);
-  const model = summaryBudgetPricing.model;
-  const reservationMicroUsd = summaryReservationMicroUsd(summaryPolicy(model, budgetId));
-  const status = await localStatus();
-  const client = postgres(status.DB_URL, { max: 1, onnotice: () => {} });
-  try {
-    const allowance = await client.begin(async (tx) => {
-      await tx`
-        insert into summary_inference_budgets
-          (id, model, limit_micro_usd, reservation_micro_usd)
-        values (${budgetId}, ${model}, ${limitMicroUsd}, ${reservationMicroUsd})
-        on conflict (id) do nothing
-      `;
-      const [row] = await tx<
-        {
-          model: string;
-          limit_micro_usd: number;
-          reservation_micro_usd: number;
-          reserved_micro_usd: number;
-          settled_micro_usd: number;
-        }[]
-      >`select model, limit_micro_usd, reservation_micro_usd, reserved_micro_usd, settled_micro_usd
-          from summary_inference_budgets where id = ${budgetId}`;
-      if (
-        !row ||
-        row.model !== model ||
-        row.limit_micro_usd !== limitMicroUsd ||
-        row.reservation_micro_usd !== reservationMicroUsd
-      ) {
-        throw new Error("Existing allowance differs. Its limits and reservations were not reset.");
-      }
-      return row;
-    });
-    console.log(
-      `Summary allowance ${budgetId}: $${dollars.toFixed(2)} limit; ` +
-        `$${(allowance.reserved_micro_usd / 1_000_000).toFixed(6)} held; ` +
-        `$${(allowance.settled_micro_usd / 1_000_000).toFixed(6)} usage-accounted. ` +
-        "Existing reservations retained.",
-    );
-  } finally {
-    await client.end({ timeout: 5 });
-  }
 }
 
 async function run(command: string, args: string[], env: NodeJS.ProcessEnv) {
@@ -347,9 +295,6 @@ try {
       break;
     case "preview":
       await preview(false);
-      break;
-    case "summary-budget":
-      await initializeSummaryBudget();
       break;
     case "stop":
       await supabase("stop");

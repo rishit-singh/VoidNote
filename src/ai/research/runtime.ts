@@ -1,9 +1,8 @@
 import { generateText } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 
-import { createInferenceRepository } from "../../db/inference";
 import { createResearchRepository } from "../../db/research";
-import { createServiceBudgetRepository } from "../../db/service-budgets";
+import { createUsageRepository } from "../../db/usage";
 import { executionTrace, tracedOperations } from "../../telemetry/execution";
 import { inferenceInputTokenBound, type InferenceUsage, observeInferenceUsage } from "../inference";
 import { withJobDatabase } from "../jobs";
@@ -214,25 +213,13 @@ export function createResearchRuntime(
         );
 
         await withJobDatabase(env, async (db) => {
-          const ledger = createInferenceRepository(db);
-
-          const rate = await ledger.getRate(input.policy.rateVersionId);
-
-          if (
-            !rate ||
-            rate.provider !== input.policy.provider ||
-            rate.model !== input.policy.model
-          ) {
-            throw new Error("Research rate does not match the pinned provider/model.");
-          }
+          const ledger = createUsageRepository(db);
 
           requireResearchEnabled(enabled);
 
-          await ledger.reserve({
+          await ledger.claimInference({
             workspaceId: key.workspaceId,
             requestId: input.operationId,
-            budgetId: input.policy.budgetId,
-            rateVersionId: input.policy.rateVersionId,
             model: input.policy.model,
             inputTokenBound: bound,
             maxOutputTokens: input.policy.maxOutputTokens,
@@ -241,7 +228,7 @@ export function createResearchRuntime(
       },
       async settle(operationId, usage) {
         await withJobDatabase(env, (db) =>
-          createInferenceRepository(db).settle({
+          createUsageRepository(db).recordInference({
             workspaceId: key.workspaceId,
             requestId: operationId,
             ...usage,
@@ -249,14 +236,14 @@ export function createResearchRuntime(
         );
       },
     },
-    serviceBudget: {
-      async reserve(input) {
+    serviceUsage: {
+      async claim(input) {
         if (!enabled() || env.RESEARCH_DISCOVERY_ENABLED !== "true") {
           throw new Error("Research discovery is disabled.");
         }
 
         const reservation = await withJobDatabase(env, (db) =>
-          createServiceBudgetRepository(db).reserve({
+          createUsageRepository(db).claimService({
             ...input,
             provider: "firecrawl",
           }),
@@ -264,9 +251,9 @@ export function createResearchRuntime(
 
         return { status: reservation.status };
       },
-      async settle(input) {
+      async record(input) {
         await withJobDatabase(env, (db) =>
-          createServiceBudgetRepository(db).settle({
+          createUsageRepository(db).recordService({
             ...input,
             provider: "firecrawl",
           }),
@@ -280,15 +267,10 @@ export function createResearchRuntime(
     ...(runtime.discovery
       ? { discovery: tracedOperations(env, key, "research.discovery", runtime.discovery) }
       : {}),
-    admission: tracedOperations(env, key, "research.inference-budget", runtime.admission),
-    ...(runtime.serviceBudget
+    admission: tracedOperations(env, key, "research.inference-usage", runtime.admission),
+    ...(runtime.serviceUsage
       ? {
-          serviceBudget: tracedOperations(
-            env,
-            key,
-            "research.service-budget",
-            runtime.serviceBudget,
-          ),
+          serviceUsage: tracedOperations(env, key, "research.service-usage", runtime.serviceUsage),
         }
       : {}),
   };

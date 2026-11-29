@@ -7,9 +7,8 @@ import type {
   ResearchRunDetail,
   ResearchRunExecutionKey,
 } from "../../../contracts/research/runs";
-import { createInferenceRepository } from "../../../db/inference";
 import { createResearchRunsRepository } from "../../../db/research/runs";
-import { createServiceBudgetRepository } from "../../../db/service-budgets";
+import { createUsageRepository } from "../../../db/usage";
 import { executionTrace } from "../../../telemetry/execution";
 import type { InferenceUsage } from "../../inference";
 import { inferenceInputTokenBound, observeInferenceUsage } from "../../inference";
@@ -212,17 +211,6 @@ async function workerSynthesis(input: {
 
   const inputTokenBound = inferenceInputTokenBound({ prompt }, input.policy);
 
-  await checkpoint(() =>
-    withJobDatabase(input.env, async (db) => {
-      const inference = createInferenceRepository(db);
-
-      const rate = await inference.getRate(input.policy.rateVersionId);
-
-      if (!rate || rate.provider !== input.policy.provider || rate.model !== input.policy.model) {
-        throw new Error("Research rate does not match the pinned model.");
-      }
-    }),
-  );
   const work = await checkpoint(() =>
     withJobDatabase(input.env, (db) => createResearchRunsRepository(db).loadWork(input.key)),
   );
@@ -236,7 +224,7 @@ async function workerSynthesis(input: {
   const settleNoSubmission = async (operationId: string) =>
     checkpoint(() =>
       withJobDatabase(input.env, async (db) => {
-        await createInferenceRepository(db).settle({
+        await createUsageRepository(db).recordInference({
           workspaceId: input.key.workspaceId,
           requestId: operationId,
           inputTokens: 0,
@@ -252,7 +240,7 @@ async function workerSynthesis(input: {
   const settleKnownUsage = async (operationId: string, knownUsage: InferenceUsage) =>
     checkpoint(() =>
       withJobDatabase(input.env, async (db) => {
-        await createInferenceRepository(db).settle({
+        await createUsageRepository(db).recordInference({
           workspaceId: input.key.workspaceId,
           requestId: operationId,
           ...knownUsage,
@@ -312,11 +300,9 @@ async function workerSynthesis(input: {
     } else {
       await checkpoint(() =>
         withJobDatabase(input.env, async (db) => {
-          await createInferenceRepository(db).reserve({
+          await createUsageRepository(db).claimInference({
             workspaceId: input.key.workspaceId,
             requestId: claim.operationId,
-            budgetId: input.policy.budgetId,
-            rateVersionId: input.policy.rateVersionId,
             model: input.policy.model,
             inputTokenBound,
             maxOutputTokens: input.policy.maxOutputTokens,
@@ -480,7 +466,7 @@ async function workerSynthesis(input: {
 
   await checkpoint(() =>
     withJobDatabase(input.env, async (db) => {
-      await createInferenceRepository(db).settle({
+      await createUsageRepository(db).recordInference({
         workspaceId: input.key.workspaceId,
         requestId: question.operationId,
         ...usage,
@@ -581,7 +567,7 @@ async function settleKnownDiscoveryUsage(input: {
 }) {
   await checkpoint(() =>
     withJobDatabase(input.env, (db) =>
-      createServiceBudgetRepository(db).settle({
+      createUsageRepository(db).recordService({
         workspaceId: input.workspaceId,
         provider: "firecrawl",
         operationId: input.operationId,
@@ -971,24 +957,14 @@ export async function runResearchRun(
           } else {
             const maximumUnits = policy.searchUnitBound;
 
-            const budgetId = policy.serviceBudgetId;
-
-            if (!maximumUnits || !budgetId) {
-              const rejected = new Error("Pinned discovery budget is unavailable.");
-
-              rejected.name = "ResearchAdmissionRejected";
-              throw rejected;
-            }
-
             try {
               await checkpoint(() =>
                 withJobDatabase(env, (db) =>
-                  createServiceBudgetRepository(db).reserve({
+                  createUsageRepository(db).claimService({
                     workspaceId: key.workspaceId,
                     provider: "firecrawl",
-                    budgetId,
                     operationId: claimed.operationId,
-                    maximumUnits,
+                    ...(maximumUnits === undefined ? {} : { maximumUnits }),
                   }),
                 ),
               );

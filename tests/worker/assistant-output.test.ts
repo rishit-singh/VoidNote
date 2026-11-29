@@ -182,8 +182,6 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
           env: {
             ASSISTANT_ENABLED: { type: "text", value: "true" },
             ASSISTANT_MODEL: { type: "text", value: policy.model },
-            ASSISTANT_BUDGET_ID: { type: "text", value: policy.budgetId },
-            ASSISTANT_RATE_VERSION_ID: { type: "text", value: policy.rateVersionId },
             ASSISTANT_AGENT: {
               type: "durable-object",
               worker: "assistant-output-test",

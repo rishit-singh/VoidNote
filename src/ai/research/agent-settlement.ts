@@ -1,8 +1,7 @@
 import { z } from "zod";
 
-import { createInferenceRepository } from "../../db/inference";
 import { createResearchAgentOperationsRepository } from "../../db/research/agent-operations";
-import { createServiceBudgetRepository } from "../../db/service-budgets";
+import { createUsageRepository } from "../../db/usage";
 import { type ResearchRunEnvironment, withResearchRunDatabase } from "./runs/environment";
 
 const inferenceUsage = z.object({
@@ -27,7 +26,7 @@ export async function settleResearchAgentOperations(env: ResearchRunEnvironment)
         if (operation.kind === "model") {
           const usage = inferenceUsage.parse(operation.usage);
 
-          await createInferenceRepository(db).settle({
+          await createUsageRepository(db).recordInference({
             workspaceId: operation.workspaceId,
             requestId: operation.operationId,
             ...usage,
@@ -35,7 +34,7 @@ export async function settleResearchAgentOperations(env: ResearchRunEnvironment)
         } else {
           const usage = searchUsage.parse(operation.usage);
 
-          await createServiceBudgetRepository(db).settle({
+          await createUsageRepository(db).recordService({
             workspaceId: operation.workspaceId,
             operationId: operation.operationId,
             provider: usage.provider,

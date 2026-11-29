@@ -8,7 +8,7 @@ import { WorkspaceError } from "../../contracts/workspace";
 import { createResearchAgentOperationsRepository } from "../../db/research/agent-operations";
 import { publishResearchAgentReport } from "../../db/research/agent-publication";
 import { createResearchRunsRepository } from "../../db/research/runs";
-import { createServiceBudgetRepository } from "../../db/service-budgets";
+import { createUsageRepository } from "../../db/usage";
 import { executionTrace } from "../../telemetry/execution";
 import { scrape, type FirecrawlScrapeFailure } from "../../ai/research/firecrawl/index";
 import {
@@ -47,7 +47,6 @@ type RetrievalDiagnostic =
   | "source_limit_reached"
   | "source_out_of_scope"
   | "provider_credential_missing"
-  | "provider_budget_missing"
   | "reservation_existing"
   | "reservation_settled"
   | "reservation_error"
@@ -551,31 +550,25 @@ export function createResearchAgentEvidenceTools(
         async () => {
           const { policy } = await loadAuthorizedWork();
 
-          if (
-            policy.sourceProvider !== "firecrawl" ||
-            !policy.serviceBudgetId ||
-            !policy.searchUnitBound
-          ) {
+          if (policy.sourceProvider !== "firecrawl") {
             throw new WorkspaceError(
               "service_unavailable",
-              "Research source search has no pinned provider budget.",
+              "Research source search has no pinned Firecrawl provider.",
             );
           }
 
           const reservation = await withResearchRunDatabase(env, (db) =>
-            createServiceBudgetRepository(db).reserve({
+            createUsageRepository(db).claimService({
               workspaceId: currentScope.workspaceId,
               provider: "firecrawl",
-              budgetId: policy.serviceBudgetId!,
               operationId: input.operationId,
-              maximumUnits: policy.searchUnitBound!,
             }),
           );
 
           if (reservation.status !== "created") {
             throw new WorkspaceError(
               "conflict",
-              "Research search budget receipt already exists; provider call was not repeated.",
+              "Research search usage claim already exists; provider call was not repeated.",
             );
           }
 
@@ -608,7 +601,7 @@ export function createResearchAgentEvidenceTools(
 
       if (creditsUsed !== null) {
         await withResearchRunDatabase(env, (db) =>
-          createServiceBudgetRepository(db).settle({
+          createUsageRepository(db).recordService({
             workspaceId: currentScope.workspaceId,
             provider: "firecrawl",
             operationId: input.operationId,
@@ -685,21 +678,12 @@ export function createResearchAgentEvidenceTools(
                 };
               }
 
-              if (!policy.serviceBudgetId) {
-                return {
-                  failure: "unavailable" as const,
-                  diagnostic: "provider_budget_missing" as const,
-                };
-              }
-
               diagnostic = "reservation_error";
               const reservation = await withResearchRunDatabase(env, (db) =>
-                createServiceBudgetRepository(db).reserve({
+                createUsageRepository(db).claimService({
                   workspaceId: currentScope.workspaceId,
                   provider: "firecrawl",
-                  budgetId: policy.serviceBudgetId!,
                   operationId,
-                  maximumUnits: policy.scrapeUnitBound,
                 }),
               );
 
@@ -828,7 +812,7 @@ export function createResearchAgentEvidenceTools(
 
       if (result.usage) {
         await withResearchRunDatabase(env, async (db) => {
-          await createServiceBudgetRepository(db).settle({
+          await createUsageRepository(db).recordService({
             workspaceId: currentScope.workspaceId,
             provider: "firecrawl",
             operationId: result.usage!.operationId,

@@ -23,6 +23,7 @@ import { assistantMessages, assistantThreads, assistantTurns } from "../assistan
 import { conversationSummaryJobs, conversationSummaryScans } from "../conversation-summary-schema";
 import { inferenceReceipts } from "../inference-schema";
 import type { Database } from "../repository";
+import { inferenceUsage } from "../usage-schema";
 
 export type Key = { workspaceId: string; threadId: string; jobId: string };
 export type PendingKey = Key & { recoveryOnly?: true };
@@ -525,7 +526,13 @@ export function createConversationSummaryRepository(db: Database) {
             ? await lane(
                 sql`(
               ${conversationSummaryJobs.status} in ('stale', 'failed', 'succeeded')
-              and exists (
+              and (exists (
+                select 1 from ${inferenceUsage}
+                where ${inferenceUsage.workspaceId} = ${conversationSummaryJobs.workspaceId}
+                  and ${inferenceUsage.requestId} = ${conversationSummaryJobs.id}
+                  and ${inferenceUsage.settledAt} is null
+                  and ${inferenceUsage.model} = ${conversationSummaryJobs.policy}->>'model'
+              ) or exists (
                 select 1 from ${inferenceReceipts}
                 where ${inferenceReceipts.workspaceId} = ${conversationSummaryJobs.workspaceId}
                   and ${inferenceReceipts.requestId} = ${conversationSummaryJobs.id}
@@ -533,7 +540,7 @@ export function createConversationSummaryRepository(db: Database) {
                   and ${inferenceReceipts.budgetId}::text = ${conversationSummaryJobs.policy}->>'budgetId'
                   and ${inferenceReceipts.rateVersionId}::text = ${conversationSummaryJobs.policy}->>'rateVersionId'
                   and ${inferenceReceipts.model} = ${conversationSummaryJobs.policy}->>'model'
-              )
+              ))
           )`,
                 recoveryLimit,
               )

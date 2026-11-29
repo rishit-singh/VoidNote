@@ -1,6 +1,6 @@
 import type { ResearchAgentRunKey } from "../../../contracts/research/execution";
-import { createInferenceRepository } from "../../../db/inference";
 import { createResearchAgentOperationsRepository } from "../../../db/research/agent-operations";
+import { createUsageRepository } from "../../../db/usage";
 import { withResearchRunDatabase } from "../../../server/research/environment";
 import { createOperations } from "../../../server/research/worker";
 import { executionTrace } from "../../../telemetry/execution";
@@ -89,7 +89,7 @@ export class ResearchWorkflowAgent extends NativeAgent {
             result: { usageObserved: true },
             usage: { inputTokens: receipt.inputTokens, outputTokens: receipt.outputTokens },
           });
-          await createInferenceRepository(db).settle(receipt);
+          await createUsageRepository(db).recordInference(receipt);
           await operations.markUsageSettled(key);
         });
         await this.ctx.storage.delete(storageKey);

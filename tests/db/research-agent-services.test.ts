@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { and, eq } from "drizzle-orm";
 
 import { createResearchAgentServices } from "../../src/ai/research/agent-services";
 import type { ResearchRunEnvironment } from "../../src/ai/research/runs/environment";
 import { pinResearchRunPolicy } from "../../src/config/research-runs";
-import { createInferenceRepository } from "../../src/db/inference";
-import { inferenceBudgets, inferenceRates } from "../../src/db/inference-schema";
+import { inferenceUsage } from "../../src/db/usage-schema";
 import { createResearchRunsRepository } from "../../src/db/research/runs";
 import { db, setupDatabase, teardownDatabase, workspace } from "./fixture";
 
@@ -40,8 +40,6 @@ void test("real service adapters revise draft findings, publish cited evidence, 
       promptVersion: "research-extract-v2",
       provider: "workers-ai",
       model: "isolated-test-model",
-      budgetId: randomUUID(),
-      rateVersionId: randomUUID(),
     },
     "research-agent-v2",
   );
@@ -62,28 +60,22 @@ void test("real service adapters revise draft findings, publish cited evidence, 
   const services = createResearchAgentServices(env);
   assert.equal(await services.beginRun(key), true);
   const { scope } = await services.execution(key);
-  await db.insert(inferenceRates).values({
-    id: policy.rateVersionId,
-    provider: "workers-ai",
-    model: policy.model,
-    currency: "USD",
-    inputMicroUsdPerMillionTokens: 1_000_000,
-    outputMicroUsdPerMillionTokens: 1_000_000,
-  });
-  await db.insert(inferenceBudgets).values({
-    workspaceId: member.workspaceId,
-    id: policy.budgetId,
-    rateVersionId: policy.rateVersionId,
-    limitMicroUsd: 100_000,
-    approvedAt: new Date(),
-  });
   const admission = { ...scope, requestId: randomUUID(), inputTokenBound: 100 };
   await services.admitModelRequest(admission, policy);
-  const availability = await createInferenceRepository(db).getBudgetAvailability({
-    workspaceId: member.workspaceId,
-    budgetId: policy.budgetId,
-  });
-  assert.equal(availability?.reservedMicroUsd, 100 + policy.maxOutputTokens);
+  const [usage] = await db
+    .select()
+    .from(inferenceUsage)
+    .where(
+      and(
+        eq(inferenceUsage.workspaceId, member.workspaceId),
+        eq(inferenceUsage.requestId, admission.requestId),
+      ),
+    );
+  assert.ok(usage);
+  assert.equal(usage.model, policy.model);
+  assert.equal(usage.inputTokenBound, 100);
+  assert.equal(usage.maxOutputTokens, policy.maxOutputTokens);
+  assert.equal(usage.settledAt, null);
   await assert.rejects(services.admitModelRequest(admission, policy), /cannot be resubmitted/);
   const questionId = scope.questions[0]!.id;
   const draft = {
@@ -174,8 +166,6 @@ void test("real service publishes an honest four-question report without retriev
       promptVersion: "research-extract-v2",
       provider: "workers-ai",
       model: "isolated-test-model",
-      budgetId: randomUUID(),
-      rateVersionId: randomUUID(),
     },
     "research-agent-v2",
   );

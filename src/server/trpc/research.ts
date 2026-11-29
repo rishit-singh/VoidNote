@@ -30,7 +30,7 @@ export const researchRouter = router({
         enabled,
         reason: enabled
           ? null
-          : "Research needs configured public-source retrieval, a model and an approved inference allowance.",
+          : "Research needs configured public-source retrieval and an enabled model.",
       };
     }),
   request: procedure

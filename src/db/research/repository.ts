@@ -287,7 +287,7 @@ export function createResearchRepository(db: Database) {
       if (!policy) {
         throw new WorkspaceError(
           "conflict",
-          "Research needs a configured provider, model and inference allowance.",
+          "Research needs a configured provider and enabled model.",
         );
       }
 

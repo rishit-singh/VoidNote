@@ -1,8 +1,7 @@
 import { type SummaryPolicy, summaryPolicy, summaryPolicySchema } from "../ai/runtime";
 
 const summarySelectionSchema = summaryPolicySchema
-  .pick({ model: true, budgetId: true, reasoningEffort: true })
-  .required({ budgetId: true })
+  .pick({ model: true, reasoningEffort: true })
   .extend({
     reasoningEffort: summaryPolicySchema.shape.reasoningEffort.default("none"),
   });
@@ -21,7 +20,6 @@ export function readSummaryPolicy(env: SummaryPolicyEnvironment): SummaryPolicy 
 
   const selection = summarySelectionSchema.safeParse({
     model: env.SUMMARY_MODEL,
-    budgetId: env.SUMMARY_BUDGET_ID,
     reasoningEffort: env.SUMMARY_REASONING_EFFORT,
   });
 
@@ -30,7 +28,7 @@ export function readSummaryPolicy(env: SummaryPolicyEnvironment): SummaryPolicy 
   }
 
   return {
-    ...summaryPolicy(selection.data.model, selection.data.budgetId),
+    ...summaryPolicy(selection.data.model),
     reasoningEffort: selection.data.reasoningEffort,
   };
 }

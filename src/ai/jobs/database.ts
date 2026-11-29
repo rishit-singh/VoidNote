@@ -35,7 +35,7 @@ export function withAnalysisDatabase<T>(
   return withJobDatabase(env, (db) => work(createAnalysisRepository(db)));
 }
 
-export function withSummaryBudgetDatabase<T>(
+export function withSummaryInferenceDatabase<T>(
   env: DatabaseEnvironment,
   work: (repository: ReturnType<typeof createSummaryBudgetRepository>) => Promise<T>,
 ): Promise<T> {

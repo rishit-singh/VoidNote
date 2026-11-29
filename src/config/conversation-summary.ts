@@ -21,8 +21,6 @@ export function readConversationSummaryPolicy(
     version: "conversation-summary-v1",
     promptVersion: "conversation-summary-v1",
     model: env.CONVERSATION_SUMMARY_MODEL?.trim(),
-    budgetId: env.CONVERSATION_SUMMARY_BUDGET_ID,
-    rateVersionId: env.CONVERSATION_SUMMARY_RATE_VERSION_ID,
   });
 
   return policy.success ? policy.data : null;
@@ -34,14 +32,7 @@ export function requireConversationSummaryPolicy(
 ): void {
   const selected = readConversationSummaryPolicy(env);
 
-  if (
-    !selected ||
-    selected.model !== pinned.model ||
-    selected.budgetId !== pinned.budgetId ||
-    selected.rateVersionId !== pinned.rateVersionId
-  ) {
-    throw new Error(
-      "Conversation summary inference is disabled or its selected allowance changed.",
-    );
+  if (!selected || selected.model !== pinned.model) {
+    throw new Error("Conversation summary inference is disabled or its selected model changed.");
   }
 }

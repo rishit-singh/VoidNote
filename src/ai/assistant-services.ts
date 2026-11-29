@@ -9,13 +9,13 @@ import {
   readAssistantTranscriptEvidence,
 } from "../db/assistant";
 import { createConversationSummaryRepository } from "../db/conversation-summaries";
-import { createInferenceRepository } from "../db/inference";
 import { createWorkspaceRepository } from "../db/repository";
 import {
   createResearchEvidenceRepository,
   createResearchRepository,
   createResearchRunsRepository,
 } from "../db/research";
+import { createUsageRepository } from "../db/usage";
 import { executionTrace } from "../telemetry/execution";
 import type { AssistantExecution, AssistantServices } from "./assistant";
 import {
@@ -59,12 +59,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
   function enabled(current: AssistantExecution): boolean {
     const configured = readAssistantPolicy(env);
 
-    return Boolean(
-      configured &&
-      configured.model === current.policy.model &&
-      configured.budgetId === current.policy.budgetId &&
-      configured.rateVersionId === current.policy.rateVersionId,
-    );
+    return Boolean(configured && configured.model === current.policy.model);
   }
 
   return {
@@ -113,10 +108,8 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
       }
 
       await withJobDatabase(env, (db) =>
-        createInferenceRepository(db).reserve({
+        createUsageRepository(db).claimInference({
           workspaceId: input.workspaceId,
-          budgetId: input.policy.budgetId,
-          rateVersionId: input.policy.rateVersionId,
           requestId: input.requestId,
           model: input.policy.model,
           inputTokenBound: input.inputTokenBound,

@@ -384,7 +384,6 @@ export class WorkspaceFixture {
               configured: false,
               provider: "slack",
               connection: "unavailable",
-              budgetConfigured: false,
               receipts: [],
               linkReceipts: [],
             }),

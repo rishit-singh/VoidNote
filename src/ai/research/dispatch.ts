@@ -1,5 +1,5 @@
-import { createInferenceRepository } from "../../db/inference";
 import { createResearchRepository } from "../../db/research";
+import { createUsageRepository } from "../../db/usage";
 import { withJobDatabase } from "../jobs";
 import { researchWorkflowId } from "./identity";
 import type { ResearchExecutionKey } from "./ports";
@@ -86,7 +86,7 @@ export async function reconcileResearch(env: ResearchDispatchEnvironment, limit 
   const settlements = await Promise.allSettled(
     usage.map(async (receipt) => {
       await withJobDatabase(env, async (db) => {
-        await createInferenceRepository(db).settle({
+        await createUsageRepository(db).recordInference({
           workspaceId: receipt.workspaceId,
           requestId: receipt.operationId,
           ...receipt.usage,

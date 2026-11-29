@@ -7,9 +7,8 @@ import { and, eq } from "drizzle-orm";
 import { pinResearchRunPolicy } from "../../src/config/research-runs";
 import { runResearchRun, type ResearchRunEnvironment } from "../../src/ai/research/runs/runtime";
 import { createResearchRunsRepository } from "../../src/db/research/runs";
-import { inferenceBudgets, inferenceRates, inferenceReceipts } from "../../src/db/inference-schema";
+import { inferenceUsage, serviceUsage } from "../../src/db/usage-schema";
 import { applicationEvents } from "../../src/db/activity-schema";
-import { serviceBudgetOperations, serviceBudgets } from "../../src/db/service-budget-schema";
 import { db, setupDatabase, sql, teardownDatabase, workspace } from "./fixture";
 
 const model = "test/research-run-runtime";
@@ -25,10 +24,8 @@ function makePolicy(discovery = false, maxSources = 2) {
     promptVersion: "research-extract-v2",
     provider: "workers-ai",
     sourceProvider: discovery ? "firecrawl" : "direct",
-    ...(discovery ? { serviceBudgetId: randomUUID(), searchUnitBound: 10 } : {}),
+    ...(discovery ? { searchUnitBound: 10 } : {}),
     model,
-    budgetId: randomUUID(),
-    rateVersionId: randomUUID(),
     maxOutputTokens: 1024,
     maxInputTokens: 16_000,
     contextWindowTokens: 32_000,
@@ -86,32 +83,6 @@ function modelResponse(sourceId: string): ProviderResponse {
 async function fixture(options: RuntimeFixtureOptions = {}) {
   const scope = await workspace();
   const policy = makePolicy(options.discoverSources, options.maxSources);
-  const rateVersionId = policy.rateVersionId;
-  const budgetId = policy.budgetId;
-  await db.insert(inferenceRates).values({
-    id: rateVersionId,
-    provider: "workers-ai",
-    model,
-    currency: "USD",
-    inputMicroUsdPerMillionTokens: 1_000_000,
-    outputMicroUsdPerMillionTokens: 1_000_000,
-  });
-  await db.insert(inferenceBudgets).values({
-    workspaceId: scope.workspaceId,
-    id: budgetId,
-    rateVersionId,
-    limitMicroUsd: 1_000_000,
-    approvedAt: new Date(),
-  });
-  if (options.discoverSources && policy.serviceBudgetId) {
-    await db.insert(serviceBudgets).values({
-      workspaceId: scope.workspaceId,
-      provider: "firecrawl",
-      id: policy.serviceBudgetId,
-      limitUnits: 100,
-      approvedAt: new Date(),
-    });
-  }
 
   const repository = createResearchRunsRepository(db);
   const request = {
@@ -185,12 +156,9 @@ async function fixture(options: RuntimeFixtureOptions = {}) {
 async function inferenceReceipt(workspaceId: string, requestId: string) {
   const [receipt] = await db
     .select()
-    .from(inferenceReceipts)
+    .from(inferenceUsage)
     .where(
-      and(
-        eq(inferenceReceipts.workspaceId, workspaceId),
-        eq(inferenceReceipts.requestId, requestId),
-      ),
+      and(eq(inferenceUsage.workspaceId, workspaceId), eq(inferenceUsage.requestId, requestId)),
     );
   assert.ok(receipt);
   return receipt;
@@ -477,31 +445,17 @@ void describe("research-run runtime with isolated database and local AI binding"
     assert.equal(f.calls.count, 0);
     const [operation] = await db
       .select()
-      .from(serviceBudgetOperations)
+      .from(serviceUsage)
       .where(
         and(
-          eq(serviceBudgetOperations.workspaceId, f.workspaceId),
-          eq(serviceBudgetOperations.provider, "firecrawl"),
-          eq(serviceBudgetOperations.operationId, primary.operationId),
+          eq(serviceUsage.workspaceId, f.workspaceId),
+          eq(serviceUsage.provider, "firecrawl"),
+          eq(serviceUsage.operationId, primary.operationId),
         ),
       );
     assert.ok(operation);
     assert.equal(operation.actualUnits, 3);
     assert.ok(operation.settledAt);
-
-    const [budget] = await db
-      .select()
-      .from(serviceBudgets)
-      .where(
-        and(
-          eq(serviceBudgets.workspaceId, f.workspaceId),
-          eq(serviceBudgets.provider, "firecrawl"),
-          eq(serviceBudgets.id, f.policy.serviceBudgetId!),
-        ),
-      );
-    assert.ok(budget);
-    assert.equal(budget.reservedUnits, 0);
-    assert.equal(budget.settledUnits, 3);
   });
 
   void it("recovers a transient final-publication failure from saved inference without replay", async () => {
@@ -583,7 +537,7 @@ void describe("research-run runtime with isolated database and local AI binding"
     assert.equal(events.length, 0);
   });
 
-  void it("keeps an unknown-usage inference hold and does not replay the model", async () => {
+  void it("keeps an unknown-usage execution receipt and does not replay the model", async () => {
     const f = await fixture({ missingUsage: true });
     const first = await runResearchRun(f.env, f.key, new AbortController().signal);
     assert.equal(first.status, "failed");
@@ -596,17 +550,10 @@ void describe("research-run runtime with isolated database and local AI binding"
     assert.equal(receipt.settledAt, null);
     assert.equal(question.inferenceState, "submitted");
 
-    const [budget] = await db
-      .select()
-      .from(inferenceBudgets)
-      .where(
-        and(
-          eq(inferenceBudgets.workspaceId, f.workspaceId),
-          eq(inferenceBudgets.id, f.policy.budgetId),
-        ),
-      );
-    assert.ok(budget);
-    assert.ok(budget.reservedMicroUsd > 0);
+    assert.equal(receipt.inputTokens, null);
+    assert.equal(receipt.outputTokens, null);
+    assert.ok(receipt.inputTokenBound > 0);
+    assert.equal(receipt.maxOutputTokens, f.policy.maxOutputTokens);
 
     const replay = await runResearchRun(f.env, f.key, new AbortController().signal);
     assert.equal(replay.status, "failed");

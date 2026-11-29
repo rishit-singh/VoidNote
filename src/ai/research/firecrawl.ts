@@ -186,13 +186,6 @@ export function createFirecrawlResearchDiscovery(
         throw new Error("Firecrawl returned more web results than the pinned request limit.");
       }
 
-      if (
-        result.data.creditsUsed !== undefined &&
-        result.data.creditsUsed > (policy.searchUnitBound ?? 0)
-      ) {
-        throw new Error("Firecrawl usage exceeded the reserved service-unit bound.");
-      }
-
       const retrievedAt = new Date().toISOString();
 
       const sources: ResearchSource[] = [];

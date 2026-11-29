@@ -1,7 +1,7 @@
 import { researchRunPolicySchema } from "../../config/research-runs";
 import { researchAgentScopeSchema } from "../../contracts/research/agent";
 import { WorkspaceError } from "../../contracts/workspace";
-import { createInferenceRepository } from "../../db/inference";
+import { createUsageRepository } from "../../db/usage";
 import { createResearchAgentOperationsRepository } from "../../db/research/agent-operations";
 import { createResearchRunsRepository } from "../../db/research/runs";
 import type {
@@ -131,11 +131,9 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
           throw new WorkspaceError("conflict", "Research model operation cannot be resubmitted.");
         }
 
-        await createInferenceRepository(db).reserve({
+        await createUsageRepository(db).claimInference({
           workspaceId: scope.workspaceId,
           requestId: scope.requestId,
-          budgetId: policy.budgetId,
-          rateVersionId: policy.rateVersionId,
           model: policy.model,
           inputTokenBound: scope.inputTokenBound,
           maxOutputTokens: policy.maxOutputTokens,

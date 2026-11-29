@@ -19,10 +19,6 @@ const policy = researchPolicySchema.parse({
   provider: "workers-ai",
   sourceProvider: "firecrawl",
   model: "fixture",
-  budgetId: randomUUID(),
-  rateVersionId: randomUUID(),
-  serviceBudgetId: randomUUID(),
-  searchUnitBound: 7,
   maxSourceBytes: 1000,
   maxDiscoveryBytes: 20_000,
   maxDiscoveredSources: 2,
@@ -41,31 +37,25 @@ const page = {
 };
 
 void describe("bounded Firecrawl research adapter", () => {
-  void it("does not choose discovery without its credential, budget, and conservative bound", () => {
+  void it("chooses discovery with its enabled flag and credential alone", () => {
     const base = {
       RESEARCH_ENABLED: "true",
       RESEARCH_MODEL: "fixture",
-      RESEARCH_BUDGET_ID: randomUUID(),
-      RESEARCH_RATE_VERSION_ID: randomUUID(),
       RESEARCH_DISCOVERY_ENABLED: "true",
       FIRECRAWL_API_KEY: "test-secret",
     };
-    assert.equal(readResearchPolicy(base)?.sourceProvider, "direct");
+    assert.equal(readResearchPolicy(base)?.sourceProvider, "firecrawl");
     assert.equal(
       readResearchPolicy({
         ...base,
-        RESEARCH_SERVICE_BUDGET_ID: randomUUID(),
-        RESEARCH_SEARCH_UNIT_BOUND: "6",
+        FIRECRAWL_API_KEY: "",
       })?.sourceProvider,
       "direct",
     );
-    const configured = readResearchPolicy({
-      ...base,
-      RESEARCH_SERVICE_BUDGET_ID: randomUUID(),
-      RESEARCH_SEARCH_UNIT_BOUND: "7",
-    });
+    const configured = readResearchPolicy(base);
     assert.equal(configured?.sourceProvider, "firecrawl");
-    assert.equal(configured?.searchUnitBound, 7);
+    assert.equal(configured?.searchUnitBound, undefined);
+    assert.equal(configured?.serviceBudgetId, undefined);
   });
 
   void it("requests full-page markdown once and returns bounded source artifacts, not snippets", async () => {
@@ -355,13 +345,13 @@ void describe("durable source discovery fence", () => {
       },
       extraction: { extract: () => Promise.resolve({ output: {}, usage: null }) },
       admission: { admit: () => Promise.resolve(), settle: () => Promise.resolve() },
-      serviceBudget: {
-        reserve: () => {
+      serviceUsage: {
+        claim: () => {
           serviceStages.push("reserve");
           reserveAttempts++;
           if (reserveAttempts === 1) {
             return Promise.reject(
-              new WorkspaceError("service_unavailable", "allowance unavailable"),
+              new WorkspaceError("service_unavailable", "usage recording unavailable"),
             );
           }
 
@@ -374,7 +364,7 @@ void describe("durable source discovery fence", () => {
           }
           return Promise.resolve({ status: "created" });
         },
-        settle: () => {
+        record: () => {
           serviceStages.push("settle");
           return Promise.resolve();
         },
@@ -399,8 +389,15 @@ void describe("durable source discovery fence", () => {
     assert.equal(execution.status, "running");
 
     await runResearchItem(key, ports);
+    assert.equal(searches, 0);
+    assert.deepEqual(serviceStages, ["reserve", "reserve", "reserve"]);
+    assert.equal(execution.status, "needs-input");
+
+    execution.status = "queued";
+    execution.discovery.operationId = randomUUID();
+    await runResearchItem(key, ports);
     assert.equal(searches, 1);
-    assert.deepEqual(serviceStages, ["reserve", "reserve", "reserve", "search"]);
+    assert.deepEqual(serviceStages, ["reserve", "reserve", "reserve", "reserve", "search"]);
     assert.equal(execution.discovery.state, "started");
     assert.equal(execution.status, "needs-input");
 
@@ -522,9 +519,9 @@ void describe("durable source discovery fence", () => {
       },
       extraction: { extract: () => Promise.resolve({ output: {}, usage: null }) },
       admission: { admit: () => Promise.resolve(), settle: () => Promise.resolve() },
-      serviceBudget: {
-        reserve: () => Promise.resolve({ status: "created" }),
-        settle: () => {
+      serviceUsage: {
+        claim: () => Promise.resolve({ status: "created" }),
+        record: () => {
           settlementAttempts++;
           if (settlementAttempts === 1) return Promise.reject(new Error("database unavailable"));
           return Promise.resolve();

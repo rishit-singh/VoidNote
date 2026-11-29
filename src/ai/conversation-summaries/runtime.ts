@@ -3,7 +3,7 @@ import {
   requireConversationSummaryPolicy,
 } from "../../config/conversation-summary";
 import { createConversationSummaryRepository } from "../../db/conversation-summaries";
-import { createInferenceRepository } from "../../db/inference";
+import { createUsageRepository } from "../../db/usage";
 import { withJobDatabase } from "../jobs";
 import { createConversationSummaryModel } from "./model";
 import type { ConversationSummaryRuntime } from "./ports";
@@ -31,20 +31,12 @@ export function createConversationSummaryRuntime(
     async reserve(execution, inputTokenBound) {
       requireEnabled(execution.policy);
       await withJobDatabase(env, async (db) => {
-        const ledger = createInferenceRepository(db);
-
-        const rate = await ledger.getRate(execution.policy.rateVersionId);
-
-        if (!rate || rate.provider !== "workers-ai" || rate.model !== execution.policy.model) {
-          throw new Error("Conversation summary rate does not match its pinned provider/model.");
-        }
+        const ledger = createUsageRepository(db);
 
         requireEnabled(execution.policy);
-        await ledger.reserve({
+        await ledger.claimInference({
           workspaceId: execution.workspaceId,
           requestId: execution.jobId,
-          budgetId: execution.policy.budgetId,
-          rateVersionId: execution.policy.rateVersionId,
           model: execution.policy.model,
           inputTokenBound,
           maxOutputTokens: execution.policy.maxOutputTokens,
@@ -53,8 +45,8 @@ export function createConversationSummaryRuntime(
     },
     async settle(key, usage) {
       await withJobDatabase(env, (db) =>
-        createInferenceRepository(db)
-          .settle({
+        createUsageRepository(db)
+          .recordInference({
             workspaceId: key.workspaceId,
             requestId: key.jobId,
             ...usage,

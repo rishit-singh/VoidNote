@@ -44,7 +44,7 @@ void test("bundled native skill source exposes real instructions and eval resour
   );
 });
 
-void test("activation fails closed without an explicit separate model/budget/rate selection", () => {
+void test("activation requires an enabled model but ignores obsolete allowance configuration", () => {
   assert.equal(readAssistantPolicy({}), null);
   assert.equal(readAssistantPolicy({ ASSISTANT_ENABLED: "true" }), null);
   assert.equal(
@@ -53,8 +53,8 @@ void test("activation fails closed without an explicit separate model/budget/rat
       ASSISTANT_MODEL: "@cf/fixture/local-only",
       ASSISTANT_BUDGET_ID: "10000000-0000-4000-8000-000000000001",
       ASSISTANT_RATE_VERSION_ID: "unregistered-name",
-    }),
-    null,
+    })?.model,
+    "@cf/fixture/local-only",
   );
   assert.equal(
     readAssistantPolicy({

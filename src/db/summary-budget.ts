@@ -4,6 +4,8 @@ import { summaryUsageMicroUsd } from "../ai/runtime/budget";
 import { idSchema, WorkspaceError } from "../contracts/workspace";
 import type { Database } from "./repository";
 import { analysisJobs, summaryInferenceBudgets, summaryInferenceReservations } from "./schema";
+import { createUsageRepository } from "./usage";
+import { inferenceUsage } from "./usage-schema";
 
 type ReserveSummaryBudget = {
   budgetId: string;
@@ -31,6 +33,56 @@ function validTokenCount(value: number) {
 
 export function createSummaryBudgetRepository(db: Database) {
   return {
+    async claimInference(input: {
+      workspaceId: string;
+      jobId: string;
+      model: string;
+      inputTokenBound: number;
+      maxOutputTokens: number;
+    }): Promise<void> {
+      await db.transaction(async (tx) => {
+        // Keep the historical job lock order and reject legacy receipts too:
+        // an old hold can represent an unknown provider submission.
+        const [job] = await tx
+          .select({ status: analysisJobs.status, policy: analysisJobs.policy })
+          .from(analysisJobs)
+          .where(
+            and(eq(analysisJobs.workspaceId, input.workspaceId), eq(analysisJobs.id, input.jobId)),
+          )
+          .for("update");
+        if (
+          !job ||
+          !["queued", "running"].includes(job.status) ||
+          job.policy.model !== input.model ||
+          job.policy.maxOutputTokens !== input.maxOutputTokens
+        ) {
+          throw new WorkspaceError("conflict", "Summary execution is no longer active.");
+        }
+        const [legacy] = await tx
+          .select({ jobId: summaryInferenceReservations.jobId })
+          .from(summaryInferenceReservations)
+          .where(
+            and(
+              eq(summaryInferenceReservations.workspaceId, input.workspaceId),
+              eq(summaryInferenceReservations.jobId, input.jobId),
+            ),
+          );
+        if (legacy) {
+          throw new WorkspaceError(
+            "conflict",
+            "Summary inference was already claimed for this job.",
+          );
+        }
+        await createUsageRepository(tx).claimInference({
+          workspaceId: input.workspaceId,
+          requestId: input.jobId,
+          model: input.model,
+          inputTokenBound: input.inputTokenBound,
+          maxOutputTokens: input.maxOutputTokens,
+        });
+      });
+    },
+
     async reserve(input: ReserveSummaryBudget): Promise<void> {
       if (
         !idSchema.safeParse(input.budgetId).success ||
@@ -80,6 +132,21 @@ export function createSummaryBudgetRepository(db: Database) {
           );
         }
 
+        const [currentReceipt] = await tx
+          .select({ requestId: inferenceUsage.requestId })
+          .from(inferenceUsage)
+          .where(
+            and(
+              eq(inferenceUsage.workspaceId, input.workspaceId),
+              eq(inferenceUsage.requestId, input.jobId),
+            ),
+          );
+        if (currentReceipt) {
+          throw new WorkspaceError(
+            "conflict",
+            "Summary inference was already claimed for this job.",
+          );
+        }
         const [existing] = await tx
           .select({ jobId: summaryInferenceReservations.jobId })
           .from(summaryInferenceReservations)

@@ -24,7 +24,6 @@ export const connectorStatusSchema = z
     configured: z.boolean(),
     provider: z.literal("slack"),
     connection: z.enum(["not_connected", "pending", "connected", "revoked", "unavailable"]),
-    budgetConfigured: z.boolean(),
     receipts: z.array(connectorReceiptSchema).max(10),
     linkReceipts: z.array(connectorLinkReceiptSchema).max(5),
   })

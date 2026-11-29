@@ -5,20 +5,15 @@ import { after, before, test } from "node:test";
 import { pinResearchRunPolicy } from "../../src/config/research-runs";
 import { createResearchAgentOperationsRepository } from "../../src/db/research/agent-operations";
 import { createResearchRunsRepository } from "../../src/db/research/runs";
-import { createServiceBudgetRepository } from "../../src/db/service-budgets";
+import { createUsageRepository } from "../../src/db/usage";
 import { createOperations, type ResearchRunEnvironment } from "../../src/server/research/worker";
-import { db, setupDatabase, sql, teardownDatabase, workspace } from "./fixture";
+import { db, setupDatabase, teardownDatabase, workspace } from "./fixture";
 
 before(setupDatabase);
 after(teardownDatabase);
 
 void test("V3 retrieval persists Firecrawl evidence and usage once across exact replay", async () => {
   const member = await workspace();
-  const budgetId = randomUUID();
-  await sql`
-    insert into service_budgets (workspace_id, provider, id, limit_units, approved_at)
-    values (${member.workspaceId}, 'firecrawl', ${budgetId}, 10, now())
-  `;
   const connectionString = process.env.TEST_DATABASE_URL!;
   const databaseUrl = new URL(connectionString);
   const env: ResearchRunEnvironment = {
@@ -44,11 +39,7 @@ void test("V3 retrieval persists Firecrawl evidence and usage once across exact 
       promptVersion: "research-extract-v2",
       provider: "workers-ai",
       model: "isolated-test-model",
-      budgetId: randomUUID(),
-      rateVersionId: randomUUID(),
       sourceProvider: "firecrawl",
-      serviceBudgetId: budgetId,
-      searchUnitBound: 7,
     },
     "research-workflow-v3",
   );
@@ -102,12 +93,13 @@ void test("V3 retrieval persists Firecrawl evidence and usage once across exact 
     assert.deepEqual(await operations.executeTool("retrieve_source", { url }, context), result);
     assert.equal(calls, 1);
     assert.equal((await runs.loadWork(key))?.sources.length, 1);
-    const [budget] = await sql`
-      select reserved_units, settled_units from service_budgets
-      where workspace_id=${member.workspaceId} and id=${budgetId}
-    `;
-    assert.equal(Number(budget!.reserved_units), 0);
-    assert.equal(Number(budget!.settled_units), 1);
+    const usage = await createUsageRepository(db).claimService({
+      workspaceId: member.workspaceId,
+      provider: "firecrawl",
+      operationId: context.operationId,
+    });
+    assert.equal(usage.status, "settled");
+    assert.equal(Number(usage.operation.actualUnits), 1);
 
     const failedOperationId = randomUUID();
     globalThis.fetch = (input: RequestInfo | URL) => {
@@ -204,12 +196,10 @@ void test("V3 retrieval persists Firecrawl evidence and usage once across exact 
     assert.equal(calls, 2, "An adapter exception before fetch must not reach the provider.");
 
     const reservedOperationId = randomUUID();
-    await createServiceBudgetRepository(db).reserve({
+    await createUsageRepository(db).claimService({
       workspaceId: member.workspaceId,
       provider: "firecrawl",
-      budgetId,
       operationId: reservedOperationId,
-      maximumUnits: 1,
     });
     const blocked = await operations.executeTool(
       "retrieve_source",

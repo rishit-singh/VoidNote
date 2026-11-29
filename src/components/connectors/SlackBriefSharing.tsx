@@ -191,8 +191,7 @@ export function SlackBriefSharing(props: {
     !storageFailure &&
     !pending &&
     !unresolvedReceipt &&
-    (lockIntent || (Boolean(briefId) && Boolean(channelId))) &&
-    props.status.budgetConfigured;
+    (lockIntent || (Boolean(briefId) && Boolean(channelId)));
 
   return (
     <section className="flex flex-col gap-4 py-7" aria-labelledby="slack-sharing-title">
@@ -267,11 +266,6 @@ export function SlackBriefSharing(props: {
                 ? "Check existing share"
                 : "Share saved brief"}
           </Button>
-          {!props.status.budgetConfigured && (
-            <p className="m-0 text-sm text-vn-muted">
-              Sharing requires a configured service budget and operation bound.
-            </p>
-          )}
           {unresolvedReceipt && (
             <p className="m-0 text-sm text-vn-muted">
               A previous Slack share has an unknown outcome. Resolve it before starting another

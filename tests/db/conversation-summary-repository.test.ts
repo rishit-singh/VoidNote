@@ -28,6 +28,7 @@ import {
 } from "../../src/db/conversation-summary-schema";
 import { workspaceMemberships, workspaces } from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
+import { createUsageRepository } from "../../src/db/usage";
 import {
   db,
   note,
@@ -682,6 +683,46 @@ void describe("derived idle conversation summaries", () => {
       .from(conversationSummaryJobs)
       .where(eq(conversationSummaryJobs.id, key.jobId));
     assert.equal(job?.inputBytes, rendered.inputBytes);
+  });
+
+  void it("recovers terminal budget-free execution receipts without authorizing inference replay", async () => {
+    const ledger = createUsageRepository(db);
+    for (const status of ["failed", "succeeded"] as const) {
+      const f = await fixture();
+      await messages(f, 20);
+      const selected = conversationSummaryPolicySchema.parse({
+        ...policy,
+        budgetId: undefined,
+        rateVersionId: undefined,
+      });
+      const key = await enqueue(f, selected);
+      await summaries.begin(key);
+      const claim = {
+        workspaceId: f.workspaceId,
+        requestId: key.jobId,
+        model: selected.model,
+        inputTokenBound: 2000,
+        maxOutputTokens: selected.maxOutputTokens,
+      };
+      await ledger.claimInference(claim);
+      if (status === "failed") {
+        await summaries.fail(key, "Terminal failure with unknown provider usage");
+      } else {
+        await summaries.publish(key, "Completed result with deferred usage");
+      }
+      assert.equal(
+        (await summaries.pending(100)).find((pending) => pending.jobId === key.jobId)?.recoveryOnly,
+        true,
+      );
+      await assert.rejects(ledger.claimInference(claim));
+      await ledger.recordInference({
+        workspaceId: f.workspaceId,
+        requestId: key.jobId,
+        inputTokens: 1000,
+        outputTokens: 100,
+      });
+      assert.ok(!(await summaries.pending(100)).some((pending) => pending.jobId === key.jobId));
+    }
   });
 
   void it("retains terminal accounting recovery only for a matching unsettled pinned reservation", async () => {

@@ -10,6 +10,7 @@ import { resolveSummaryPrompt } from "../src/ai/summary/instructions";
 import { idSchema } from "../src/contracts/workspace";
 import type { Database } from "../src/db/repository";
 import * as schema from "../src/db/schema";
+import { inferenceUsage } from "../src/db/usage-schema";
 import {
   summaryQualityFixtures,
   type SummaryQualityFixture,
@@ -334,7 +335,6 @@ async function collect(
   }
   const { job, summary } = row;
   if (
-    !job.policy.budgetId ||
     summary.provenance.promptVersion !== job.policy.promptVersion ||
     summary.provenance.model !== job.policy.model ||
     summary.provenance.schemaVersion !== job.policy.schemaVersion ||
@@ -348,19 +348,29 @@ async function collect(
       "Saved result provenance does not match the selected fixture and pinned policy.",
     );
   }
-  const [reservation] = await tx
+  const [usageRecord] = await tx
     .select()
-    .from(schema.summaryInferenceReservations)
-    .where(
-      and(
-        eq(schema.summaryInferenceReservations.workspaceId, workspaceId),
-        eq(schema.summaryInferenceReservations.jobId, jobId),
-        eq(schema.summaryInferenceReservations.budgetId, job.policy.budgetId),
-      ),
-    )
+    .from(inferenceUsage)
+    .where(and(eq(inferenceUsage.workspaceId, workspaceId), eq(inferenceUsage.requestId, job.id)))
     .limit(1);
-  if (!reservation) {
-    throw new Error("The completed job has no reservation in its pinned persistent allowance.");
+  // Historical jobs can predate standalone usage records. Read their original
+  // reservation only when no new record exists and the policy pins a legacy budget.
+  let reservation: typeof schema.summaryInferenceReservations.$inferSelect | undefined;
+  if (!usageRecord && job.policy.budgetId) {
+    [reservation] = await tx
+      .select()
+      .from(schema.summaryInferenceReservations)
+      .where(
+        and(
+          eq(schema.summaryInferenceReservations.workspaceId, workspaceId),
+          eq(schema.summaryInferenceReservations.jobId, job.id),
+          eq(schema.summaryInferenceReservations.budgetId, job.policy.budgetId),
+        ),
+      )
+      .limit(1);
+  }
+  if (!usageRecord && !reservation) {
+    throw new Error("The completed job has no usage record or historical reservation.");
   }
 
   const derived = applicationFixture(fixture, workspaceId, jobId);
@@ -428,7 +438,13 @@ async function collect(
       verification:
         "Registered template resolved at collection using the completed job's pinned prompt version.",
     },
-    execution: { job, summary, reservation },
+    execution: {
+      job,
+      summary,
+      usage: usageRecord,
+      usageSource: usageRecord ? "inference-usage" : "historical-summary-reservation",
+      reservation,
+    },
     submission,
     evaluation: evaluateSummaryQuality(derived, submission),
   };

@@ -10,6 +10,7 @@ import {
 import { idSchema, WorkspaceError } from "../../contracts/workspace";
 import { inferenceBudgets, inferenceRates, inferenceReceipts } from "../inference-schema";
 import type { Database } from "../repository";
+import { inferenceUsage } from "../usage-schema";
 
 export type ReserveInference = {
   workspaceId: string;
@@ -161,7 +162,17 @@ export function createInferenceRepository(db: Database) {
       return db.transaction(async (tx) => {
         await lockRequest(tx, input.workspaceId, input.requestId);
 
-        if (await readReceipt(tx, input.workspaceId, input.requestId)) {
+        const [usage] = await tx
+          .select()
+          .from(inferenceUsage)
+          .where(
+            and(
+              eq(inferenceUsage.workspaceId, input.workspaceId),
+              eq(inferenceUsage.requestId, input.requestId),
+            ),
+          );
+
+        if (usage || (await readReceipt(tx, input.workspaceId, input.requestId))) {
           // A lost acknowledgement is an uncertain provider outcome. Even an
           // exact replay after settlement can never authorize another execution.
           throw new WorkspaceError("conflict", "Inference request was already admitted.");

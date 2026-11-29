@@ -36,7 +36,6 @@ function connectorStatus(overrides: Partial<ConnectorStatus> = {}): ConnectorSta
     configured: false,
     provider: "slack",
     connection: "unavailable",
-    budgetConfigured: false,
     receipts: [],
     linkReceipts: [],
     ...overrides,
@@ -183,7 +182,6 @@ test("share retries the exact durable command after a lost response and reload",
       enabled: true,
       configured: true,
       connection: "connected",
-      budgetConfigured: true,
     }),
   );
   state.loseFirstShareResponse = true;

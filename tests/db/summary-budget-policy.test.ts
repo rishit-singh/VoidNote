@@ -20,7 +20,7 @@ void test("Summary acceptance defaults to none and only overrides reasoning when
     SUMMARY_MODEL: summaryBudgetPricing.model,
     SUMMARY_BUDGET_ID: budgetId,
   };
-  const defaults = summaryPolicy(summaryBudgetPricing.model, budgetId);
+  const defaults = summaryPolicy(summaryBudgetPricing.model);
   assert.deepEqual(readSummaryPolicy(env), defaults);
   assert.deepEqual(readSummaryPolicy({ ...env, SUMMARY_REASONING_EFFORT: "none" }), defaults);
   assert.deepEqual(readSummaryPolicy({ ...env, SUMMARY_REASONING_EFFORT: "low" }), {
@@ -42,13 +42,12 @@ void test("Summary acceptance fails closed for invalid or incomplete configurati
     { SUMMARY_ENABLED: "false" },
     { SUMMARY_MODEL: "" },
     { SUMMARY_MODEL: "invalid-model" },
-    { SUMMARY_BUDGET_ID: "" },
-    { SUMMARY_BUDGET_ID: "invalid-budget" },
   ]) {
     assert.equal(readSummaryPolicy({ ...env, ...overrides }), null);
   }
   assert.equal(readSummaryPolicy({}), null);
   assert.equal(readSummaryPolicy({ SUMMARY_ENABLED: "true" }), null);
+  assert.ok(readSummaryPolicy({ ...env, SUMMARY_BUDGET_ID: "obsolete-and-ignored" }));
 });
 
 void test("new Summary reasoning selection leaves persisted and historical policy pins intact", () => {

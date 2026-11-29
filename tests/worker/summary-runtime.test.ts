@@ -484,7 +484,8 @@ void test(
     await worker.modelStarted;
     assert.deepEqual(await worker.dispatch("/start"), { workflowId });
     assert.equal(worker.modelCalls.length, 1);
-    assert.deepEqual(worker.reservations, [[workspaceId, jobId, policy, null]]);
+    assert.deepEqual(worker.reservations[0]?.slice(0, 3), [workspaceId, jobId, policy]);
+    assert.ok(Number(worker.reservations[0]?.[3]) > 0);
     const modelRequest = modelRequestSchema.parse(worker.modelCalls[0]);
     assert.deepEqual(
       modelRequest.tools.map((tool) => tool.name),
@@ -545,13 +546,14 @@ void test(
     worker.releaseModel();
     const result = await worker.settled();
     assert.equal(result.workflow.status, "complete", JSON.stringify(result));
-    assert.deepEqual(worker.reservations, [[workspaceId, jobId, policy, null]]);
+    assert.deepEqual(worker.reservations[0]?.slice(0, 3), [workspaceId, jobId, policy]);
+    assert.ok(Number(worker.reservations[0]?.[3]) > 0);
     assert.equal(worker.modelCalls.length, 1);
   },
 );
 
 void test(
-  "budget rejection fails without provider execution or another reservation on exact replay",
+  "claim rejection fails without provider execution or another claim on exact replay",
   { timeout: 30_000 },
   async (t) => {
     const worker = startWorker(t, analysis);
@@ -561,7 +563,8 @@ void test(
     assert.equal(result.workflow.status, "errored", JSON.stringify(result));
     assert.equal(result.agent.state.inferenceStarted, false);
     assert.equal(worker.jobStatus(), "blocked");
-    assert.deepEqual(worker.reservations, [[workspaceId, jobId, policy, null]]);
+    assert.deepEqual(worker.reservations[0]?.slice(0, 3), [workspaceId, jobId, policy]);
+    assert.ok(Number(worker.reservations[0]?.[3]) > 0);
     assert.deepEqual(worker.inferenceEvents, ["reservation-started", "reservation-rejected"]);
     assert.deepEqual(worker.modelCalls, []);
     assert.deepEqual(worker.publications, []);
@@ -576,10 +579,10 @@ void test(
 );
 
 void test(
-  "request-sized admission measures final tools and settles only reported usage",
+  "budget-free admission measures final tools and records only reported usage",
   { timeout: 30_000 },
   async (t) => {
-    const worker = startWorker(t, analysis, { usageAccounting: true });
+    const worker = startWorker(t, analysis);
     await worker.dispatch("/start");
     const result = await worker.settled();
     assert.equal(result.workflow.status, "complete");

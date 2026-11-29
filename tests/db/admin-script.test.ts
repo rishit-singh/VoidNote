@@ -12,14 +12,6 @@ const manifest = {
   version: 1,
   workspaceId,
   model: "@cf/example/model",
-  rate: {
-    id: "11000000-0000-4000-8000-000000000001",
-    provider: "workers-ai",
-    inputMicroUsdPerMillionTokens: 300_000,
-    outputMicroUsdPerMillionTokens: 1_200_000,
-  },
-  assistant: { id: "11000000-0000-4000-8000-000000000002", limitMicroUsd: 500_000 },
-  research: { id: "11000000-0000-4000-8000-000000000003", limitMicroUsd: 500_000 },
   researchSearchUnitBound: 7,
 };
 
@@ -28,6 +20,23 @@ void test("admin arguments require explicit staging target and workspace", () =>
     parseAdminArguments(["status", "--target", "production", "--workspace", workspaceId]),
   );
   assert.throws(() => parseAdminArguments(["configure", "--target", "staging"]));
+});
+
+void test("configure prints settings and rejects the removed apply flag", () => {
+  const args = [
+    "configure",
+    "--target",
+    "local",
+    "--workspace",
+    workspaceId,
+    "--manifest",
+    "settings.json",
+  ];
+  assert.equal(parseAdminArguments(args).manifestPath, "settings.json");
+  assert.throws(() => parseAdminArguments([...args, "--apply"]));
+  assert.throws(() =>
+    parseAdminArguments(["configure", "--target", "local", "--workspace", workspaceId]),
+  );
 });
 
 void test("staging target permits only the configured direct host or verified session pooler", () => {
@@ -55,18 +64,27 @@ void test("staging target permits only the configured direct host or verified se
   );
 });
 
-void test("manifest requires distinct inference allowances and a valid explicit search-unit bound", () => {
-  assert.equal(validateManifest(manifest, workspaceId).firecrawl, undefined);
+void test("manifest accepts model settings without allowances and defaults discovery off", () => {
+  assert.deepEqual(validateManifest(manifest, workspaceId), {
+    ...manifest,
+    researchDiscoveryEnabled: false,
+  });
+  assert.equal(
+    validateManifest({ ...manifest, researchDiscoveryEnabled: true }, workspaceId)
+      .researchDiscoveryEnabled,
+    true,
+  );
+});
+
+void test("manifest validates search bounds, model lines and workspace identity", () => {
   assert.throws(() => validateManifest({ ...manifest, researchSearchUnitBound: 6 }, workspaceId));
   assert.throws(() =>
     validateManifest(
-      { ...manifest, research: { ...manifest.research, id: manifest.assistant.id } },
+      { ...manifest, model: "@cf/example/model\nASSISTANT_ENABLED=true" },
       workspaceId,
     ),
   );
-  assert.throws(() =>
-    validateManifest({ ...manifest, rate: { ...manifest.rate, provider: "other" } }, workspaceId),
-  );
+  assert.throws(() => validateManifest({ ...manifest, model: "" }, workspaceId));
   assert.throws(() =>
     validateManifest(
       { ...manifest, workspaceId: "11000000-0000-4000-8000-000000000099" },

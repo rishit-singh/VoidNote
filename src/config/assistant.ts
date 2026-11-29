@@ -11,8 +11,9 @@ export const assistantPolicySchema = z.object({
     "assistant-skills-v6",
   ]),
   model: z.string().trim().min(1).max(200),
-  budgetId: z.uuid(),
-  rateVersionId: z.uuid(),
+  // Historical policies remain readable; new executions do not use allowances.
+  budgetId: z.uuid().optional(),
+  rateVersionId: z.uuid().optional(),
   reasoningEffort: z.enum(["none", "low", "high"]).default("none"),
   // Keep historical omissions compatible; new admissions reserve v4's retrieval budget.
   maxSteps: z.number().int().min(1).max(10).default(4),
@@ -44,8 +45,6 @@ export function readAssistantPolicy(env: AssistantPolicyEnvironment): AssistantP
     // Leave a final tool-free synthesis step after skill activation and paging.
     maxSteps: 8,
     model: env.ASSISTANT_MODEL,
-    budgetId: env.ASSISTANT_BUDGET_ID,
-    rateVersionId: env.ASSISTANT_RATE_VERSION_ID,
   });
 
   return result.success ? result.data : null;

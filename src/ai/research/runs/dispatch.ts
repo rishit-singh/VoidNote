@@ -1,8 +1,7 @@
 import { researchRunPolicySchema } from "../../../config/research-runs";
 import type { ResearchRunExecutionKey } from "../../../contracts/research/runs";
-import { createInferenceRepository } from "../../../db/inference";
 import { createResearchRunsRepository } from "../../../db/research/runs";
-import { createServiceBudgetRepository } from "../../../db/service-budgets";
+import { createUsageRepository } from "../../../db/usage";
 import { researchAgentName } from "../agent-identity";
 import { settleResearchAgentOperations } from "../agent-settlement";
 import {
@@ -189,7 +188,7 @@ export async function reconcileResearchRuns(env: ResearchRunEnvironment, limit =
     Promise.allSettled(
       settled.map((operation) =>
         withJobDatabase(env, (db) =>
-          createServiceBudgetRepository(db).settle({
+          createUsageRepository(db).recordService({
             workspaceId: operation.workspaceId,
             provider: "firecrawl",
             operationId: operation.operationId,
@@ -205,7 +204,7 @@ export async function reconcileResearchRuns(env: ResearchRunEnvironment, limit =
             return;
           }
 
-          await createInferenceRepository(db).settle({
+          await createUsageRepository(db).recordInference({
             workspaceId: operation.workspaceId,
             requestId: operation.operationId,
             ...operation.usage,

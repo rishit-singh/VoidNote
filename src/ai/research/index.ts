@@ -21,7 +21,7 @@ export type {
   ResearchExtractionInput,
   ResearchExtractionProvider,
   ResearchFactCheckpoint,
-  ResearchServiceBudgetPort,
+  ResearchServiceUsagePort,
   ResearchSource,
   SourceResearchProvider,
 } from "./ports";

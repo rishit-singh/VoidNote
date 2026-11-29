@@ -1,8 +1,14 @@
 import { researchRunPolicySchema } from "../../config/research-runs";
-import { researchAgentScopeSchema } from "../../contracts/research/agent";
+import {
+  researchAgentScopeSchema,
+  researchMemoryRecallInputSchema,
+} from "../../contracts/research/agent";
 import { WorkspaceError } from "../../contracts/workspace";
 import { createUsageRepository } from "../../db/usage";
+import { createResearchMemoryOperations } from "../../db/assistant";
+import { loadSummaryResearchContext } from "../../ai/summary/service";
 import { createResearchAgentOperationsRepository } from "../../db/research/agent-operations";
+import { replayResearchAgentPublication } from "../../db/research/agent-publication";
 import { createResearchRunsRepository } from "../../db/research/runs";
 import type {
   ResearchAgentRunKey,
@@ -27,6 +33,30 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
     }
 
     const policy = researchRunPolicySchema.parse(work.policy);
+    const origin = work.input.summaryOrigin;
+    let summaryContext;
+
+    if (origin) {
+      if (!env.RECORDING_ARTIFACTS || !env.HYPERDRIVE) {
+        throw new WorkspaceError("service_unavailable", "Summary evidence storage is unavailable.");
+      }
+      const source = await loadSummaryResearchContext(
+        { HYPERDRIVE: env.HYPERDRIVE, RECORDING_ARTIFACTS: env.RECORDING_ARTIFACTS },
+        { id: work.actorId, email: null },
+        key.workspaceId,
+        origin.summaryId,
+      );
+      if (source.reference.snapshotId !== origin.snapshotId) {
+        throw new WorkspaceError("conflict", "Research summary evidence changed.");
+      }
+      summaryContext = {
+        summary: source.summary,
+        snapshotId: origin.snapshotId,
+        claims:
+          source.researchTargets?.claims.filter((claim) => origin.targetKeys.includes(claim.key)) ??
+          [],
+      };
+    }
 
     const scope = researchAgentScopeSchema.parse({
       workspaceId: key.workspaceId,
@@ -34,9 +64,15 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       actorId: work.actorId,
       operationId: key.runId,
       question: work.input.question,
-      questions: work.questions.map(({ id, question }) => ({ id, question })),
+      questions: work.questions.map(({ id, question, key, maxAgeDays }) => ({
+        id,
+        question,
+        ...(key ? { key } : {}),
+        ...(maxAgeDays === undefined ? {} : { maxAgeDays }),
+      })),
       noteId: work.input.noteId ?? null,
       personId: work.input.personId ?? null,
+      ...(summaryContext ? { summaryContext } : {}),
       sourceUrls: work.input.sourceUrls,
       discoverSources: work.input.discoverSources,
       timeframe: work.input.timeframe ?? { mode: "unspecified" },
@@ -72,6 +108,20 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       await assertActive(context);
       const current = await execution(context);
 
+      if (name === "memory_recall") {
+        const request = researchMemoryRecallInputSchema.parse(input);
+
+        const memories = await withResearchRunDatabase(env, (db) =>
+          createResearchMemoryOperations(db).recall({
+            workspaceId: current.scope.workspaceId,
+            runId: current.scope.runId,
+            ...request,
+          }),
+        );
+
+        return { ok: true, memories };
+      }
+
       const handlers = await createResearchAgentEvidenceTools(
         env,
         current.scope,
@@ -81,6 +131,12 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       return handlers[name](input);
     },
     async publishReport(scope, input, operationId) {
+      const replay = await withResearchRunDatabase(env, (db) =>
+        replayResearchAgentPublication(db, { ...scope, operationId }, input),
+      );
+      if (replay) {
+        return replay;
+      }
       const current = await execution(scope);
 
       // Lost publication acknowledgements are reconciled by the adapter's exact
@@ -110,6 +166,8 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       const policy = current.policy;
 
       if (
+        !Number.isSafeInteger(scope.inputTokenBound) ||
+        scope.inputTokenBound <= 0 ||
         scope.inputTokenBound > policy.maxInputTokens ||
         scope.inputTokenBound + policy.maxOutputTokens > policy.contextWindowTokens
       ) {

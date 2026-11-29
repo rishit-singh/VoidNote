@@ -7,6 +7,7 @@ export {
   assistantOutputLeaseSchema,
   assistantOutputScopeSchema,
 } from "./output.ts";
+export { ObsoleteResearchMemorySourceError } from "./research-memory";
 
 const id = z.uuid();
 
@@ -32,7 +33,18 @@ export const assistantTurnStatusSchema = z.enum([
 ]);
 
 export const assistantSourceSchema = z.object({
-  kind: z.enum(["note", "summary", "transcript", "person", "message", "url", "memory", "artifact"]),
+  kind: z.enum([
+    "note",
+    "summary",
+    "transcript",
+    "person",
+    "message",
+    "url",
+    "memory",
+    "artifact",
+    "research-finding",
+    "research-report",
+  ]),
   id: z.string().min(1).max(2000),
   label: z.string().max(300),
   revision: z.number().int().nonnegative().optional(),
@@ -51,6 +63,15 @@ export const assistantSourceSchema = z.object({
   runId: id.optional(),
   researchRunId: id.optional(),
   researchBatchId: id.optional(),
+  researchReportVersion: z.literal("research-report-v1").optional(),
+  researchReportDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  researchFindingDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   startSeconds: z.number().nonnegative().max(7200).optional(),
   endSeconds: z.number().nonnegative().max(7200).optional(),
 });

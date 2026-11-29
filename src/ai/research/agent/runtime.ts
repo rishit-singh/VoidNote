@@ -18,9 +18,35 @@ type PendingUsage = {
 
 const usagePrefix = "research-workflow-usage:";
 
+const cancellationFenceKey = "research-workflow-cancelled";
+
+const pendingStartKey = "research-workflow-pending-start";
+
 /** Worker binding composition: capture raw usage before settlement can fail. */
 export class ResearchWorkflowAgent extends NativeAgent {
+  #starting: Promise<string> | null = null;
+
   async startResearch(key: ResearchAgentRunKey): Promise<string> {
+    if (this.#starting) {
+      return this.#starting;
+    }
+
+    const starting = this.#startResearch(key);
+
+    this.#starting = starting;
+
+    try {
+      return await starting;
+    } finally {
+      this.#starting = null;
+    }
+  }
+
+  async #startResearch(key: ResearchAgentRunKey): Promise<string> {
+    if (await this.ctx.storage.get<boolean>(cancellationFenceKey)) {
+      return key.runId;
+    }
+
     const execution = await createOperations(this.env).execution(key);
 
     if (execution.policy.executionVersion !== "research-workflow-v3") {
@@ -31,13 +57,58 @@ export class ResearchWorkflowAgent extends NativeAgent {
       return key.runId;
     }
 
-    return this.runWorkflow("RESEARCH_INVESTIGATION_WORKFLOW", key, {
+    if (await this.ctx.storage.get<boolean>(cancellationFenceKey)) {
+      return key.runId;
+    }
+
+    // Retain uncertainty across eviction/lost create acknowledgements. Cancellation
+    // cannot acknowledge an absent instance while this intent is unresolved.
+    await this.ctx.storage.put(pendingStartKey, key);
+
+    const workflowId = await this.runWorkflow("RESEARCH_INVESTIGATION_WORKFLOW", key, {
       id: key.runId,
       agentBinding: "RESEARCH_WORKFLOW_AGENT",
     });
+
+    // Cancellation can interleave with the remote create, even after its active
+    // Postgres read. Never leave that late-created Workflow running.
+    if (await this.ctx.storage.get<boolean>(cancellationFenceKey)) {
+      await this.#terminateStartedWorkflow(key.runId);
+    }
+
+    await this.ctx.storage.delete(pendingStartKey);
+
+    return workflowId;
+  }
+
+  async #terminateStartedWorkflow(runId: string): Promise<void> {
+    const instance = await this.env.RESEARCH_INVESTIGATION_WORKFLOW.get(runId);
+
+    const status = await instance.status();
+
+    if (!["complete", "errored", "terminated"].includes(status.status)) {
+      await instance.terminate();
+    }
   }
 
   async cancelResearch(): Promise<void> {
+    // Write before the first external await. Later starts, including after DO
+    // eviction, cannot cross this fence.
+    await this.ctx.storage.put(cancellationFenceKey, true);
+
+    if (this.#starting) {
+      // A rejected create is reconciled from its durable intent below; absence
+      // is not proof that an uncertain remote create cannot complete later.
+      await Promise.allSettled([this.#starting]);
+    }
+
+    const pending = await this.ctx.storage.get<ResearchAgentRunKey>(pendingStartKey);
+
+    if (pending) {
+      await this.#terminateStartedWorkflow(pending.runId);
+      await this.ctx.storage.delete(pendingStartKey);
+    }
+
     const submissions = await this.listSubmissions({ limit: 20 });
 
     await Promise.all(

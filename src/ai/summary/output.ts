@@ -6,9 +6,11 @@ import { validateSummaryAnalysis } from "../context";
 import {
   projectSummaryDraft,
   projectSummaryDraftV7,
+  projectSummaryResearchTargets,
   summaryDraftSchema,
   summaryDraftV6Schema,
   summaryDraftV7Schema,
+  summaryDraftV9Schema,
 } from "./draft";
 import { resolveSummaryPrompt } from "./instructions";
 
@@ -24,6 +26,10 @@ export class SummaryOutputValidationError extends Error {
 export function summaryModelOutputSchema(version: string): z.ZodObject {
   resolveSummaryPrompt(version);
 
+  if (version === "summary-v9") {
+    return summaryDraftV9Schema;
+  }
+
   if (version === "summary-v7" || version === "summary-v8") {
     return summaryDraftV7Schema;
   }
@@ -38,6 +44,13 @@ export function summaryModelOutputSchema(version: string): z.ZodObject {
 export function interpretSummaryOutput(version: string, input: unknown, context: SummaryContext) {
   resolveSummaryPrompt(version);
   try {
+    if (version === "summary-v9") {
+      const { researchTargets, ...draft } = summaryDraftV9Schema.parse(input);
+      projectSummaryResearchTargets(researchTargets, context);
+
+      return projectSummaryDraftV7(draft, context);
+    }
+
     if (version === "summary-v7" || version === "summary-v8") {
       return projectSummaryDraftV7(input, context);
     }
@@ -48,6 +61,25 @@ export function interpretSummaryOutput(version: string, input: unknown, context:
   } catch {
     // Validation diagnostics may embed private source/model text. Expose only a
     // stable domain error; the durable submission retains the private draft.
+    throw new SummaryOutputValidationError();
+  }
+}
+
+export function interpretSummaryResearchTargets(
+  version: string,
+  input: unknown,
+  context: SummaryContext,
+) {
+  if (version !== "summary-v9") {
+    return null;
+  }
+
+  try {
+    return projectSummaryResearchTargets(
+      summaryDraftV9Schema.parse(input).researchTargets,
+      context,
+    );
+  } catch {
     throw new SummaryOutputValidationError();
   }
 }

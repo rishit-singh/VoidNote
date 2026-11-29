@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import type { Principal } from "../../contracts/workspace";
+import { loadSummaryResearchSource } from "../../db/analysis/repository";
 import { createUsageRepository } from "../../db/usage";
 import type { ContextReference } from "../context";
 import { contextReferenceSchema, readSummarySnapshot, validateSummaryContext } from "../context";
@@ -8,7 +10,11 @@ import type { SummaryPolicy, SummaryUsage } from "../runtime";
 import { summaryPolicySchema } from "../runtime";
 import type { SummaryEnvironment } from "./agent";
 import { renderSummaryPrompt } from "./instructions";
-import { interpretSummaryOutput, SummaryOutputValidationError } from "./output";
+import {
+  interpretSummaryOutput,
+  interpretSummaryResearchTargets,
+  SummaryOutputValidationError,
+} from "./output";
 
 export async function getSummaryExecution(
   env: SummaryEnvironment,
@@ -146,7 +152,32 @@ export async function publishSummary(
     throw new SummaryOutputValidationError();
   }
 
-  return withAnalysisDatabase(env, (repo) => repo.publish(workspaceId, jobId, reference, analysis));
+  const researchTargets = interpretSummaryResearchTargets(job.policy.promptVersion, input, context);
+
+  return withAnalysisDatabase(env, (repo) =>
+    repo.publish(workspaceId, jobId, reference, analysis, researchTargets),
+  );
+}
+
+/** Authorized exact saved summary + original immutable passage identities/quotes. */
+export async function loadSummaryResearchContext(
+  env: Pick<SummaryEnvironment, "HYPERDRIVE" | "RECORDING_ARTIFACTS">,
+  principal: Principal,
+  workspaceId: string,
+  summaryId: string,
+) {
+  const source = await withJobDatabase(env, (db) =>
+    db.transaction((tx) => loadSummaryResearchSource(tx, principal, workspaceId, summaryId)),
+  );
+  const context = await readSummarySnapshot(
+    env.RECORDING_ARTIFACTS,
+    workspaceId,
+    source.summary.jobId,
+    source.reference,
+    source.maxContextBytes,
+  );
+
+  return { ...source, context };
 }
 
 export async function failSummary(

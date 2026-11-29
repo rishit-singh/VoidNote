@@ -475,6 +475,10 @@ export const noteSummaries = pgTable(
     snapshotId: uuid("snapshot_id").notNull(),
     source: jsonb("source").$type<import("../contracts/analysis").TranscriptVersion>().notNull(),
     analysis: jsonb("analysis").$type<import("../contracts/analysis").SummaryAnalysis>().notNull(),
+    researchTargets:
+      jsonb("research_targets").$type<
+        import("../contracts/analysis/research-targets").SummaryResearchTargets
+      >(),
     provenance: jsonb("provenance")
       .$type<import("../contracts/analysis").SummaryProvenance>()
       .notNull(),

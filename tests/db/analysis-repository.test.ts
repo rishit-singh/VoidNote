@@ -14,6 +14,14 @@ import { summaryPolicy, type SummaryPolicy } from "../../src/ai/runtime";
 import type { SummaryAnalysis } from "../../src/contracts/analysis";
 import { WorkspaceError } from "../../src/contracts/workspace";
 import { createAnalysisRepository } from "../../src/db/analysis";
+import { isSummaryResearchSourceCurrent } from "../../src/db/analysis/repository";
+import { pinResearchRunPolicy } from "../../src/config/research-runs";
+import {
+  admitSummaryResearch,
+  readSummaryResearchStatus,
+} from "../../src/db/research/summary-admission";
+import { researchRunCommands, researchRuns } from "../../src/db/research-runs-schema";
+import { applicationEvents } from "../../src/db/activity-schema";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { createRecordingRepository } from "../../src/db/recording-repository";
 import { createWorkspaceRepository } from "../../src/db/repository";
@@ -251,6 +259,80 @@ async function waitForDatabaseBlock(waiterPid: number, blockerPid: number) {
 }
 
 void describe("summary job repository", () => {
+  void it("publishes a manifest atomically, replays automatic admission and fences stale research", async () => {
+    const f = await fixture();
+    const { job, context, reference, analysis } = await prepared(f);
+    const summary = await repo.publish(f.workspaceId, job.id, reference, analysis, {
+      version: "summary-research-v1",
+      coverage: "complete",
+      gaps: [],
+      people: [],
+      claims: [
+        {
+          key: "r1",
+          statement: "Check the release date.",
+          personKeys: [],
+          citations: analysis.quickSummary[0]!.citations,
+        },
+      ],
+    });
+    assert.ok(summary);
+    const [event] = await db
+      .select()
+      .from(applicationEvents)
+      .where(
+        and(eq(applicationEvents.workspaceId, f.workspaceId), eq(applicationEvents.id, summary.id)),
+      );
+    assert.equal(event?.payload.resultId, summary.id);
+    const origin = { summaryId: summary.id, snapshotId: context.snapshotId, targetKeys: ["r1"] };
+    const current = () =>
+      db.transaction((tx) =>
+        isSummaryResearchSourceCurrent(tx, f.principal, f.workspaceId, origin),
+      );
+    assert.equal(await current(), true);
+    const researchPolicy = pinResearchRunPolicy(
+      {
+        version: "research-v1",
+        promptVersion: "research-extract-v2",
+        provider: "workers-ai",
+        sourceProvider: "firecrawl",
+        model: "@cf/test/research",
+      },
+      "research-workflow-v3",
+    );
+    await admitSummaryResearch(db, event.payload, researchPolicy);
+    const first = await readSummaryResearchStatus(db, f.principal, f.workspaceId, summary.id);
+    const assignment = first.targets.find((target) => target.kind === "assignment")!;
+    assert.equal(assignment.status, "admitted");
+    assert.ok(assignment.runId);
+    await admitSummaryResearch(db, event.payload, researchPolicy);
+    assert.deepEqual(
+      await readSummaryResearchStatus(db, f.principal, f.workspaceId, summary.id),
+      first,
+    );
+    const commands = await db
+      .select()
+      .from(researchRunCommands)
+      .where(eq(researchRunCommands.workspaceId, f.workspaceId));
+    assert.equal(commands.length, 1);
+    const [run] = await db
+      .select()
+      .from(researchRuns)
+      .where(eq(researchRuns.workspaceId, f.workspaceId));
+    assert.deepEqual((run!.payload as { summaryOrigin: unknown }).summaryOrigin, origin);
+    await workspaceRepo.saveNote(f.principal, f.workspaceId, {
+      commandId: randomUUID(),
+      id: f.noteId,
+      expectedRevision: f.note.revision,
+      content: { title: "Changed after publication", transcript: f.note.transcript },
+    });
+    assert.equal(await current(), false);
+    assert.equal(
+      (await readSummaryResearchStatus(db, f.principal, f.workspaceId, summary.id)).summaryId,
+      summary.id,
+    );
+  });
+
   void it("coalesces duplicate automatic admissions and rejects obsolete source events", async () => {
     const f = await fixture();
     const source = { runId: f.runId, generation: 1 };

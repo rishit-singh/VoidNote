@@ -9,6 +9,17 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
 
 ## Start here
 
+- Before substantive planning, architecture changes, or cross-layer implementation,
+  load `grounded-implementation-planning`. Read the governing plans and trace the
+  current contracts and consumers before claiming a capability is missing or
+  proposing a parallel system. A high-level checklist is not a sufficient plan:
+  name the owning files/functions, proposed payloads, persistence/acknowledgement
+  boundaries, compatibility, and intended user-visible acceptance.
+- Preserve the approved product destination. Change a plan only for explicit user
+  direction or demonstrated constraints/failures, explaining the smallest
+  necessary deviation. Distinguish absent functionality from existing but
+  disconnected functionality. Reuse existing owners and preserve supported
+  contract semantics; do not redefine completion around a standalone subsystem.
 - Read the relevant source and current implementation notes before changing behavior.
 - `docs/2026-11-14-recording-ux-reset.md` records the recording-first baseline.
   May documents are historical snapshots, not current architecture requirements.
@@ -17,6 +28,10 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
 - The delivery roadmap lives at
   `/Users/rishit/.opencode/plan/voidnote/2026-11-13-00-shipping-plan.md` when available.
   Reconcile its status against code and deployment evidence; do not assume it is current.
+- For profile research and shared memory, reconcile
+  `/Users/rishit/.opencode/plan/voidnote/2026-11-25-demo-delivery.md` with later
+  execution replans. The intended destination is sourced findings on the mentioned
+  people's profiles; a general investigation detail page does not replace it.
 - Preserve existing user changes. Do not commit, push, deploy, or rewrite applied
   migrations without authorization for that action.
 
@@ -67,7 +82,10 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
   merely wrap a single call site.
 - Workers AI, Think and ThinkWorkflow are approved for the bounded summary proof.
   Keep inference disabled until a model/environment/budget is explicitly selected.
-  Memory writes, overlap auto-application and Ask/tool policies still need agreement.
+  The November 29 profile-research slice authorizes summary-triggered research and
+  provenance-bearing memory of published person findings using the existing
+  memory lifecycle. It does not authorize overwriting authored profile fields.
+  Overlap auto-application and unrelated Ask/tool policies still need agreement.
 
 ## State architecture
 

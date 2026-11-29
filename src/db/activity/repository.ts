@@ -47,9 +47,17 @@ export async function appendApplicationEvent(tx: Transaction, value: Application
     return;
   }
 
-  const subscribers: Array<"activity-v1" | "automatic-summary-v1"> = ["activity-v1"];
+  const subscribers: Array<
+    "activity-v1" | "automatic-summary-v1" | "automatic-research-v1" | "research-memory-v1"
+  > = ["activity-v1"];
   if (event.type === "transcript.ready" || event.type === "transcript.corrected") {
     subscribers.push("automatic-summary-v1");
+  }
+  if (event.type === "summary.published") {
+    subscribers.push("automatic-research-v1");
+  }
+  if (event.type === "research.completed" && event.runId) {
+    subscribers.push("research-memory-v1");
   }
   await tx.insert(eventDeliveries).values(
     subscribers.map((subscriber) => ({

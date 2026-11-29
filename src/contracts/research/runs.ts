@@ -1,6 +1,19 @@
 import { z } from "zod";
 
 import type { Principal } from "../workspace";
+import { researchFactRequestSchema } from "./index";
+
+export const researchSummaryOriginSchema = z
+  .object({
+    summaryId: z.string().min(1),
+    snapshotId: z.string().min(1),
+    targetKeys: z.array(z.string().min(1)).min(1).max(12),
+  })
+  .strict();
+
+export const researchFactQuestionSchema = researchFactRequestSchema.extend({
+  questionId: z.uuid(),
+});
 
 export const RESEARCH_MAIN_QUESTION_MAX_CHARACTERS = 2000;
 
@@ -57,6 +70,12 @@ export const researchRunDetailSchema = z
     workspaceId: z.uuid(),
     noteId: z.uuid().nullable(),
     personId: z.uuid().nullable(),
+    personRevision: z.number().int().positive().nullable().optional(),
+    contactRevision: z.number().int().nonnegative().nullable().optional(),
+    factRequests: z.array(researchFactQuestionSchema).max(8).default([]),
+    sourceUrls: z.array(z.url()).default([]),
+    subquestions: z.array(z.string()).default([]),
+    summaryOrigin: researchSummaryOriginSchema.optional(),
     question: z.string(),
     status: researchRunStatusSchema,
     stage: researchRunStageSchema,
@@ -88,6 +107,10 @@ export const requestResearchRunSchema = z
     subquestions: z.array(z.string().trim().min(3).max(500)).max(5).default([]),
     noteId: z.uuid().nullable().optional(),
     personId: z.uuid().nullable().optional(),
+    expectedProfileRevision: z.number().int().positive().optional(),
+    expectedContactRevision: z.number().int().nonnegative().optional(),
+    factRequests: z.array(researchFactRequestSchema).min(1).max(8).optional(),
+    summaryOrigin: researchSummaryOriginSchema.optional(),
     sourceUrls: z.array(z.url().max(2048)).max(6).default([]),
     discoverSources: z.boolean().default(false),
     timeframe: z
@@ -99,6 +122,22 @@ export const requestResearchRunSchema = z
       .optional(),
   })
   .strict()
+  .refine(
+    (input) =>
+      !(
+        input.factRequests ||
+        input.expectedProfileRevision !== undefined ||
+        input.expectedContactRevision !== undefined
+      ) || !!input.personId,
+    { message: "Profile fact requests and revisions require a person." },
+  )
+  .refine(
+    (input) =>
+      !input.factRequests ||
+      (input.subquestions.length === 0 &&
+        new Set(input.factRequests.map((fact) => fact.key)).size === input.factRequests.length),
+    { message: "Fact requests require unique keys and no additional subquestions." },
+  )
   .refine(
     (input) =>
       new Set(input.subquestions.map((question) => question.toLowerCase())).size ===
@@ -126,6 +165,7 @@ export type ResearchRunLookupInput = z.infer<typeof researchRunLookupInputSchema
 
 export const researchRunListInputSchema = z
   .object({
+    personId: z.uuid().optional(),
     noteId: z.uuid().optional(),
     threadId: z.uuid().optional(),
     status: z.enum(["active", "finished", "all"]).default("all"),

@@ -8,9 +8,11 @@ import { createAnalysisRepository } from "../db/analysis";
 import { createContactRepository } from "../db/contacts";
 import { createRecordingRepository } from "../db/recording-repository";
 import { createWorkspaceRepository } from "../db/repository";
+import { createContactResearchHistoryRepository } from "../db/research";
 import { processingRuns } from "../db/schema";
 import { createTranscriptCorrectionRepository } from "../db/transcript-correction-repository";
 import { assistantModelEvidence } from "./assistant/evidence";
+import { contactResearchFacts } from "./assistant-research-facts";
 import { withJobDatabase } from "./jobs";
 
 type Environment = { HYPERDRIVE: { connectionString: string } };
@@ -176,6 +178,29 @@ export function createAssistantReaders(
         createContactRepository(db).getMany(principal, workspaceId, ids),
       );
 
+      const research = new Map<string, ReturnType<typeof contactResearchFacts>>();
+
+      if (groups.includes("researchFacts")) {
+        // Bound database concurrency independently of the requested contact count.
+        for (const person of contacts) {
+          const history = await withJobDatabase(env, (db) =>
+            createContactResearchHistoryRepository(db).list(
+              principal,
+              workspaceId,
+              person.personId,
+            ),
+          );
+          research.set(
+            person.personId,
+            contactResearchFacts(history, {
+              personId: person.personId,
+              person: person.personRevision,
+              contact: person.revision,
+            }),
+          );
+        }
+      }
+
       return contacts.map((person) => ({
         id: person.personId,
         displayName: person.displayName,
@@ -190,6 +215,9 @@ export function createAssistantReaders(
             }
           : {}),
         ...(groups.includes("publicLinks") ? { links: person.links } : {}),
+        ...(groups.includes("researchFacts")
+          ? { researchFacts: research.get(person.personId) }
+          : {}),
         updatedAt: person.updatedAt,
       }));
     },

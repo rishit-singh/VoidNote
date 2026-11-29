@@ -4,11 +4,36 @@ import { MutationObserver } from "@tanstack/react-query";
 
 import { queryPolicy } from "@/config/query";
 import type { AnalysisJob, SummaryOverview } from "@/contracts/analysis";
+import type { SummaryResearchStatus } from "@/contracts/analysis";
 import { ApiError, asApiError, rpcCall } from "@/lib/api-error";
 import { getQueryRuntime, notifyQueryChange, type QueryRuntime } from "@/lib/query-runtime";
 
 const ACTIVE_INTERVAL_MS = 1_500;
 const summaryRequestFlights = new Map<string, Promise<AnalysisJob>>();
+
+export function summaryResearchAdmissionPending(status: SummaryResearchStatus | undefined) {
+  if (!status?.manifest) {
+    return false;
+  }
+
+  return (
+    status.targets.length === 0 || status.targets.some((target) => target.status === "pending")
+  );
+}
+
+/** Immutable Summary identity scopes status; only unfinished admission polls. */
+export function summaryResearchStatusQueryOptions(workspaceId: string, summaryId: string) {
+  return getQueryRuntime().trpc.summaries.researchStatus.queryOptions(
+    { workspaceId, summaryId },
+    {
+      enabled: !!workspaceId && !!summaryId,
+      staleTime: queryPolicy.staleTimeMs,
+      trpc: { abortOnUnmount: true },
+      refetchInterval: (query) =>
+        summaryResearchAdmissionPending(query.state.data) ? ACTIVE_INTERVAL_MS : false,
+    },
+  );
+}
 
 export function summaryOverviewQueryOptions(workspaceId: string, noteId: string) {
   return getQueryRuntime().trpc.summaries.overview.queryOptions(

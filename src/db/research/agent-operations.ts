@@ -1,7 +1,12 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 
-import type { ResearchRunExecutionKey } from "../../contracts/research/runs";
+import { RESEARCH_OPERATION_PAYLOAD_MAX_BYTES } from "../../config/research-runs";
+import {
+  type ResearchRunExecutionKey,
+  researchSummaryOriginSchema,
+} from "../../contracts/research/runs";
 import { WorkspaceError } from "../../contracts/workspace";
+import { isSummaryResearchSourceCurrent } from "../analysis";
 import { contactDetails } from "../contact-schema";
 import type { Database } from "../repository";
 import { researchAgentOperations } from "../research-agent-schema";
@@ -48,12 +53,29 @@ async function lockLiveRun(tx: Transaction, key: ResearchRunExecutionKey) {
       personId: researchRuns.personId,
       personRevision: researchRuns.personRevision,
       contactRevision: researchRuns.contactRevision,
+      payload: researchRuns.payload,
     })
     .from(researchRuns)
     .where(and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)))
     .limit(1);
 
   if (!hint) {
+    return null;
+  }
+
+  const origin = researchSummaryOriginSchema
+    .optional()
+    .parse((hint.payload as { summaryOrigin?: unknown }).summaryOrigin);
+
+  if (
+    origin &&
+    !(await isSummaryResearchSourceCurrent(
+      tx,
+      { id: hint.actorId, email: null },
+      key.workspaceId,
+      origin,
+    ))
+  ) {
     return null;
   }
 
@@ -153,7 +175,7 @@ async function lockLiveRun(tx: Transaction, key: ResearchRunExecutionKey) {
 
 export function createResearchAgentOperationsRepository(db: Database | Transaction) {
   async function prepare(key: ResearchAgentOperationKey, input: OperationInput) {
-    assertBound(input.payload, 50_000, "payload");
+    assertBound(input.payload, RESEARCH_OPERATION_PAYLOAD_MAX_BYTES, "payload");
 
     return db.transaction(async (tx) => {
       await tx.execute(

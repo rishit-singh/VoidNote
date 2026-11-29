@@ -61,7 +61,7 @@ function safeCitationHref(rawUrl: string) {
   }
 }
 
-function RunStatus({ run }: { run: ResearchRunDetail }) {
+export function RunStatus({ run }: { run: ResearchRunDetail }) {
   const quality = run.quality ?? run.report?.quality ?? null;
 
   return (
@@ -83,7 +83,7 @@ function RunStatus({ run }: { run: ResearchRunDetail }) {
   );
 }
 
-function RunFinding({ finding }: { finding: ResearchRunDetail["findings"][number] }) {
+export function RunFinding({ finding }: { finding: ResearchRunDetail["findings"][number] }) {
   return (
     <article className="flex flex-col gap-2">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1">

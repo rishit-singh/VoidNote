@@ -1,7 +1,10 @@
 import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 
 import type { ResearchRunPolicy } from "../../config/research-runs";
-import { researchRunPolicySchema } from "../../config/research-runs";
+import {
+  PROFILE_RESEARCH_MAX_QUESTIONS,
+  researchRunPolicySchema,
+} from "../../config/research-runs";
 import {
   type RequestResearchRun,
   requestResearchRunSchema,
@@ -17,6 +20,7 @@ import {
 } from "../../contracts/research/runs";
 import { type Principal, WorkspaceError } from "../../contracts/workspace";
 import { appendApplicationEvent } from "../activity";
+import { isSummaryResearchSourceCurrent } from "../analysis";
 import { assistantThreads, assistantTurns } from "../assistant-schema";
 import { contactDetails } from "../contact-schema";
 import type { Database } from "../repository";
@@ -30,6 +34,7 @@ import {
   researchRunSources,
 } from "../research-runs-schema";
 import { notes, people, workspaceMemberships, workspaces } from "../schema";
+import { summaryResearchTargets } from "../summary-research-schema";
 import { lockResearchOriginTurn } from "./assistant-context";
 import { createResearchEvidenceRepository } from "./evidence";
 
@@ -77,6 +82,7 @@ function requestIdentity(value: unknown) {
 
   delete rest.commandId;
   delete rest.originTurnId;
+  delete rest.factQuestions;
 
   return typeof rest.question === "string"
     ? { ...rest, question: normalizedQuestion(rest.question) }
@@ -116,6 +122,7 @@ async function lockLiveRunScope(
       personId: researchRuns.personId,
       personRevision: researchRuns.personRevision,
       contactRevision: researchRuns.contactRevision,
+      payload: researchRuns.payload,
     })
     .from(researchRuns)
     .where(and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)))
@@ -141,6 +148,20 @@ async function lockLiveRunScope(
     .limit(1);
 
   if (!membership) {
+    return null;
+  }
+
+  const summaryOrigin = (hint.payload as RequestResearchRun).summaryOrigin;
+
+  if (
+    summaryOrigin &&
+    !(await isSummaryResearchSourceCurrent(
+      tx,
+      { id: hint.actorId, email: null },
+      key.workspaceId,
+      summaryOrigin,
+    ))
+  ) {
     return null;
   }
 
@@ -276,11 +297,21 @@ async function detail(
     .filter((question) => question.outcome === "pending" || question.outcome === "failed")
     .map((question) => question.error ?? question.question);
 
+  const payload = run.payload as RequestResearchRun & {
+    factQuestions?: ResearchRunDetail["factRequests"];
+  };
+
   return researchRunDetailSchema.parse({
     id: run.id,
     workspaceId,
     noteId: run.noteId,
     personId: run.personId,
+    personRevision: run.personRevision,
+    contactRevision: run.contactRevision,
+    factRequests: payload.factQuestions ?? [],
+    subquestions: payload.subquestions ?? [],
+    sourceUrls: payload.sourceUrls ?? [],
+    summaryOrigin: payload.summaryOrigin,
     question: run.question,
     status: run.status,
     stage: run.stage,
@@ -304,6 +335,11 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     const input = requestResearchRunSchema.parse(raw);
 
     const payload = { ...input, originTurnId: originTurnId ?? null };
+
+    const admissionPolicy =
+      policy && input.factRequests
+        ? { ...policy, maxQuestions: PROFILE_RESEARCH_MAX_QUESTIONS }
+        : policy;
 
     return db.transaction(async (tx) => {
       await authorize(tx, principal, input.workspaceId);
@@ -339,6 +375,88 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         return detail(tx, input.workspaceId, receipt.runId);
       }
 
+      if (
+        input.summaryOrigin &&
+        !(await isSummaryResearchSourceCurrent(
+          tx,
+          principal,
+          input.workspaceId,
+          input.summaryOrigin,
+        ))
+      ) {
+        throw new WorkspaceError("conflict", "The research summary source is no longer current.");
+      }
+
+      if (input.noteId) {
+        const [note] = await tx
+          .select({ id: notes.id })
+          .from(notes)
+          .where(
+            and(
+              eq(notes.workspaceId, input.workspaceId),
+              eq(notes.id, input.noteId),
+              isNull(notes.deletedAt),
+            ),
+          )
+          .for("share")
+          .limit(1);
+
+        if (!note) {
+          throw new WorkspaceError("not_found", "Research note was not found.");
+        }
+      }
+
+      // Lock identity before semantic reuse as well as fresh admission.
+      let personContext: { personRevision: number; contactRevision: number } | null = null;
+
+      if (input.personId) {
+        const [person] = await tx
+          .select({ revision: people.revision })
+          .from(people)
+          .where(
+            and(
+              eq(people.workspaceId, input.workspaceId),
+              eq(people.id, input.personId),
+              isNull(people.deletedAt),
+            ),
+          )
+          .for("share")
+          .limit(1);
+
+        if (!person) {
+          throw new WorkspaceError("not_found", "Research person was not found.");
+        }
+
+        const [contact] = await tx
+          .select({ revision: contactDetails.revision })
+          .from(contactDetails)
+          .where(
+            and(
+              eq(contactDetails.workspaceId, input.workspaceId),
+              eq(contactDetails.personId, input.personId),
+            ),
+          )
+          .for("share")
+          .limit(1);
+
+        personContext = {
+          personRevision: person.revision,
+          contactRevision: contact?.revision ?? 0,
+        };
+
+        if (
+          (input.expectedProfileRevision !== undefined &&
+            input.expectedProfileRevision !== personContext.personRevision) ||
+          (input.expectedContactRevision !== undefined &&
+            input.expectedContactRevision !== personContext.contactRevision)
+        ) {
+          throw new WorkspaceError(
+            "conflict",
+            "Research profile changed. Refresh before requesting research.",
+          );
+        }
+      }
+
       const recent = await tx
         .select()
         .from(researchRuns)
@@ -361,22 +479,55 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         .limit(50);
 
       const duplicate = recent.find(
-        (run) => canonical(requestIdentity(run.payload)) === canonical(requestIdentity(payload)),
+        (run) =>
+          canonical(requestIdentity(run.payload)) === canonical(requestIdentity(payload)) &&
+          run.personRevision === (personContext?.personRevision ?? null) &&
+          run.contactRevision === (personContext?.contactRevision ?? null),
       );
 
       if (
         duplicate &&
-        policy &&
+        admissionPolicy &&
         canonical(researchRunPolicySchema.parse(duplicate.policy)) ===
-          canonical(researchRunPolicySchema.parse(policy))
+          canonical(researchRunPolicySchema.parse(admissionPolicy))
       ) {
         const sameRequest =
           canonical(requestIdentity(duplicate.payload)) === canonical(requestIdentity(payload));
 
         const reusableActive = sameRequest && ["queued", "running"].includes(duplicate.status);
 
+        const storedFacts =
+          (
+            duplicate.payload as {
+              factQuestions?: ResearchRunDetail["factRequests"];
+            }
+          ).factQuestions ?? [];
+
+        const reportFresh = storedFacts.every((fact) => {
+          if (!fact.maxAgeDays) {
+            return true;
+          }
+
+          const cutoff = Date.now() - fact.maxAgeDays * 86_400_000;
+
+          const findings =
+            duplicate.report?.findings.filter(
+              (finding) => finding.questionId === fact.questionId,
+            ) ?? [];
+
+          return (
+            duplicate.createdAt.getTime() >= cutoff &&
+            findings.every((finding) =>
+              finding.citations.every((citation) => Date.parse(citation.retrievedAt) >= cutoff),
+            )
+          );
+        });
+
         const reusableReport =
-          sameRequest && duplicate.status === "completed" && duplicate.report !== null;
+          sameRequest &&
+          duplicate.status === "completed" &&
+          duplicate.report !== null &&
+          reportFresh;
 
         if (reusableActive || reusableReport) {
           await tx.insert(researchRunCommands).values({
@@ -402,70 +553,16 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         throw new WorkspaceError("conflict", "Research is not configured.");
       }
 
-      const pinnedPolicy = researchRunPolicySchema.parse(policy);
+      const pinnedPolicy = researchRunPolicySchema.parse(admissionPolicy);
 
-      if (input.subquestions.length + 1 > pinnedPolicy.maxQuestions) {
+      if (input.factRequests && pinnedPolicy.executionVersion !== "research-workflow-v3") {
+        throw new WorkspaceError("conflict", "Profile facts require the investigation agent.");
+      }
+
+      if (
+        (input.factRequests?.length ?? input.subquestions.length + 1) > pinnedPolicy.maxQuestions
+      ) {
         throw new WorkspaceError("conflict", "Research request exceeds the pinned question limit.");
-      }
-
-      if (input.noteId) {
-        const [note] = await tx
-          .select({ id: notes.id })
-          .from(notes)
-          .where(
-            and(
-              eq(notes.workspaceId, input.workspaceId),
-              eq(notes.id, input.noteId),
-              isNull(notes.deletedAt),
-            ),
-          )
-          .for("share")
-          .limit(1);
-
-        if (!note) {
-          throw new WorkspaceError("not_found", "Research note was not found.");
-        }
-      }
-
-      let personContext: { personRevision: number; contactRevision: number } | null = null;
-
-      if (input.personId) {
-        const [person] = await tx
-          .select({
-            id: people.id,
-            revision: people.revision,
-          })
-          .from(people)
-          .where(
-            and(
-              eq(people.workspaceId, input.workspaceId),
-              eq(people.id, input.personId),
-              isNull(people.deletedAt),
-            ),
-          )
-          .for("share", { of: [people] })
-          .limit(1);
-
-        if (!person) {
-          throw new WorkspaceError("not_found", "Research person was not found.");
-        }
-
-        const [contact] = await tx
-          .select({ revision: contactDetails.revision })
-          .from(contactDetails)
-          .where(
-            and(
-              eq(contactDetails.workspaceId, input.workspaceId),
-              eq(contactDetails.personId, input.personId),
-            ),
-          )
-          .for("share")
-          .limit(1);
-
-        personContext = {
-          personRevision: person.revision,
-          contactRevision: contact?.revision ?? 0,
-        };
       }
 
       if (originTurnId && input.noteId) {
@@ -511,7 +608,21 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         throw new WorkspaceError("conflict", "No supplied source URLs were provided.");
       }
 
-      const questions = [input.question, ...input.subquestions];
+      const questions = (
+        input.factRequests?.map((fact) => fact.question) ?? [input.question, ...input.subquestions]
+      ).map((question, ordinal) => ({
+        workspaceId: input.workspaceId,
+        runId: input.commandId,
+        id: crypto.randomUUID(),
+        operationId: crypto.randomUUID(),
+        ordinal,
+        question,
+      }));
+
+      const factQuestions = input.factRequests?.map((fact, ordinal) => ({
+        ...fact,
+        questionId: questions[ordinal]!.id,
+      }));
 
       await tx.insert(researchRuns).values({
         workspaceId: input.workspaceId,
@@ -523,21 +634,12 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         personRevision: personContext?.personRevision ?? null,
         contactRevision: personContext?.contactRevision ?? null,
         question: input.question,
-        payload,
+        payload: factQuestions ? { ...payload, factQuestions } : payload,
         policy: pinnedPolicy,
         status: "queued",
         stage: "queued",
       });
-      await tx.insert(researchRunQuestions).values(
-        questions.map((question, ordinal) => ({
-          workspaceId: input.workspaceId,
-          runId: input.commandId,
-          id: crypto.randomUUID(),
-          operationId: crypto.randomUUID(),
-          ordinal,
-          question,
-        })),
-      );
+      await tx.insert(researchRunQuestions).values(questions);
 
       if (input.discoverSources) {
         await tx.insert(researchRunDiscoveries).values([
@@ -613,7 +715,12 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
       await tx
         .update(researchRuns)
-        .set({ status: "cancelled", stage: "finished", updatedAt: new Date() })
+        .set({
+          status: "cancelled",
+          stage: "finished",
+          dispatchCheckedAt: null,
+          updatedAt: new Date(),
+        })
         .where(
           and(
             eq(researchRuns.workspaceId, workspaceId),
@@ -746,6 +853,24 @@ export function createResearchRunsRepository(db: Database | Transaction) {
           and(
             eq(researchRuns.workspaceId, workspaceId),
             eq(researchRuns.actorId, principal.id),
+            input.personId
+              ? or(
+                  eq(researchRuns.personId, input.personId),
+                  inArray(
+                    researchRuns.id,
+                    tx
+                      .select({ runId: summaryResearchTargets.runId })
+                      .from(summaryResearchTargets)
+                      .where(
+                        and(
+                          eq(summaryResearchTargets.workspaceId, workspaceId),
+                          eq(summaryResearchTargets.kind, "assignment"),
+                          sql`${summaryResearchTargets.personIds} @> ${JSON.stringify([input.personId])}::jsonb`,
+                        ),
+                      ),
+                  ),
+                )
+              : undefined,
             input.noteId ? eq(researchRuns.noteId, input.noteId) : undefined,
             input.threadId
               ? or(
@@ -793,34 +918,57 @@ export function createResearchRunsRepository(db: Database | Transaction) {
   async function pendingDispatch(limit: number): Promise<ResearchRunExecutionKey[]> {
     const cutoff = new Date(Date.now() - 120_000);
 
-    const rows = await db
-      .select({ workspaceId: researchRuns.workspaceId, runId: researchRuns.id })
-      .from(researchRuns)
-      .where(
-        and(
-          or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running")),
-          or(isNull(researchRuns.dispatchCheckedAt), lt(researchRuns.dispatchCheckedAt, cutoff)),
-        ),
-      )
-      .orderBy(asc(researchRuns.dispatchCheckedAt), asc(researchRuns.createdAt))
-      .limit(Math.max(1, Math.min(limit, 100)));
+    return db.transaction(async (tx) => {
+      const rows = await tx
+        .select({ workspaceId: researchRuns.workspaceId, runId: researchRuns.id })
+        .from(researchRuns)
+        .where(
+          and(
+            or(
+              inArray(researchRuns.status, ["queued", "running"]),
+              and(
+                eq(researchRuns.status, "cancelled"),
+                isNull(researchRuns.cancellationDispatchedAt),
+              ),
+            ),
+            or(isNull(researchRuns.dispatchCheckedAt), lt(researchRuns.dispatchCheckedAt, cutoff)),
+          ),
+        )
+        .orderBy(
+          asc(sql`coalesce(${researchRuns.dispatchCheckedAt}, ${researchRuns.updatedAt})`),
+          asc(researchRuns.workspaceId),
+          asc(researchRuns.id),
+        )
+        .limit(Math.max(1, Math.min(limit, 100)))
+        .for("update", { skipLocked: true });
 
-    await Promise.all(
-      rows.map((key) =>
-        db
+      // Rotate before external dispatch, including failed cancellation attempts.
+      // The row lock keeps concurrent scans from claiming the same batch.
+      for (const key of rows) {
+        await tx
           .update(researchRuns)
           .set({ dispatchCheckedAt: new Date() })
           .where(
-            and(
-              eq(researchRuns.workspaceId, key.workspaceId),
-              eq(researchRuns.id, key.runId),
-              or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running")),
-            ),
-          ),
-      ),
-    );
+            and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)),
+          );
+      }
 
-    return rows;
+      return rows;
+    });
+  }
+
+  async function acknowledgeCancellation(key: ResearchRunExecutionKey) {
+    await db
+      .update(researchRuns)
+      .set({ cancellationDispatchedAt: new Date() })
+      .where(
+        and(
+          eq(researchRuns.workspaceId, key.workspaceId),
+          eq(researchRuns.id, key.runId),
+          eq(researchRuns.status, "cancelled"),
+          isNull(researchRuns.cancellationDispatchedAt),
+        ),
+      );
   }
 
   async function pendingDiscoverySettlement(limit: number) {
@@ -1105,10 +1253,16 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     const questionById = new Map(questions.map((question) => [question.id, question.question]));
 
     const request = {
-      ...(run.payload as RequestResearchRun & { originTurnId?: string | null }),
+      ...(run.payload as RequestResearchRun & {
+        originTurnId?: string | null;
+        factQuestions?: ResearchRunDetail["factRequests"];
+      }),
     };
 
     delete request.originTurnId;
+    const factRequests = request.factQuestions ?? [];
+
+    delete request.factQuestions;
 
     return {
       status: run.status,
@@ -1117,18 +1271,26 @@ export function createResearchRunsRepository(db: Database | Transaction) {
       personName: person?.displayName ?? null,
       originTurnId: run.originTurnId,
       input: request,
+      factRequests,
       policy: run.policy,
       discoveryState: run.discoveryState,
       discoveries,
-      questions: questions.map((question) => ({
-        id: question.id,
-        operationId: question.operationId,
-        question: question.question,
-        outcome: question.outcome,
-        inferenceState: question.inferenceState,
-        inferenceResult: question.inferenceResult,
-        inferenceUsage: question.inferenceUsage,
-      })),
+      questions: questions.map((question) => {
+        const factRequest = factRequests.find((fact) => fact.questionId === question.id) ?? null;
+
+        return {
+          id: question.id,
+          operationId: question.operationId,
+          question: question.question,
+          factRequest,
+          ...(factRequest ? { key: factRequest.key } : {}),
+          ...(factRequest?.maxAgeDays !== undefined ? { maxAgeDays: factRequest.maxAgeDays } : {}),
+          outcome: question.outcome,
+          inferenceState: question.inferenceState,
+          inferenceResult: question.inferenceResult,
+          inferenceUsage: question.inferenceUsage,
+        };
+      }),
       findings: findings.map((finding) =>
         researchRunFindingSchema.parse({
           id: finding.id,
@@ -1661,6 +1823,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     lookup,
     list,
     cancel,
+    acknowledgeCancellation,
     pendingDispatch,
     pendingDiscoverySettlement,
     pendingInferenceSettlement,

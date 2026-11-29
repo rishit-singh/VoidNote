@@ -30,6 +30,13 @@ import {
 import type { Database } from "../repository";
 import { commandReceipts, domainEvents, notes, outbox, people } from "../schema";
 import {
+  publishedFindingExpiry,
+  publishedFindingSubjects,
+  requirePublishedResearchRun,
+  type ResearchPublicationContext,
+  validateResearchMemorySubjects,
+} from "./research-sources";
+import {
   artifactChecksum,
   type AssistantWriteContext,
   authorize,
@@ -43,6 +50,7 @@ import {
   requireMemory,
   requireNote,
   requirePerson,
+  type SourceValidationBudget,
   sourceValidationBudget,
   type Transaction,
   validateSources,
@@ -58,7 +66,7 @@ async function claimOperation(
   kind: OperationKind,
   input: unknown,
   resultId: string,
-  context?: AssistantWriteContext,
+  context?: AssistantWriteContext | ResearchPublicationContext,
 ) {
   idSchema.parse(operationId);
   const hash = fingerprint({
@@ -67,7 +75,8 @@ async function claimOperation(
     kind,
     version: 1,
     input,
-    turnId: context?.turnId ?? null,
+    turnId: context && "turnId" in context ? context.turnId : null,
+    ...(context && "researchRunId" in context ? { researchPublication: context } : {}),
   });
 
   const [claim] = await tx
@@ -188,13 +197,14 @@ async function recordMemoryRevision(
   });
 }
 
-export function createKnowledgeOperations(db: Database) {
+export function createKnowledgeOperations(db: Database | Transaction) {
   return {
     async remember(
       principal: Principal,
       workspaceId: string,
       value: RememberAssistantMemory,
-      context?: AssistantWriteContext,
+      context?: AssistantWriteContext | ResearchPublicationContext,
+      validationBudget: SourceValidationBudget = sourceValidationBudget(),
     ): Promise<AssistantMemory> {
       const input = rememberAssistantMemorySchema.parse(value);
 
@@ -202,7 +212,74 @@ export function createKnowledgeOperations(db: Database) {
 
       return db.transaction(async (tx) => {
         await authorize(tx, principal, workspaceId);
-        const turn = await lockWriteContext(tx, principal, workspaceId, context);
+        // Research writes require a completed publication, not an omitted turn fence.
+        const researchContext = context && "researchRunId" in context ? context : null;
+
+        const turn = await lockWriteContext(
+          tx,
+          principal,
+          workspaceId,
+          context && "turnId" in context ? context : undefined,
+        );
+
+        if (researchContext) {
+          const publication = await requirePublishedResearchRun(
+            tx,
+            principal,
+            workspaceId,
+            researchContext.researchRunId,
+            "current-profile",
+          );
+
+          if (
+            publication.reportDigest !== researchContext.researchReportDigest ||
+            !input.subjectId ||
+            input.kind !== "claim" ||
+            input.provenance !== "source-supported"
+          ) {
+            throw new WorkspaceError("conflict", "Research memory does not match its publication");
+          }
+
+          const finding = publication.report.findings.find(
+            (entry) =>
+              entry.outcome === "supported" &&
+              entry.classification === "direct-evidence" &&
+              entry.statement === input.content &&
+              input.sources.length === 1 &&
+              input.sources[0]?.kind === "research-finding" &&
+              input.sources[0].id === entry.id &&
+              input.sources[0].researchRunId === researchContext.researchRunId &&
+              input.sources[0].researchReportDigest === publication.reportDigest,
+          );
+
+          if (!finding) {
+            throw new WorkspaceError(
+              "conflict",
+              "Research memory requires a direct published finding",
+            );
+          }
+
+          const subjects = await publishedFindingSubjects(
+            tx,
+            publication.run,
+            finding,
+            validationBudget,
+          );
+
+          if (!subjects.includes(input.subjectId)) {
+            throw new WorkspaceError(
+              "conflict",
+              "Research memory subject does not match its finding",
+            );
+          }
+
+          if (input.expiresAt !== publishedFindingExpiry(publication.run.payload, finding)) {
+            throw new WorkspaceError(
+              "conflict",
+              "Research memory must preserve the fact freshness policy",
+            );
+          }
+        }
 
         const claimed = await claimOperation(
           tx,
@@ -229,7 +306,22 @@ export function createKnowledgeOperations(db: Database) {
           throw new WorkspaceError("conflict", "Source-supported memory requires evidence");
         }
 
-        const sources = await validateSources(tx, principal, workspaceId, input.sources);
+        const sources = await validateSources(
+          tx,
+          principal,
+          workspaceId,
+          input.sources,
+          validationBudget,
+        );
+
+        await validateResearchMemorySubjects(
+          tx,
+          principal,
+          workspaceId,
+          input.subjectId,
+          sources,
+          validationBudget,
+        );
 
         const [memory] = await tx
           .insert(assistantMemories)
@@ -313,6 +405,14 @@ export function createKnowledgeOperations(db: Database) {
             // Saved provenance is immutable; stale/deleted sources do not silently
             // become active retrieval context.
             await validateSources(tx, principal, workspaceId, memory.sources, budget);
+            await validateResearchMemorySubjects(
+              tx,
+              principal,
+              workspaceId,
+              memory.subjectId,
+              memory.sources,
+              budget,
+            );
             memories.push(publicMemory(memory));
           } catch (error) {
             if (
@@ -469,6 +569,15 @@ export function createKnowledgeOperations(db: Database) {
           principal,
           workspaceId,
           input.sources,
+          budget,
+        );
+
+        await validateResearchMemorySubjects(
+          tx,
+          principal,
+          workspaceId,
+          memory.subjectId,
+          pinnedSources,
           budget,
         );
 

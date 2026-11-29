@@ -10,6 +10,7 @@ import type {
   AssistantTurn,
 } from "../../src/contracts/assistant";
 import type { ResearchBatch } from "../../src/contracts/research";
+import { researchRunDetailSchema } from "../../src/contracts/research/runs";
 import { ApiError } from "../../src/lib/api-error";
 import { configureQueryIdentity, getQueryRuntime } from "../../src/lib/query-runtime";
 import {
@@ -330,6 +331,11 @@ void it("research lost acceptance replays exact questions, URLs and pinned revis
       items: [],
       createdAt: new Date().toISOString(),
     };
+    const storageKey = `voidnote:research:v1:${scope.userId}:${scope.workspaceId}:${scope.personId}`;
+    const saved = JSON.parse(f.values.get(storageKey)!) as Record<string, unknown>;
+    saved.version = 1;
+    delete saved.acceptedRunId;
+    f.values.set(storageKey, JSON.stringify(saved));
     const sent: unknown[] = [];
     let attempts = 0;
     const dependencies = {
@@ -413,6 +419,74 @@ void it("a late research acknowledgement after account change cannot erase outgo
       null,
     );
     assert.throws(() => runResearchCommand(scope, command), /previous workspace session/);
+  } finally {
+    f.restore();
+  }
+});
+
+void it("profile run acknowledgement survives failed refresh and reload without losing exact fact intent", async () => {
+  const f = fixture();
+  try {
+    const scope = {
+      userId: f.scope.userId,
+      workspaceId: f.scope.workspaceId,
+      personId: randomUUID(),
+    };
+    const recovery = pendingResearch(scope);
+    const command = recovery.prepare({
+      kind: "request-run",
+      input: {
+        workspaceId: scope.workspaceId,
+        commandId: randomUUID(),
+        personId: scope.personId,
+        question: "Check these facts.",
+        subquestions: [],
+        discoverSources: false,
+        expectedProfileRevision: 4,
+        expectedContactRevision: 2,
+        sourceUrls: ["https://example.test/person"],
+        factRequests: [{ key: "role", question: "What is their role?", maxAgeDays: 7 }],
+      },
+    });
+    const run = researchRunDetailSchema.parse({
+      id: command.id,
+      workspaceId: scope.workspaceId,
+      personId: scope.personId,
+      noteId: null,
+      question: "Check these facts.",
+      status: "queued",
+      stage: "queued",
+      report: null,
+      quality: null,
+      findings: [],
+      gaps: [],
+      error: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    let attempts = 0;
+    const sent: unknown[] = [];
+    const dependencies = {
+      execute: (_runtime: typeof f.runtime, operation: typeof command.operation) => {
+        sent.push(operation);
+        return ++attempts === 1 ? Promise.reject(new Error("lost response")) : Promise.resolve(run);
+      },
+      notify: () => Promise.reject(new Error("refresh unavailable")),
+    };
+    await assert.rejects(runResearchCommand(scope, command, dependencies), /lost response/);
+    recovery.setDraft({ questions: "New draft", urls: "https://example.test/new" });
+    const reloaded = pendingResearch(scope);
+    await runResearchCommand(scope, reloaded.read().pending!, dependencies);
+    assert.deepEqual(sent, [command.operation, command.operation]);
+    assert.equal(reloaded.read().pending, null);
+    assert.equal(reloaded.read().acceptedRunId, run.id);
+    assert.equal(reloaded.read().draft.questions, "New draft");
+    const afterReload = pendingResearch(scope);
+    assert.equal(afterReload.read().acceptedRunId, run.id);
+    afterReload.observeRun(randomUUID());
+    assert.equal(afterReload.read().acceptedRunId, run.id);
+    afterReload.observeRun(run.id);
+    assert.equal(afterReload.read().acceptedRunId, null);
   } finally {
     f.restore();
   }

@@ -39,7 +39,7 @@ export interface ResearchAgentServices {
   beginRun(scope: ResearchAgentRunKey): Promise<boolean>;
   isCancelled(scope: ResearchAgentRunKey): Promise<boolean>;
   executeTool(
-    name: ResearchAgentToolName,
+    name: ResearchAgentToolName | "memory_recall",
     input: unknown,
     context: ResearchAgentToolContext,
   ): Promise<unknown>;

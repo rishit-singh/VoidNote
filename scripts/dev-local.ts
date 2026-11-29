@@ -135,14 +135,46 @@ async function readVariables(status: Awaited<ReturnType<typeof localStatus>>) {
   }
   const origin = applicationOrigin(variables.APP_URL);
   const app = new URL(origin);
+  const auth = await execute("docker", [
+    "inspect",
+    "supabase_auth_voidnote-dev",
+    "--format",
+    "{{json .Config.Env}}",
+  ]);
+  const authEnvironment = z.array(z.string()).parse(JSON.parse(auth.stdout));
+  const authOrigin = authEnvironment
+    .find((value) => value.startsWith("GOTRUE_SITE_URL="))
+    ?.slice("GOTRUE_SITE_URL=".length);
+  const redirects = authEnvironment
+    .find((value) => value.startsWith("GOTRUE_URI_ALLOW_LIST="))
+    ?.slice("GOTRUE_URI_ALLOW_LIST=".length)
+    .split(",");
+  if (authOrigin !== origin || !redirects?.includes(`${origin}/auth/callback`)) {
+    throw new Error(
+      "Local Supabase auth still uses a different APP_URL. Run bun run dev:stop, " +
+        "then bun run dev:setup to recreate its configuration without deleting data.",
+    );
+  }
   if ((variables.RECORDING_CAPABILITY_SECRET?.length ?? 0) < 32) {
     throw new Error("RECORDING_CAPABILITY_SECRET must contain at least 32 characters.");
   }
   if (!["true", "false"].includes(variables.SUMMARY_ENABLED ?? "")) {
     throw new Error("Set SUMMARY_ENABLED explicitly to true or false.");
   }
-  if (variables.SUMMARY_ENABLED === "true" && !variables.SUMMARY_MODEL?.trim()) {
-    throw new Error("Select SUMMARY_MODEL before enabling paid development inference.");
+  for (const feature of ["SUMMARY", "ASSISTANT", "RESEARCH", "CONVERSATION_SUMMARY"]) {
+    if (variables[`${feature}_ENABLED`] === "true" && !variables[`${feature}_MODEL`]?.trim()) {
+      throw new Error(`Select ${feature}_MODEL before enabling development inference.`);
+    }
+  }
+  if (
+    variables.RESEARCH_ENABLED === "true" &&
+    variables.RESEARCH_AGENT_ENABLED === "true" &&
+    !variables.FIRECRAWL_API_KEY?.trim()
+  ) {
+    console.warn(
+      "Fresh agent research retrieval is unavailable: configure FIRECRAWL_API_KEY " +
+        "in .dev.vars.development. Saved research remains readable.",
+    );
   }
   if (variables.PYANNOTE_API_KEY && app.protocol !== "https:") {
     throw new Error(
@@ -260,29 +292,75 @@ async function preview(build: boolean) {
   console.log(
     `Open ${variables.APP_URL}; request a sign-in link and open it in Mailpit on this browser.`,
   );
-  await run(
-    "bunx",
-    [
-      "--no-install",
-      "opennextjs-cloudflare",
-      "preview",
-      "--env",
-      "development",
-      "--ip",
-      "127.0.0.1",
-      "--port",
-      "8787",
-      "--inspector-port",
-      "0",
-      "--persist-to",
-      ".wrangler/development",
-      ...(tunneled
-        ? ["--local-upstream", app.host, "--upstream-protocol", "https"]
-        : ["--test-scheduled"]),
-      ...(inferenceEnabled ? [] : ["--local"]),
-    ],
-    env,
+  console.log(
+    JSON.stringify({
+      inference: {
+        assistant: variables.ASSISTANT_ENABLED === "true",
+        summary: variables.SUMMARY_ENABLED === "true",
+        automaticSummary: variables.SUMMARY_AUTO_ENABLED === "true",
+        research: variables.RESEARCH_ENABLED === "true",
+        researchRuntime:
+          variables.RESEARCH_ENABLED !== "true"
+            ? "disabled"
+            : variables.RESEARCH_AGENT_ENABLED === "true"
+              ? "research-workflow-v3"
+              : "workflow-v1",
+        firecrawlConfigured: Boolean(variables.FIRECRAWL_API_KEY?.trim()),
+        discovery: variables.RESEARCH_DISCOVERY_ENABLED === "true",
+        conversationSummary: variables.CONVERSATION_SUMMARY_ENABLED === "true",
+      },
+    }),
   );
+  let scheduledRunning = false;
+  const scheduledShutdown = new AbortController();
+  const scheduled = setInterval(() => {
+    if (scheduledRunning) return;
+    scheduledRunning = true;
+    void fetch("http://127.0.0.1:8787/__scheduled?cron=*+*+*+*+*", {
+      signal: AbortSignal.any([scheduledShutdown.signal, AbortSignal.timeout(30_000)]),
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Scheduled handler returned HTTP ${response.status}.`);
+        return response.body?.cancel();
+      })
+      .catch((error: unknown) => {
+        if (scheduledShutdown.signal.aborted) return;
+        console.error(
+          "Local scheduled delivery failed; the next minute will retry.",
+          error instanceof Error ? error.name : "UnknownError",
+        );
+      })
+      .finally(() => {
+        scheduledRunning = false;
+      });
+  }, 60_000);
+  try {
+    await run(
+      "bunx",
+      [
+        "--no-install",
+        "opennextjs-cloudflare",
+        "preview",
+        "--env",
+        "development",
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        "8787",
+        "--inspector-port",
+        "0",
+        "--persist-to",
+        ".wrangler/development",
+        "--test-scheduled",
+        ...(tunneled ? ["--local-upstream", app.host, "--upstream-protocol", "https"] : []),
+        ...(inferenceEnabled ? [] : ["--local"]),
+      ],
+      env,
+    );
+  } finally {
+    clearInterval(scheduled);
+    scheduledShutdown.abort();
+  }
 }
 
 try {

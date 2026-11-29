@@ -19,6 +19,11 @@ import type {
 import { researchRunExecutionKeySchema } from "../../../contracts/research/runs";
 import { researchWorkflowCandidateSchema } from "../../../contracts/research/workflow";
 import { createOperations } from "../../../server/research/worker";
+import {
+  boundResearchModelContext,
+  RESEARCH_FINAL_ANSWER_TOOL,
+  researchModelInputBound,
+} from "./context";
 import { researchWorkflowInstructions } from "./instructions";
 import { createResearchWorkflowTools } from "./tools";
 
@@ -69,6 +74,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
   override sendReasoning = false;
 
   #preparedStep = 0;
+  #finalizingStep = false;
   #toolAdmission: Promise<void> = Promise.resolve();
   #evidenceAdmission: Promise<void> = Promise.resolve();
 
@@ -254,6 +260,29 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
     this.setState({ ...this.state, correctionMode: true });
   }
 
+  /** Idempotent terminal persistence; does not settle or release paid operations. */
+  async failResearchRun(
+    input: ResearchAgentRunKey,
+    reason: "context_limit" | "workflow_failed",
+  ): Promise<void> {
+    const key = researchRunExecutionKeySchema.parse(input);
+
+    const scope = this.state.scope ?? (await this.#operations().execution(key)).scope;
+
+    if (scope.workspaceId !== key.workspaceId || scope.runId !== key.runId) {
+      throw new Error("Research failure acknowledgement does not match the authorized run.");
+    }
+
+    // The repository only transitions active runs, preserving cancellation and
+    // any report committed before a lost publication acknowledgement.
+    await this.#operations().failRun(
+      scope,
+      reason === "context_limit"
+        ? "Research exceeded its pinned model context limit before publication. Start a new, narrower investigation with fewer questions or sources."
+        : "Research investigation failed before publication.",
+    );
+  }
+
   override beforeStep(context: PrepareStepContext): void {
     this.#preparedStep = context.stepNumber;
   }
@@ -285,6 +314,15 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
         model: context.model,
         middleware: {
           transformParams: async ({ params }) => {
+            const bounded = boundResearchModelContext(
+              params,
+              policy,
+              this.state.correctionMode ||
+                this.state.uncertainOperation ||
+                this.state.toolCalls >= policy.maxToolCalls ||
+                this.state.evidenceBytes >= policy.maxEvidenceBytes,
+            );
+
             const requestId = await stableRequestId([
               "research-workflow-v3-model",
               scope.workspaceId,
@@ -297,8 +335,11 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
               throw new Error("Research inference outcome is uncertain and will not be replayed.");
             }
 
-            const inputTokenBound =
-              new TextEncoder().encode(JSON.stringify(params)).byteLength + 2048;
+            const inputTokenBound = researchModelInputBound(bounded);
+
+            this.#finalizingStep =
+              bounded.toolChoice?.type === "tool" &&
+              bounded.toolChoice.toolName === RESEARCH_FINAL_ANSWER_TOOL;
 
             this.setState({
               ...this.state,
@@ -314,7 +355,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
               throw new Error("Research run was cancelled before model submission.");
             }
 
-            return params;
+            return bounded;
           },
         },
       }),
@@ -340,6 +381,13 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
 
     if (await this.#operations().isCancelled(scope)) {
       return { action: "block", reason: "The authorized research run is no longer active." };
+    }
+
+    if (this.state.correctionMode || this.#finalizingStep) {
+      return {
+        action: "block",
+        reason: "Research is finalizing; return the report using the evidence already available.",
+      };
     }
 
     if (this.state.uncertainOperation) {

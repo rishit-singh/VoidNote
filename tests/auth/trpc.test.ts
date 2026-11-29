@@ -540,6 +540,26 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     assert.equal(authentications, 1);
   });
 
+  void it("rejects externally supplied Summary origins before research admission", async () => {
+    const response = await handle(
+      request(
+        "researchRuns.request",
+        {
+          workspaceId,
+          commandId: runId,
+          question: "An unrelated question with borrowed Summary provenance",
+          discoverSources: true,
+          summaryOrigin: { summaryId: noteId, snapshotId: noteId, targetKeys: ["r1"] },
+        },
+        true,
+      ),
+    );
+    assert.equal(response.status, 400);
+    assert.equal(authentications, 1);
+    assert.equal(opened, 0);
+    assert.deepEqual(calls, []);
+  });
+
   void it("rejects unauthenticated research run requests and reads before runtime services", async () => {
     authenticate = () =>
       Promise.reject(new backend.AuthError("unauthorized", "Sign in to continue.", 401));

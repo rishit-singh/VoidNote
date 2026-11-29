@@ -44,7 +44,11 @@ export const eventDeliveries = pgTable(
     id: uuid("id").primaryKey(),
     workspaceId: uuid("workspace_id").notNull(),
     eventId: uuid("event_id").notNull(),
-    subscriber: text("subscriber").$type<"activity-v1" | "automatic-summary-v1">().notNull(),
+    subscriber: text("subscriber")
+      .$type<
+        "activity-v1" | "automatic-summary-v1" | "automatic-research-v1" | "research-memory-v1"
+      >()
+      .notNull(),
     status: text("status")
       .$type<"pending" | "running" | "completed" | "failed">()
       .notNull()

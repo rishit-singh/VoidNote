@@ -8,6 +8,7 @@ import {
   listResearchRuns,
   readResearchRun,
   requestResearchRun,
+  researchRunAvailability,
 } from "@/server/research-runs";
 
 import { authenticatedProcedure as procedure, router } from "./init";
@@ -15,8 +16,17 @@ import { authenticatedProcedure as procedure, router } from "./init";
 const scope = z.object({ workspaceId: z.uuid(), runId: z.uuid() }).strict();
 
 export const researchRunsRouter = router({
+  availability: procedure
+    .input(z.object({ workspaceId: z.uuid() }).strict())
+    .output(z.object({ enabled: z.boolean(), reason: z.string().nullable() }))
+    .query(() => researchRunAvailability()),
   request: procedure
-    .input(requestResearchRunSchema)
+    .input(
+      requestResearchRunSchema.refine((input) => input.summaryOrigin === undefined, {
+        path: ["summaryOrigin"],
+        message: "Summary-origin research is admitted only from its saved assignment.",
+      }),
+    )
     .output(researchRunDetailSchema)
     .mutation(({ ctx, input }) => requestResearchRun(ctx.principal, input)),
   get: procedure
@@ -28,6 +38,7 @@ export const researchRunsRouter = router({
       z
         .object({
           workspaceId: z.uuid(),
+          personId: z.uuid().optional(),
           noteId: z.uuid().optional(),
           threadId: z.uuid().optional(),
           status: z.enum(["active", "finished", "all"]).default("active"),

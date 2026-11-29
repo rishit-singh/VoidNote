@@ -3,8 +3,7 @@ import "server-only";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 
 import { dispatchResearchRun } from "@/ai/research/runs";
-import { readResearchPolicy } from "@/config/research";
-import { pinResearchRunPolicy } from "@/config/research-runs";
+import { readResearchRunPolicy } from "@/config/research-runs";
 import type { RequestResearchRun, ResearchRunListInput } from "@/contracts/research/runs";
 import type { Principal } from "@/contracts/workspace";
 import { withDatabase } from "@/db/client";
@@ -19,14 +18,7 @@ function repository<T>(
 
 export async function requestResearchRun(principal: Principal, input: RequestResearchRun) {
   const { env, ctx } = getCloudflareContext();
-  const configured = readResearchPolicy(env);
-  const policy =
-    configured && env.RESEARCH_RUN_WORKFLOW && env.AI && env.HYPERDRIVE
-      ? pinResearchRunPolicy(
-          configured,
-          env.RESEARCH_AGENT_ENABLED === "true" ? "research-workflow-v3" : "workflow-v1",
-        )
-      : null;
+  const policy = readResearchRunPolicy(env, !!input.factRequests);
   const run = await repository((repo) => repo.request(principal, input, policy));
 
   if (run.status === "queued") {
@@ -47,6 +39,14 @@ export async function requestResearchRun(principal: Principal, input: RequestRes
   return run;
 }
 
+export function researchRunAvailability() {
+  const policy = readResearchRunPolicy(getCloudflareContext().env, true);
+  return {
+    enabled: policy !== null,
+    reason: policy ? null : "Contact research needs an enabled investigation agent and model.",
+  };
+}
+
 export function readResearchRun(principal: Principal, workspaceId: string, runId: string) {
   return repository((repo) => repo.get(principal, workspaceId, runId));
 }
@@ -59,6 +59,33 @@ export function listResearchRuns(
   return repository((repo) => repo.list(principal, workspaceId, input));
 }
 
-export function cancelResearchRun(principal: Principal, workspaceId: string, runId: string) {
-  return repository((repo) => repo.cancel(principal, workspaceId, runId));
+export async function cancelResearchRun(principal: Principal, workspaceId: string, runId: string) {
+  const run = await repository((repo) => repo.cancel(principal, workspaceId, runId));
+
+  if (run.status === "cancelled") {
+    try {
+      const { env, ctx } = getCloudflareContext();
+      ctx.waitUntil(
+        dispatchResearchRun(env, { workspaceId, runId }, true).catch((error: unknown) => {
+          reportDiagnostic({
+            operation: "research_run.cancel",
+            outcome: "deferred",
+            error,
+            scope: { workspaceId, runId },
+            details: { stage: "runtime_cleanup" },
+          });
+        }),
+      );
+    } catch (error) {
+      reportDiagnostic({
+        operation: "research_run.cancel",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId, runId },
+        details: { stage: "schedule_cleanup" },
+      });
+    }
+  }
+
+  return run;
 }

@@ -1,6 +1,7 @@
 // Reverse dependency order for shared platform/usage tables and title counters.
 // Callers may drop these only after their dedicated-empty-database ownership check.
 export const platformTables = [
+  "summary_research_targets",
   "inference_usage",
   "service_usage",
   "note_title_counters",

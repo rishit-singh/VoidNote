@@ -101,6 +101,13 @@ export class SummaryWorkflow extends ThinkWorkflow<
 
       return result;
     } catch (error) {
+      reportDiagnostic({
+        operation: "summary.workflow",
+        outcome: "failed",
+        error,
+        scope: { workspaceId, jobId },
+        details: { stage: "run" },
+      });
       const status =
         error instanceof WorkspaceError
           ? error.code === "conflict"

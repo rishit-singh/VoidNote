@@ -1,5 +1,9 @@
 import { tool } from "ai";
 
+import {
+  type EvidenceReadInput,
+  researchMemoryRecallInputSchema,
+} from "../../../contracts/research/agent";
 import type {
   ResearchAgentScope,
   ResearchAgentServices,
@@ -16,7 +20,12 @@ import {
 const MAX_EXTERNAL_CONCURRENCY = 2;
 
 type WorkflowToolName =
-  "evidence_lookup" | "evidence_read" | "search_sources" | "retrieve_source" | "record_findings";
+  | "memory_recall"
+  | "evidence_lookup"
+  | "evidence_read"
+  | "search_sources"
+  | "retrieve_source"
+  | "record_findings";
 
 type ToolContext = {
   toolCallId: string;
@@ -148,6 +157,13 @@ export function createResearchWorkflowTools(
   }
 
   return {
+    memory_recall: tool({
+      description:
+        "Recall saved context for this investigation's person. Subject and owner are fixed by the authorized run. Memories guide investigation; independently validate current facts with source evidence.",
+      inputSchema: researchMemoryRecallInputSchema,
+      execute: async (input: { query: string; limit: number }, { toolCallId }: ToolContext) =>
+        execute("memory_recall", input, await contextFor(toolCallId)),
+    }),
     evidence_lookup: tool({
       description: "Find eligible saved evidence and inspect its freshness.",
       inputSchema: researchWorkflowLookupInputSchema,
@@ -155,12 +171,10 @@ export function createResearchWorkflowTools(
         execute("evidence_lookup", input, await contextFor(toolCallId)),
     }),
     evidence_read: tool({
-      description: "Read up to six exact, bounded passages from authorized evidence snapshots.",
+      description:
+        "Read up to six exact passages (limit <= 4000 each) from saved evidence. Prefer query with a short literal term such as 'Landing', 'Objective', or a distinctive question keyword to seek past navigation. startOffset is the search cursor; results include exact passage offsets and matchOffset. No provider call or rescrape.",
       inputSchema: researchWorkflowReadInputSchema,
-      execute: async (
-        input: { reads: Array<{ sourceId: string; startOffset: number; limit: number }> },
-        { toolCallId }: ToolContext,
-      ) => {
+      execute: async (input: { reads: EvidenceReadInput[] }, { toolCallId }: ToolContext) => {
         const results = await mapBounded(
           input.reads,
           MAX_EXTERNAL_CONCURRENCY,

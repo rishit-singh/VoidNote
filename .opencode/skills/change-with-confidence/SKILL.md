@@ -13,6 +13,10 @@ and current user decisions take precedence over these reusable defaults.
 
 ## 1. Establish the change contract
 
+- For substantive planning or cross-layer changes, first load
+  [grounded-implementation-planning](../grounded-implementation-planning/SKILL.md).
+  It owns plan continuity and the concrete file/contract-level approach required
+  before implementation or delegation.
 - Read current instructions, relevant implementation notes, source and callers.
   Check working-tree changes and preserve user work. Historical plans are evidence
   of earlier intent, not proof of current behavior.

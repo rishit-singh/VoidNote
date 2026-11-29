@@ -41,7 +41,7 @@ void test("resolves frozen historical and current prompts", () => {
     createHash("sha256").update(resolveSummaryPrompt("summary-v2").user).digest("hex"),
     "c885f818ef0e816a59799f6c3f61a888d141bec5244100000c546653f9119abb",
   );
-  assert.equal(SUMMARY_PROMPT_VERSION, "summary-v8");
+  assert.equal(SUMMARY_PROMPT_VERSION, "summary-v9");
   assert.equal(resolveSummaryPrompt("summary-v3"), summaryPromptRegistry["summary-v3"]);
   assert.equal(
     createHash("sha256").update(resolveSummaryPrompt("summary-v3").system).digest("hex"),
@@ -83,7 +83,7 @@ void test("resolves frozen historical and current prompts", () => {
   );
 });
 
-void test("v6 remains frozen and new v8 jobs retain the bounded one-step policy", () => {
+void test("v6 remains frozen and new v9 jobs retain the bounded one-step policy", () => {
   const prompt = resolveSummaryPrompt("summary-v6");
   assert.match(prompt.system, /summary-v6/u);
   assert.match(
@@ -104,7 +104,7 @@ void test("v6 remains frozen and new v8 jobs retain the bounded one-step policy"
   );
 
   const policy = summaryPolicy("@cf/fixture/summary", "10000000-0000-4000-8000-000000000001");
-  assert.equal(policy.promptVersion, "summary-v8");
+  assert.equal(policy.promptVersion, "summary-v9");
   assert.equal(policy.maxSteps, 1);
   assert.equal(policy.reasoningEffort, "none");
   assert.equal(policy.maxOutputTokens, 8192);

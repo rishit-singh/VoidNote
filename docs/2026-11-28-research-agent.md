@@ -2,6 +2,26 @@
 
 ## Current status
 
+### November 29 local report-output correction
+
+Run `7ec4fb87-a7cb-5bcb-8869-eb5652cbbab9` reached the bounded correction
+turn but its persisted stream finished with `finishReason: "length"`. The final
+usage receipt reported 2,048 output tokens, exactly its pinned allowance. The
+correction's incomplete JSON is not a report and must not be parsed or published.
+
+The typed default in `src/config/research.ts` is now 8,192 output tokens (within
+the existing validated maximum). This shared research default is materialized
+before run policy pinning; existing persisted 2,048-token policies remain
+unchanged. Full reports need room for the answer, per-question findings and exact
+citation provenance. Input admission still reserves the pinned output allowance
+against the context window. No monetary allowance or usage receipts are changed.
+
+Native SDK regression coverage checks that correction inherits source text,
+offsets and snapshot provenance, publishes a four-question cited candidate,
+keeps research tools disabled, and sends `max_tokens: 8192` to the mocked Workers
+AI boundary. This is supporting integration evidence, not real-provider semantic
+acceptance; the failed local run requires a new run under the new policy.
+
 ### V3 deployed to staging; useful-answer acceptance blocked
 
 The newly approved orchestration supersedes the V2-only design below for new

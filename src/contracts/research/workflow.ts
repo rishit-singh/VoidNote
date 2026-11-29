@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import type { ResearchAgentScope } from "./agent";
-import { evidenceLookupInputSchema } from "./agent";
+import { evidenceLookupInputSchema, evidenceReadInputSchema } from "./agent";
 import { researchRunFindingSchema } from "./runs";
 
 const researchWorkflowFindingSchema = researchRunFindingSchema
@@ -14,9 +14,19 @@ export const researchWorkflowCandidateSchema = z
   .object({
     answer: z.string().trim().min(1).max(12_000),
     quality: z.enum(["answered", "partial", "conflicting", "insufficient-evidence"]),
-    findings: z.array(researchWorkflowFindingSchema).max(12),
-    gaps: z.array(z.string().trim().min(1).max(500)).max(12),
-    stopReason: z.enum(["evidence-sufficient", "insufficient-evidence", "limit-reached"]),
+    findings: z
+      .array(researchWorkflowFindingSchema)
+      .max(12)
+      .describe(
+        "Required: exactly one finding per admitted question, with its questionId and exact snapshot citations. Prose in answer does not replace findings.",
+      ),
+    gaps: z
+      .array(z.string().trim().min(1).max(500))
+      .max(12)
+      .describe("Required: unresolved evidence gaps; use an empty array only when none remain."),
+    stopReason: z
+      .enum(["evidence-sufficient", "insufficient-evidence", "limit-reached"])
+      .describe("Required: why research ended."),
   })
   .strict();
 
@@ -34,18 +44,7 @@ export type ResearchWorkflowCandidate = z.infer<typeof researchWorkflowCandidate
 
 export const researchWorkflowReadInputSchema = z
   .object({
-    reads: z
-      .array(
-        z
-          .object({
-            sourceId: z.uuid(),
-            startOffset: z.number().int().nonnegative(),
-            limit: z.number().int().min(1).max(4000),
-          })
-          .strict(),
-      )
-      .min(1)
-      .max(6),
+    reads: z.array(evidenceReadInputSchema).min(1).max(6),
   })
   .strict();
 

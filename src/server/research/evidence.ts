@@ -19,6 +19,7 @@ import {
 import type { ResearchSource } from "../../ai/research/ports";
 import { searchResearchCandidates } from "../../ai/research/runs/discovery";
 import { type ResearchRunEnvironment, withResearchRunDatabase } from "./environment";
+import { readResearchEvidencePassage } from "./evidence-passages";
 import { createPublicUrlResearchProvider, publicResearchUrl } from "../../ai/research/sources";
 import { createWorkerPublicSourceTransport } from "../../ai/research/worker-transport";
 
@@ -131,7 +132,12 @@ function scopeMatchesWork(scope: ResearchAgentScope, work: NonNullable<RunWork>)
 
   const timeframe = input.timeframe ?? { mode: "unspecified" as const };
 
-  const questions = work.questions.map(({ id, question }) => ({ id, question }));
+  const questions = work.questions.map(({ id, question, key, maxAgeDays }) => ({
+    id,
+    question,
+    ...(key ? { key } : {}),
+    ...(maxAgeDays === undefined ? {} : { maxAgeDays }),
+  }));
 
   return (
     scope.workspaceId === input.workspaceId &&
@@ -407,6 +413,9 @@ export function createResearchAgentEvidenceTools(
         const maxAgeDays = Math.min(
           policy.maxSnapshotAgeDays,
           currentScope.maxAgeDays ?? policy.maxSnapshotAgeDays,
+          ...currentScope.questions.map(
+            (question) => question.maxAgeDays ?? policy.maxSnapshotAgeDays,
+          ),
         );
 
         const candidates: LookupSource[] = [...work.sources];
@@ -508,6 +517,12 @@ export function createResearchAgentEvidenceTools(
           return null;
         }
 
+        const passage = readResearchEvidencePassage(source.text, input);
+
+        if (!passage) {
+          return { noMatch: true as const };
+        }
+
         return {
           source: {
             id: source.id,
@@ -516,9 +531,7 @@ export function createResearchAgentEvidenceTools(
             retrievedAt: source.retrievedAt,
             digest: source.digest,
           },
-          startOffset: input.startOffset,
-          text: source.text.slice(input.startOffset, input.startOffset + input.limit),
-          totalLength: source.text.length,
+          ...passage,
         };
       },
 
@@ -849,7 +862,7 @@ export function createResearchAgentEvidenceTools(
       };
 
       const result = await withResearchRunDatabase(env, (db) =>
-        publishResearchAgentReport(db, operationKey, report),
+        publishResearchAgentReport(db, operationKey, report, input.request),
       );
 
       return result.published

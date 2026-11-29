@@ -1,6 +1,7 @@
 import {
   evidenceLookupInputSchema,
   evidenceReadInputSchema,
+  type EvidenceReadInput,
   type PublishReportInput,
   publishReportInputSchema,
   type RecordFindingsInput,
@@ -10,9 +11,10 @@ import {
   retrieveSourceInputSchema,
   searchSourcesInputSchema,
 } from "../../contracts/research/agent";
+import { RESEARCH_PUBLICATION_PAYLOAD_MAX_BYTES } from "../../config/research-runs";
 import type { ResearchRunFinding } from "../../contracts/research/runs";
 import type { ResearchSource } from "../../ai/research/ports";
-import { validateRunCitations } from "../../ai/research/runs/validation";
+import { resolveRunCitations } from "../../ai/research/runs/validation";
 import { publicResearchUrl } from "../../ai/research/sources";
 
 const MAX_TOOL_SOURCE_CHARS = 4000;
@@ -24,6 +26,7 @@ type ResearchSourcePage = {
   startOffset: number;
   text: string;
   totalLength: number;
+  matchOffset?: number;
 };
 
 export type ResearchAgentToolPorts = {
@@ -45,8 +48,8 @@ export type ResearchAgentToolPorts = {
     >;
     read(
       scope: ResearchAgentScope,
-      input: { sourceId: string; startOffset: number; limit: number },
-    ): Promise<ResearchSourcePage | null>;
+      input: EvidenceReadInput,
+    ): Promise<ResearchSourcePage | { noMatch: true } | null>;
     source(scope: ResearchAgentScope, sourceId: string): Promise<ResearchSource | null>;
   };
   searchSources(
@@ -76,6 +79,7 @@ export type ResearchAgentToolPorts = {
     input: Omit<PublishReportInput, "findings"> & {
       findings: ResolvedResearchAgentFinding[];
       operationId: string;
+      request: PublishReportInput;
     },
   ): Promise<{ published: true } | { published: false; reason: "invalid-citations" | "rejected" }>;
 };
@@ -139,13 +143,14 @@ function pageResult(page: ResearchSourcePage) {
     totalLength: page.totalLength,
     truncated: nextOffset < page.totalLength,
     nextOffset: nextOffset < page.totalLength ? nextOffset : null,
+    ...(page.matchOffset === undefined ? {} : { matchOffset: page.matchOffset }),
   };
 }
 
-async function validateFindings(
+async function resolveFindingCitations(
   ports: ResearchAgentToolPorts,
   scope: ResearchAgentScope,
-  findings: ResearchRunFinding[],
+  findings: ResolvedResearchAgentFinding[],
   quality?: PublishReportInput["quality"],
 ) {
   const citations = findings.flatMap((finding) => finding.citations);
@@ -156,7 +161,7 @@ async function validateFindings(
     const stored = await ports.evidence.source(scope, sourceId);
 
     if (!stored || !sourceIsInScope(scope, stored.url, stored.requestedUrl)) {
-      return false;
+      return { valid: false as const, reason: "source-unavailable-or-out-of-scope" };
     }
 
     evidence.push({
@@ -167,18 +172,52 @@ async function validateFindings(
     });
   }
 
-  if (!validateRunCitations(citations, evidence).valid) {
-    return false;
+  const resolution = resolveRunCitations(citations, evidence);
+
+  if (!resolution.valid) {
+    return resolution;
+  }
+
+  for (const finding of findings) {
+    const maxAgeDays = scope.questions.find(
+      (question) => question.id === finding.questionId,
+    )?.maxAgeDays;
+
+    if (maxAgeDays === undefined) {
+      continue;
+    }
+
+    const oldestAllowed = Date.now() - maxAgeDays * 86_400_000;
+
+    for (const citation of finding.citations) {
+      const source = evidence.find((candidate) => candidate.sourceId === citation.sourceId);
+      const retrievedAt = source ? Date.parse(source.retrievedAt) : Number.NaN;
+
+      if (!Number.isFinite(retrievedAt) || retrievedAt < oldestAllowed) {
+        return { valid: false as const, reason: "source-exceeds-requested-freshness" };
+      }
+    }
   }
 
   if (
     quality === "answered" &&
     !findings.some((finding) => finding.outcome === "supported" && finding.citations.length > 0)
   ) {
-    return false;
+    return { valid: false as const, reason: "answered-report-without-supported-citations" };
   }
 
-  return true;
+  let offset = 0;
+
+  return {
+    valid: true as const,
+    findings: findings.map((finding) => {
+      const citations = resolution.citations.slice(offset, offset + finding.citations.length);
+
+      offset += finding.citations.length;
+
+      return { ...finding, citations };
+    }),
+  };
 }
 
 function resolveFindings(
@@ -286,6 +325,15 @@ export function createResearchAgentTools(
 
       const evidence = await ports.evidence.read(authorizedScope, parsed.data);
 
+      if (evidence && "noMatch" in evidence) {
+        return {
+          ok: false as const,
+          code: "not-found" as const,
+          message:
+            "No literal match at or after startOffset in this saved snapshot. Try another short term or read a known offset; do not retrieve the source again.",
+        };
+      }
+
       if (!evidence || evidence.source.id !== parsed.data.sourceId) {
         return {
           ok: false as const,
@@ -303,7 +351,12 @@ export function createResearchAgentTools(
       }
 
       if (
-        evidence.startOffset !== parsed.data.startOffset ||
+        (parsed.data.query
+          ? evidence.startOffset < parsed.data.startOffset ||
+            evidence.matchOffset === undefined ||
+            evidence.matchOffset < evidence.startOffset ||
+            evidence.matchOffset >= evidence.startOffset + evidence.text.length
+          : evidence.startOffset !== parsed.data.startOffset) ||
         evidence.totalLength < 0 ||
         evidence.startOffset > evidence.totalLength ||
         evidence.text.length > parsed.data.limit ||
@@ -453,17 +506,19 @@ export function createResearchAgentTools(
         };
       }
 
-      if (!(await validateFindings(ports, authorizedScope, findings))) {
+      const resolution = await resolveFindingCitations(ports, authorizedScope, findings);
+
+      if (!resolution.valid) {
         return {
           ok: false as const,
           code: "invalid-input" as const,
-          message: "Finding citations did not validate against permitted evidence.",
+          message: `Finding citations rejected: ${resolution.reason}. Use exact excerpts and provenance from authorized snapshots; repeated excerpts require exact offsets.`,
         };
       }
 
       await ports.recordFindings(authorizedScope, {
         ...parsed.data,
-        findings,
+        findings: resolution.findings,
         operationId: operationIdFor("record_findings", parsed.data),
       });
 
@@ -520,17 +575,48 @@ export function createResearchAgentTools(
         };
       }
 
-      if (!(await validateFindings(ports, authorizedScope, findings, parsed.data.quality))) {
+      const resolution = await resolveFindingCitations(
+        ports,
+        authorizedScope,
+        findings,
+        parsed.data.quality,
+      );
+
+      if (!resolution.valid) {
         return {
           ok: false as const,
           code: "invalid-input" as const,
-          message: "Report citations did not validate.",
+          message: `Report citations rejected: ${resolution.reason}. Use exact excerpts and provenance from authorized snapshots; repeated excerpts require exact offsets.`,
+        };
+      }
+
+      const publicationPayload = {
+        tool: "publish_report",
+        requestFingerprint: "0".repeat(64),
+        report: {
+          version: "research-report-v1",
+          answer: parsed.data.answer,
+          quality: parsed.data.quality,
+          findings: resolution.findings,
+          gaps: parsed.data.gaps,
+        },
+      };
+      if (
+        new TextEncoder().encode(JSON.stringify(publicationPayload)).byteLength >
+        RESEARCH_PUBLICATION_PAYLOAD_MAX_BYTES
+      ) {
+        return {
+          ok: false as const,
+          code: "invalid-input" as const,
+          message:
+            "Report exceeds the publication byte limit. Shorten explanations and citation excerpts while retaining every admitted question and exact source offsets.",
         };
       }
 
       const result = await ports.publishReport(authorizedScope, {
         ...parsed.data,
-        findings,
+        findings: resolution.findings,
+        request: parsed.data,
         operationId: operationIdFor("publish_report", parsed.data),
       });
 

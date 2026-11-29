@@ -8,6 +8,16 @@ import { build } from "esbuild";
 import { Miniflare, Response, type Request } from "miniflare";
 import { z } from "zod";
 
+import { readResearchPolicy } from "../../src/config/research";
+import { pinResearchRunPolicy } from "../../src/config/research-runs";
+import { researchWorkflowCandidateSchema } from "../../src/contracts/research/workflow";
+import type { ResearchAgentScope } from "../../src/contracts/research/agent";
+import { readResearchEvidencePassage } from "../../src/server/research/evidence-passages";
+import {
+  createResearchAgentTools,
+  type ResearchAgentToolPorts,
+} from "../../src/server/research/tool-operations";
+
 let script: string;
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const runId = "10000000-0000-4000-8000-000000000002";
@@ -39,6 +49,74 @@ const completeCandidate = {
   gaps: ["The available source did not contain enough information."],
   stopReason: "insufficient-evidence",
 };
+
+const sourceMetadata = {
+  sourceId: "10000000-0000-4000-8000-000000000008",
+  requestedUrl: "https://example.org/mission",
+  url: "https://example.org/mission",
+  retrievedAt: "2026-11-01T12:00:00.000Z",
+  digest: "a".repeat(64),
+};
+const sourceStatements = [
+  "The rover remains active.",
+  "The mission studies sedimentary rocks.",
+  "The instrument suite measures atmospheric conditions.",
+  "The next scheduled observation is unconfirmed.",
+];
+const sourceText = sourceStatements.join(" ");
+const sourceStartOffset = 24_000;
+const snapshotText = "Navigation ".repeat(2400).slice(0, sourceStartOffset) + sourceText;
+const seekInput = {
+  sourceId: sourceMetadata.sourceId,
+  startOffset: 0,
+  limit: 1000,
+  query: "rover",
+};
+const soughtPassage = readResearchEvidencePassage(snapshotText, seekInput);
+assert.ok(soughtPassage);
+const citedQuestions = [
+  { id: firstQuestionId, question: "What is the rover status?" },
+  { id: secondQuestionId, question: "What does the mission study?" },
+  { id: "10000000-0000-4000-8000-000000000009", question: "What does the suite measure?" },
+  {
+    id: "10000000-0000-4000-8000-000000000010",
+    question: "What does the snapshot say about timing?",
+  },
+];
+const citedCandidate = researchWorkflowCandidateSchema.parse({
+  answer: sourceText,
+  quality: "answered",
+  findings: citedQuestions.map((question, index) => {
+    const excerpt = sourceStatements[index]!;
+    const startOffset = sourceStartOffset + sourceText.indexOf(excerpt);
+
+    return {
+      questionId: question.id,
+      outcome: "supported",
+      statement: excerpt,
+      classification: "direct-evidence",
+      explanation: "The immutable source passage explicitly states this finding.",
+      citations: [
+        {
+          sourceId: sourceMetadata.sourceId,
+          url: sourceMetadata.url,
+          excerpt,
+          startOffset,
+          endOffset: startOffset + excerpt.length,
+          retrievedAt: sourceMetadata.retrievedAt,
+        },
+      ],
+    };
+  }),
+  gaps: [],
+  stopReason: "evidence-sufficient",
+});
+const configuredPolicy = readResearchPolicy({
+  RESEARCH_ENABLED: "true",
+  RESEARCH_MODEL: "@cf/fixture/research-workflow",
+});
+assert.ok(configuredPolicy);
+const reportPolicy = pinResearchRunPolicy(configuredPolicy, "research-workflow-v3");
 
 before(async () => {
   const result = await build({
@@ -78,8 +156,25 @@ before(async () => {
   script = result.outputFiles[0].text;
 });
 
-function modelResponse(modelOrdinal: number) {
+type CandidateScenario =
+  "coverage" | "shape" | "invalid-correction" | "citation-rejection" | "citation-repair";
+
+function usesSourcePassage(scenario: CandidateScenario) {
+  return ["shape", "citation-rejection", "citation-repair"].includes(scenario);
+}
+
+function modelResponse(modelOrdinal: number, scenario: CandidateScenario) {
   if (modelOrdinal === 1) {
+    if (usesSourcePassage(scenario)) {
+      return {
+        toolName: "evidence_read",
+        toolCallId: "native-evidence-read-1",
+        input: {
+          reads: [seekInput],
+        },
+      };
+    }
+
     return {
       toolName: "evidence_lookup",
       toolCallId: "native-evidence-lookup-1",
@@ -88,35 +183,71 @@ function modelResponse(modelOrdinal: number) {
   }
 
   if (modelOrdinal === 2) {
+    if (scenario.startsWith("citation-")) {
+      const candidate = structuredClone(citedCandidate);
+      candidate.findings[0]!.citations[0]!.excerpt = "A paraphrase not in the saved snapshot.";
+
+      return {
+        toolName: "think_final_answer",
+        toolCallId: "think-answer-invalid-excerpt",
+        input: candidate,
+      };
+    }
+
     return {
       toolName: "think_final_answer",
       toolCallId: "think-answer-incomplete",
-      input: {
-        ...completeCandidate,
-        findings: completeCandidate.findings.slice(0, 1),
-        answer: "The status remains uncertain.",
-      },
+      input:
+        scenario === "coverage"
+          ? {
+              ...completeCandidate,
+              findings: completeCandidate.findings.slice(0, 1),
+              answer: "The status remains uncertain.",
+            }
+          : {
+              answer: "A substantive prose answer still needs structured findings.",
+              quality: "answered",
+            },
     };
   }
 
   if (modelOrdinal === 3) {
+    if (scenario.startsWith("citation-")) {
+      return {
+        toolName: "think_final_answer",
+        toolCallId: "think-answer-citation-correction",
+        input: {
+          ...citedCandidate,
+          quality: scenario === "citation-repair" ? "partial" : "answered",
+          gaps: ["The next observation time remains unverified."],
+          stopReason: "insufficient-evidence",
+        },
+      };
+    }
+
     return {
       toolName: "think_final_answer",
       toolCallId: "think-answer-corrected",
-      input: completeCandidate,
+      input:
+        scenario === "invalid-correction"
+          ? '{"answer": "Incomplete report", "quality": "answered", "stopReason": "'
+          : scenario === "shape"
+            ? citedCandidate
+            : completeCandidate,
     };
   }
 
   throw new Error(`Unexpected model request ${modelOrdinal}.`);
 }
 
-function startWorker(t: TestContext) {
+function startWorker(t: TestContext, scenario: CandidateScenario = "coverage") {
   const modelCalls: unknown[] = [];
   const toolCalls: Array<{ name: string; input: unknown; operationId: string }> = [];
   const admitted: Array<{ requestId: string; inputTokenBound: number }> = [];
   const settledUsage: Array<{ requestId: string; usage: unknown }> = [];
   const publicationAttempts: Array<{ operationId: string; input: unknown }> = [];
   const committedPublications = new Map<string, unknown>();
+  const failureAttempts: unknown[][] = [];
   const unexpected: string[] = [];
   let runStatus = "queued";
 
@@ -132,7 +263,7 @@ function startWorker(t: TestContext) {
       const params: unknown = await request.json();
       modelCalls.push(params);
 
-      return Response.json(modelResponse(modelCalls.length));
+      return Response.json(modelResponse(modelCalls.length, scenario));
     }
 
     const args = z.array(z.unknown()).parse(await request.json());
@@ -147,10 +278,12 @@ function startWorker(t: TestContext) {
             actorId: "10000000-0000-4000-8000-000000000003",
             operationId: runId,
             question: "Investigate the current status and evidence limits.",
-            questions: [
-              { id: firstQuestionId, question: "What is the current status?" },
-              { id: secondQuestionId, question: "What remains unverified?" },
-            ],
+            questions: usesSourcePassage(scenario)
+              ? citedQuestions
+              : [
+                  { id: firstQuestionId, question: "What is the current status?" },
+                  { id: secondQuestionId, question: "What remains unverified?" },
+                ],
             noteId: null,
             personId: null,
             sourceUrls: [],
@@ -175,7 +308,7 @@ function startWorker(t: TestContext) {
             maxSources: 6,
             maxEvidenceBytes: 4_000,
             maxSnapshotAgeDays: 7,
-            maxOutputTokens: 1024,
+            maxOutputTokens: reportPolicy.maxOutputTokens,
             maxInputTokens: 64_000,
             contextWindowTokens: 128_000,
             deadlineMs: 60_000,
@@ -191,6 +324,32 @@ function startWorker(t: TestContext) {
         const [name, input, context] = args as [string, unknown, { operationId: string }];
         toolCalls.push({ name, input, operationId: context.operationId });
 
+        if (usesSourcePassage(scenario)) {
+          const handlers = createResearchAgentTools(
+            {
+              evidence: {
+                read: (_scope, read) => {
+                  assert.equal(read.sourceId, sourceMetadata.sourceId);
+                  const passage = readResearchEvidencePassage(snapshotText, read);
+
+                  return Promise.resolve(
+                    passage
+                      ? {
+                          source: { ...sourceMetadata, id: sourceMetadata.sourceId },
+                          ...passage,
+                        }
+                      : { noMatch: true },
+                  );
+                },
+              },
+            } as ResearchAgentToolPorts,
+            { sourceUrls: [], questions: citedQuestions } as unknown as ResearchAgentScope,
+            () => context.operationId,
+          );
+
+          return Response.json(await handlers.evidence_read(input));
+        }
+
         return Response.json({
           ok: true,
           evidence: [{ sourceId: "10000000-0000-4000-8000-000000000008" }],
@@ -200,6 +359,29 @@ function startWorker(t: TestContext) {
       case "/publishReport": {
         const [, input, operationId] = args as [unknown, unknown, string];
         publicationAttempts.push({ operationId, input });
+
+        if (scenario.startsWith("citation-")) {
+          const handlers = createResearchAgentTools(
+            {
+              evidence: {
+                source: () =>
+                  Promise.resolve({
+                    ...sourceMetadata,
+                    id: sourceMetadata.sourceId,
+                    text: snapshotText,
+                  }),
+              },
+              publishReport: () => Promise.resolve({ published: true }),
+            } as unknown as ResearchAgentToolPorts,
+            { sourceUrls: [], questions: citedQuestions } as unknown as ResearchAgentScope,
+            () => operationId,
+          );
+          const validation = await handlers.publish_report(input);
+
+          if (!validation.ok) {
+            return Response.json({ published: false, feedback: validation.message });
+          }
+        }
 
         const priorReceipt = committedPublications.get(operationId);
 
@@ -212,6 +394,7 @@ function startWorker(t: TestContext) {
           receiptId: operationId,
         };
         committedPublications.set(operationId, receipt);
+        runStatus = "completed";
 
         // Simulate the database commit succeeding while the RPC acknowledgement is lost.
         return new Response("Publication acknowledgement was interrupted.", { status: 503 });
@@ -227,7 +410,13 @@ function startWorker(t: TestContext) {
         return Response.json(null);
       }
       case "/failRun":
-        runStatus = "failed";
+        failureAttempts.push(args);
+        if (runStatus === "running" || runStatus === "queued") {
+          runStatus = "failed";
+        }
+        if (scenario === "citation-rejection" && failureAttempts.length === 1) {
+          return new Response("Failure acknowledgement was interrupted.", { status: 503 });
+        }
         return Response.json(null);
       default:
         unexpected.push(request.url);
@@ -288,6 +477,8 @@ function startWorker(t: TestContext) {
     settledUsage,
     publicationAttempts,
     committedPublications,
+    failureAttempts,
+    runStatus: () => runStatus,
     async dispatch(path: string) {
       const response = await miniflare.dispatchFetch(`https://fixture.test${path}`);
       const body: unknown = await response.json();
@@ -366,6 +557,171 @@ void test(
       worker.publicationAttempts[1]?.input,
       completeCandidate,
       "The corrected typed candidate, not the incomplete draft, is published.",
+    );
+  },
+);
+
+void test(
+  "native ThinkWorkflow repairs completed final-tool arguments that omit required report fields",
+  { timeout: 60_000 },
+  async (t) => {
+    const worker = startWorker(t, "shape");
+
+    await worker.dispatch("/start");
+    const result = await worker.settled();
+
+    assert.equal(result.workflow.status, "complete", JSON.stringify(result));
+    assert.deepEqual(result.workflow.output, { published: true });
+    assert.equal(worker.modelCalls.length, 3);
+    assert.equal(worker.admitted.length, 3);
+    assert.equal(worker.settledUsage.length, 3);
+    const firstRequest = worker.modelCalls[0] as {
+      tools: Array<{ function: { name: string; parameters: { required: string[] } } }>;
+    };
+    const finalTool = firstRequest.tools.find(
+      (entry) => entry.function.name === "think_final_answer",
+    );
+
+    assert.deepEqual(finalTool?.function.parameters.required, [
+      "answer",
+      "quality",
+      "findings",
+      "gaps",
+      "stopReason",
+    ]);
+    assert.ok(
+      JSON.stringify(worker.modelCalls[2]).includes("An answer/quality-only object is invalid."),
+      "A completed but schema-invalid Think result reaches the one correction turn.",
+    );
+    const correctionRequest = worker.modelCalls[2] as {
+      max_tokens: number;
+      messages: Array<{ role: string; name?: string; content: string }>;
+      tools: Array<{ function: { name: string } }>;
+    };
+    const evidenceMessage = correctionRequest.messages.find(
+      (message) => message.role === "tool" && message.name === "evidence_read",
+    );
+
+    assert.ok(evidenceMessage, "The correction turn inherits the completed evidence tool result.");
+    assert.deepEqual(JSON.parse(evidenceMessage.content), [
+      {
+        ok: true,
+        source: sourceMetadata,
+        startOffset: soughtPassage.startOffset,
+        endOffset: soughtPassage.startOffset + soughtPassage.text.length,
+        totalLength: snapshotText.length,
+        nextOffset: null,
+        truncated: false,
+        text: soughtPassage.text,
+        matchOffset: soughtPassage.matchOffset,
+      },
+    ]);
+    assert.ok(soughtPassage.startOffset > 20_000, "Literal seek skips the navigation prefix.");
+    assert.deepEqual(worker.toolCalls[0]?.input, seekInput);
+    for (const finding of citedCandidate.findings) {
+      for (const citation of finding.citations) {
+        assert.equal(
+          snapshotText.slice(citation.startOffset, citation.endOffset),
+          citation.excerpt,
+        );
+        assert.equal(citation.sourceId, sourceMetadata.sourceId);
+        assert.equal(citation.retrievedAt, sourceMetadata.retrievedAt);
+      }
+    }
+    assert.deepEqual(
+      correctionRequest.tools.map((entry) => entry.function.name),
+      ["think_final_answer"],
+      "Correction uses inherited evidence and cannot run fresh research tools.",
+    );
+    for (const request of worker.modelCalls) {
+      assert.equal(
+        (request as { max_tokens: number }).max_tokens,
+        8192,
+        "The pinned SDK maxOutputTokens reaches Workers AI as max_tokens.",
+      );
+    }
+    assert.deepEqual(
+      worker.toolCalls.map(({ name }) => name),
+      ["evidence_read"],
+    );
+    assert.equal(worker.publicationAttempts.length, 2);
+    assert.equal(worker.committedPublications.size, 1);
+    assert.deepEqual(worker.publicationAttempts[0]?.input, citedCandidate);
+    assert.equal(
+      worker.publicationAttempts[0]?.operationId,
+      worker.publicationAttempts[1]?.operationId,
+    );
+  },
+);
+
+void test(
+  "native ThinkWorkflow never parses or publishes truncated JSON returned by its one repair",
+  { timeout: 60_000 },
+  async (t) => {
+    const worker = startWorker(t, "invalid-correction");
+
+    await worker.dispatch("/start");
+    const result = await worker.settled();
+
+    assert.equal(result.workflow.status, "errored", JSON.stringify(result));
+    assert.equal(worker.modelCalls.length, 3);
+    assert.equal(worker.publicationAttempts.length, 0);
+    assert.equal(worker.committedPublications.size, 0);
+    assert.equal(worker.runStatus(), "failed", "Failure is acknowledged before Workflow exit.");
+    assert.equal(worker.failureAttempts.length, 1);
+  },
+);
+
+void test(
+  "rejected citation correction acknowledges failure immediately and retries only its lost acknowledgement",
+  { timeout: 60_000 },
+  async (t) => {
+    const worker = startWorker(t, "citation-rejection");
+    await worker.dispatch("/start");
+    const result = await worker.settled();
+
+    assert.equal(result.workflow.status, "errored", JSON.stringify(result));
+    assert.equal(worker.runStatus(), "failed");
+    assert.equal(worker.failureAttempts.length, 2);
+    assert.deepEqual(worker.failureAttempts[0], worker.failureAttempts[1]);
+    assert.equal(worker.modelCalls.length, 3, "Failure persistence must not replay inference.");
+    assert.equal(worker.admitted.length, 3);
+    assert.equal(worker.settledUsage.length, 3);
+    assert.equal(worker.publicationAttempts.length, 2);
+    assert.equal(worker.committedPublications.size, 0);
+    assert.ok(JSON.stringify(worker.modelCalls[2]).includes("excerpt-not-found"));
+    assert.ok(JSON.stringify(worker.modelCalls[2]).includes("Never delete a semantic gap"));
+    assert.ok(JSON.stringify(worker.modelCalls[2]).includes("one contiguous substring"));
+    assert.deepEqual(
+      worker.toolCalls.map(({ name }) => name),
+      ["evidence_read"],
+    );
+  },
+);
+
+void test(
+  "citation repair can publish partial quality with a preserved semantic gap and exact source citations",
+  { timeout: 60_000 },
+  async (t) => {
+    const worker = startWorker(t, "citation-repair");
+    await worker.dispatch("/start");
+    const result = await worker.settled();
+
+    assert.equal(result.workflow.status, "complete", JSON.stringify(result));
+    assert.equal(worker.runStatus(), "completed");
+    assert.equal(worker.failureAttempts.length, 0);
+    assert.equal(worker.modelCalls.length, 3);
+    assert.equal(worker.publicationAttempts.length, 3);
+    assert.equal(worker.committedPublications.size, 1);
+    assert.deepEqual(worker.publicationAttempts[1]?.input, {
+      ...citedCandidate,
+      quality: "partial",
+      gaps: ["The next observation time remains unverified."],
+      stopReason: "insufficient-evidence",
+    });
+    assert.equal(
+      worker.publicationAttempts[1]?.operationId,
+      worker.publicationAttempts[2]?.operationId,
     );
   },
 );

@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { summaryResearchTargetsSchema } from "../analysis/research-targets";
+import { savedSummarySchema } from "../analysis/summaries";
 import {
   RESEARCH_MAIN_QUESTION_MAX_CHARACTERS,
   type ResearchRunFinding,
@@ -20,12 +22,25 @@ export const researchAgentScopeSchema = z
             id: z.uuid(),
             // Persisted questions include the accepted main question as well as subquestions.
             question: z.string().min(1).max(RESEARCH_MAIN_QUESTION_MAX_CHARACTERS),
+            key: z
+              .string()
+              .regex(/^[a-zA-Z0-9_-]{1,64}$/)
+              .optional(),
+            maxAgeDays: z.number().int().min(1).max(3650).optional(),
           })
           .strict(),
       )
       .max(12),
     noteId: z.uuid().nullable(),
     personId: z.uuid().nullable(),
+    summaryContext: z
+      .object({
+        summary: savedSummarySchema,
+        snapshotId: z.uuid(),
+        claims: summaryResearchTargetsSchema.shape.claims,
+      })
+      .strict()
+      .optional(),
     sourceUrls: z.array(z.url().max(2048)).max(6),
     discoverSources: z.boolean(),
     timeframe: z
@@ -50,12 +65,31 @@ export const evidenceReadInputSchema = z
     sourceId: z.uuid(),
     startOffset: z.number().int().nonnegative(),
     limit: z.number().int().min(1).max(4000).default(2000),
+    query: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe(
+        "Optional case-insensitive literal substring to seek at or after startOffset in the saved snapshot. Returns an exact passage around the first match, not a generated answer.",
+      ),
   })
-  .strict();
+  .strict()
+  .refine((input) => !input.query || input.query.length <= input.limit, {
+    message: "The passage limit must fit the literal query.",
+    path: ["limit"],
+  });
 export const searchSourcesInputSchema = z
   .object({ query: z.string().trim().min(3).max(500) })
   .strict();
 export const retrieveSourceInputSchema = z.object({ url: z.url().max(2048) }).strict();
+export const researchMemoryRecallInputSchema = z
+  .object({
+    query: z.string().trim().max(300).default(""),
+    limit: z.number().int().min(1).max(10).default(5),
+  })
+  .strict();
 export const recordFindingsInputSchema = z
   .object({
     findings: z.array(researchRunFindingSchema.omit({ id: true, question: true })).max(12),

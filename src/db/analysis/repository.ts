@@ -23,6 +23,10 @@ import {
   type SummaryOverview,
   type TranscriptVersion,
 } from "../../contracts/analysis";
+import {
+  type SummaryResearchTargets,
+  summaryResearchTargetsSchema,
+} from "../../contracts/analysis/research-targets";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
 import { appendApplicationEvent } from "../activity";
 import type { Database } from "../repository";
@@ -554,6 +558,94 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
   }
 
   return context;
+}
+
+/** Use inside the caller's publication/admission transaction to retain the source fence. */
+export async function loadSummaryResearchSource(
+  tx: Transaction,
+  principal: Principal,
+  workspaceId: string,
+  summaryId: string,
+  requireCurrent = true,
+) {
+  const denied = await membershipError(tx, principal, workspaceId);
+  if (denied) {
+    throw denied;
+  }
+
+  const [summary] = await tx
+    .select()
+    .from(noteSummaries)
+    .where(
+      and(
+        eq(noteSummaries.workspaceId, workspaceId),
+        eq(noteSummaries.id, idSchema.parse(summaryId)),
+      ),
+    )
+    .limit(1);
+  if (!summary) {
+    throw new WorkspaceError("not_found", "Summary is unavailable.");
+  }
+
+  const locked = await lockJob(tx, workspaceId, summary.jobId, principal);
+  requireAvailable(locked);
+  const reference = contextReferenceSchema.parse(locked.job.context);
+  const [latest] = await tx
+    .select({ id: noteSummaries.id })
+    .from(noteSummaries)
+    .where(
+      and(eq(noteSummaries.workspaceId, workspaceId), eq(noteSummaries.noteId, summary.noteId)),
+    )
+    .orderBy(desc(noteSummaries.version))
+    .limit(1);
+  if (
+    requireCurrent &&
+    (locked.job.status !== "succeeded" ||
+      latest?.id !== summaryId ||
+      !(await referenceCurrent(tx, locked, reference)))
+  ) {
+    throw new WorkspaceError("conflict", "Summary research source is stale.");
+  }
+
+  return {
+    summary: publicSummary(summary),
+    reference,
+    maxContextBytes: summaryPolicySchema.parse(locked.job.policy).maxContextBytes,
+    researchTargets: summary.researchTargets
+      ? summaryResearchTargetsSchema.parse(summary.researchTargets)
+      : null,
+  };
+}
+
+/** Call within the owning run transaction before admission or publication.
+ * Acquire this source fence before research/person mutation locks, matching
+ * Summary publication's note -> transcript -> analysis -> profile lock order.
+ */
+export async function isSummaryResearchSourceCurrent(
+  tx: Transaction,
+  principal: Principal,
+  workspaceId: string,
+  origin: { summaryId: string; snapshotId: string; targetKeys: string[] },
+) {
+  try {
+    const source = await loadSummaryResearchSource(tx, principal, workspaceId, origin.summaryId);
+    const keys = new Set(source.researchTargets?.claims.map((claim) => claim.key));
+
+    return (
+      source.reference.snapshotId === origin.snapshotId &&
+      origin.targetKeys.length > 0 &&
+      origin.targetKeys.every((key) => keys.has(key))
+    );
+  } catch (error) {
+    if (
+      error instanceof WorkspaceError &&
+      ["not_found", "forbidden", "conflict"].includes(error.code)
+    ) {
+      return false;
+    }
+
+    throw error;
+  }
 }
 
 export function createAnalysisRepository(db: Database) {
@@ -1111,6 +1203,7 @@ export function createAnalysisRepository(db: Database) {
       jobId: string,
       value: ContextReference,
       valueAnalysis: SummaryAnalysis,
+      researchTargets: SummaryResearchTargets | null = null,
     ): Promise<SavedSummary | null> {
       return db.transaction(async (tx) => {
         const locked = await lockJob(tx, workspaceId, jobId);
@@ -1173,6 +1266,9 @@ export function createAnalysisRepository(db: Database) {
             snapshotId: reference.snapshotId,
             source: locked.job.source,
             analysis,
+            researchTargets: researchTargets
+              ? summaryResearchTargetsSchema.parse(researchTargets)
+              : null,
             provenance: {
               model: policy.model,
               promptVersion: policy.promptVersion,

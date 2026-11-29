@@ -23,6 +23,7 @@ import { pendingSummaryCommands, type PendingSummaryCommand } from "@/stores/pen
 import { useAudioPlaybackStore } from "@/stores/use-audio-playback-store";
 import { useNoteStore } from "@/stores/use-note-store";
 import type { AnalysisJob, SummaryAnalysis } from "@/contracts/analysis";
+import { SummaryResearchStatus } from "./SummaryResearchStatus";
 
 function displaySummaryError(error: string) {
   // Older jobs used this fallback for both provider and publication failures.
@@ -525,6 +526,14 @@ export function SummaryPanel({ noteId, workspaceId }: { noteId: string; workspac
             analysis={result.data.summary.analysis}
             evidence={sourceMap}
             onCitation={playCitation}
+          />
+          <SummaryResearchStatus
+            key={result.data.summary.id}
+            workspaceId={workspaceId}
+            summaryId={result.data.summary.id}
+            historical={
+              result.data.freshness === "stale" || result.data.summary.jobId !== latestSavedJobId
+            }
           />
         </div>
       ) : job?.status === "queued" || job?.status === "running" ? (

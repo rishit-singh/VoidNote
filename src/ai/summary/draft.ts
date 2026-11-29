@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import type { Citation, SummaryAnalysis } from "../../contracts/analysis";
 import { citationSchema } from "../../contracts/analysis";
+import { summaryResearchTargetsSchema } from "../../contracts/analysis/research-targets";
 import { idSchema } from "../../contracts/workspace";
 import type { SummaryContext } from "../context";
 import { validateSummaryAnalysis, validateSummaryContext } from "../context";
@@ -87,6 +88,65 @@ export const summaryDraftV7Schema = summaryDraftV6Schema.extend({
       "Zero or one existing claims[].id, distinct from quickSummary. Use [] unless a nonduplicated detail fits the remaining rendered word budget. Never prose or claim objects.",
     ),
 });
+
+export const summaryDraftV9Schema = summaryDraftV7Schema.extend({
+  researchTargets: summaryResearchTargetsSchema,
+});
+
+export function projectSummaryResearchTargets(input: unknown, context: SummaryContext) {
+  const targets = summaryResearchTargetsSchema.parse(input);
+  const evidence = new Map(context.passages.map((passage) => [passage.evidenceId, passage.text]));
+  const people = new Map(context.people.map((person) => [person.personId, person]));
+  const keys = new Set<string>();
+  for (const target of [...targets.people, ...targets.claims]) {
+    if (keys.has(target.key)) {
+      throw new Error("Duplicate research target identity.");
+    }
+
+    keys.add(target.key);
+    for (const citation of target.citations) {
+      if (!citation.quote.trim() || !evidence.get(citation.evidenceId)?.includes(citation.quote)) {
+        throw new Error("Research target citation is outside the snapshot.");
+      }
+    }
+  }
+
+  const personKeys = new Set(targets.people.map((person) => person.key));
+  for (const person of targets.people) {
+    if (person.personId === null) {
+      continue;
+    }
+
+    const profile = people.get(person.personId);
+
+    if (!profile) {
+      throw new Error("Research person is outside the pinned snapshot.");
+    }
+
+    // The snapshot has canonical names, not aliases or a mention-resolution map.
+    // A cited passage's speaker is not necessarily the person mentioned in it.
+    // These are necessary identity anchors, not proof of semantic identity.
+    if (
+      person.name !== profile.displayName ||
+      context.people.filter((candidate) => candidate.displayName === profile.displayName).length !==
+        1 ||
+      !person.citations.some((citation) => containsDisplayName(citation.quote, profile.displayName))
+    ) {
+      throw new Error("Research person lacks a matching snapshot name and cited name anchor.");
+    }
+  }
+
+  for (const claim of targets.claims) {
+    if (
+      new Set(claim.personKeys).size !== claim.personKeys.length ||
+      claim.personKeys.some((key) => !personKeys.has(key))
+    ) {
+      throw new Error("Research claim has invalid subject identities.");
+    }
+  }
+
+  return targets;
+}
 
 function containsDisplayName(quote: string, name: string): boolean {
   if (!name.trim()) {

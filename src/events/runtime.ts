@@ -2,23 +2,35 @@ import { z } from "zod";
 
 import { withJobDatabase } from "../ai/jobs";
 import { readSummaryPolicy } from "../config/summary";
+import { readResearchRunPolicy } from "../config/research-runs";
+import type { ResearchPolicyEnvironment } from "../config/research";
+import { admitSummaryResearch } from "../db/research/summary-admission";
 import { createActivityRepository } from "../db/activity";
 import { createAnalysisRepository } from "../db/analysis";
+import { createResearchMemoryOperations } from "../db/assistant";
 import { WorkspaceError } from "../contracts/workspace";
+import { ObsoleteResearchMemorySourceError } from "../contracts/assistant";
 import { activityHubName } from "../contracts/activity";
 import { reportDiagnostic } from "../telemetry/diagnostics";
 
 const deliveryMessageSchema = z.object({ deliveryId: z.uuid() }).strict();
 
-type EventEnvironment = Pick<Cloudflare.Env, "HYPERDRIVE"> & {
-  EVENT_QUEUE?: Queue<{ deliveryId: string }>;
-  ACTIVITY_HUB?: Cloudflare.Env["ACTIVITY_HUB"];
-  SUMMARY_AUTO_ENABLED?: string;
-  SUMMARY_ENABLED?: string;
-  SUMMARY_MODEL?: string;
-  SUMMARY_BUDGET_ID?: string;
-  SUMMARY_REASONING_EFFORT?: string;
-};
+type EventEnvironment = Pick<Cloudflare.Env, "HYPERDRIVE"> &
+  ResearchPolicyEnvironment & {
+    RESEARCH_AUTO_ENABLED?: string;
+    RESEARCH_AGENT_ENABLED?: string;
+    RESEARCH_INVESTIGATION_WORKFLOW?: unknown;
+    RESEARCH_WORKFLOW_AGENT?: unknown;
+    RESEARCH_RUN_WORKFLOW?: unknown;
+    AI?: unknown;
+    EVENT_QUEUE?: Queue<{ deliveryId: string }>;
+    ACTIVITY_HUB?: Cloudflare.Env["ACTIVITY_HUB"];
+    SUMMARY_AUTO_ENABLED?: string;
+    SUMMARY_ENABLED?: string;
+    SUMMARY_MODEL?: string;
+    SUMMARY_BUDGET_ID?: string;
+    SUMMARY_REASONING_EFFORT?: string;
+  };
 
 export async function consumeEventDelivery(env: EventEnvironment, value: unknown) {
   const message = deliveryMessageSchema.parse(value);
@@ -45,6 +57,58 @@ export async function consumeEventDelivery(env: EventEnvironment, value: unknown
               details: { stage: "publish" },
             });
           });
+      }
+    } else if (claim.subscriber === "research-memory-v1") {
+      const event = claim.event;
+      if (!event.runId) {
+        throw new Error("Research memory delivery requires a canonical run identity.");
+      }
+      try {
+        await withJobDatabase(env, (db) =>
+          createResearchMemoryOperations(db).rememberPublishedRun(
+            { id: event.actorId, email: null },
+            event.workspaceId,
+            event.runId!,
+          ),
+        );
+      } catch (error) {
+        if (
+          !(error instanceof ObsoleteResearchMemorySourceError) &&
+          (!(error instanceof WorkspaceError) || !["not_found", "forbidden"].includes(error.code))
+        ) {
+          throw error;
+        }
+        reportDiagnostic({
+          operation: "events.research_memory",
+          outcome: "skipped",
+          error,
+          scope: { workspaceId: event.workspaceId, runId: event.runId },
+          details: {
+            stage: "publication",
+            reason:
+              error instanceof ObsoleteResearchMemorySourceError
+                ? error.reason
+                : "deleted_or_revoked_scope",
+          },
+        });
+      }
+    } else if (claim.subscriber === "automatic-research-v1") {
+      const configured =
+        env.RESEARCH_AUTO_ENABLED === "true" ? readResearchRunPolicy(env, true) : null;
+      const policy = configured?.sourceProvider === "firecrawl" ? configured : null;
+      const outcome = await withJobDatabase(env, (db) =>
+        admitSummaryResearch(db, claim.event, policy),
+      );
+      if (!policy || outcome.status === "obsolete") {
+        reportDiagnostic({
+          operation: "events.automatic_research",
+          outcome: "skipped",
+          scope: { workspaceId: claim.event.workspaceId },
+          details: {
+            stage: "admission",
+            reason: outcome.status === "obsolete" ? "obsolete_source" : "disabled_or_unconfigured",
+          },
+        });
       }
     } else if (claim.subscriber === "automatic-summary-v1") {
       const event = claim.event;
@@ -131,13 +195,15 @@ export async function dispatchApplicationEvents(env: EventEnvironment) {
     createActivityRepository(db).reserveDispatch(),
   );
   for (const delivery of pending) {
+    if (!env.EVENT_QUEUE) {
+      // Local/incremental deployment fallback uses the exact same receipt path.
+      // Let a retry-persistence failure reach the scheduled invocation owner.
+      await consumeEventDelivery(env, { deliveryId: delivery.id });
+      continue;
+    }
+
     try {
-      if (env.EVENT_QUEUE) {
-        await env.EVENT_QUEUE.send({ deliveryId: delivery.id });
-      } else {
-        // Local/incremental deployment fallback uses the exact same receipt path.
-        await consumeEventDelivery(env, { deliveryId: delivery.id });
-      }
+      await env.EVENT_QUEUE.send({ deliveryId: delivery.id });
     } catch (error) {
       reportDiagnostic({
         operation: "events.dispatch",

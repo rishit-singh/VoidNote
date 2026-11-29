@@ -82,7 +82,7 @@ function publishRun(runtime: QueryRuntime, incoming: ResearchRunDetail) {
     runId: incoming.id,
   });
   const detail = preferCurrent(queryClient.getQueryData<ResearchRunDetail>(detailKey), incoming);
-  queryClient.setQueryData(detailKey, detail);
+  queryClient.setQueryData<ResearchRunDetail>(detailKey, detail);
 
   const listFilter = trpc.researchRuns.list.queryFilter({ workspaceId: incoming.workspaceId });
   for (const [key, current] of queryClient.getQueriesData<ResearchRunDetail[]>(listFilter)) {

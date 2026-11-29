@@ -15,6 +15,10 @@ rules in their owning skill rather than maintaining competing copies.
 
 ## Start with evidence and scope
 
+Use [grounded-implementation-planning](../grounded-implementation-planning/SKILL.md)
+for the required plan-to-code reconciliation and concrete implementation map.
+It owns planning detail; this skill owns structural conventions.
+
 1. Read project instructions, current plans and the affected implementation.
 2. Inspect the worktree and preserve unrelated changes. Respect Plan/Build mode and
    separate authorization for commits, pushes, deployments and data writes.

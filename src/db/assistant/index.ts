@@ -19,6 +19,7 @@ export { createAssistantEvidenceRepository } from "./evidence";
 export type { AssistantProfileWriteContext } from "./profiles";
 export { createAssistantProfileRepository } from "./profiles";
 export type { AssistantArtifactDeletion, AssistantArtifactPublication } from "./publications";
+export { createResearchMemoryOperations } from "./research-memory";
 export type {
   AssistantHistoryHit,
   AssistantHistoryRetrieval,

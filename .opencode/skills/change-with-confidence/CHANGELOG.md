@@ -1,5 +1,11 @@
 # Guidance changes
 
+## 2026-11-29 — Grounded implementation planning
+
+- Linked the canonical planning skill: preserve approved product destinations,
+  reconcile old/new contracts and consumers, and state exact implementation
+  owners before editing. Avoid duplicating its planning rules here.
+
 ## 2026-11-29 — Provider request construction in the target runtime
 
 - Hosted Firecrawl retrieval failed before network I/O because Workers rejects

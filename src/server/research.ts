@@ -5,9 +5,10 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { dispatchResearchItem } from "@/ai/research";
 import { readResearchPolicy } from "@/config/research";
 import type { RequestResearch, ResearchBatch } from "@/contracts/research";
+import type { ContactResearchHistoryEntry } from "@/contracts/research/contact-history";
 import type { Principal } from "@/contracts/workspace";
 import { withDatabase } from "@/db/client";
-import { createResearchRepository } from "@/db/research";
+import { createContactResearchHistoryRepository, createResearchRepository } from "@/db/research";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 function environment() {
@@ -83,6 +84,16 @@ export function readContactResearch(principal: Principal, workspaceId: string, b
 
 export function listContactResearch(principal: Principal, workspaceId: string, personId?: string) {
   return repository((repo) => repo.list(principal, workspaceId, personId));
+}
+
+export async function listContactResearchHistory(
+  principal: Principal,
+  workspaceId: string,
+  personId: string,
+): Promise<ContactResearchHistoryEntry[]> {
+  return withDatabase((db) =>
+    createContactResearchHistoryRepository(db).list(principal, workspaceId, personId),
+  );
 }
 
 export async function cancelContactResearch(

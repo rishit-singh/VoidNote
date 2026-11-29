@@ -137,14 +137,19 @@ function invalidate(runtime: QueryRuntime, change: Change, detailUpdated = false
   }
 
   if (change.resource === "research") {
-    const filter = trpc.research.list.queryFilter({
+    const input = {
       ...scope,
       ...(change.id ? { personId: change.id } : {}),
-    });
+    };
 
-    return cache.cancelQueries(filter).then(async () => {
+    const filters: QueryFilters[] = [
+      trpc.research.list.queryFilter(input),
+      trpc.research.contactHistory.queryFilter(input),
+    ];
+
+    return Promise.all(filters.map((filter) => cache.cancelQueries(filter))).then(async () => {
       if (runtime === getQueryRuntime()) {
-        await cache.invalidateQueries(filter);
+        await Promise.all(filters.map((filter) => cache.invalidateQueries(filter)));
       }
     });
   }
@@ -427,6 +432,10 @@ export async function applyActivityChanges(
       case "research.failed":
         if (item.runId) {
           add("researchRuns", item.runId);
+          if (item.personId) {
+            add("research", item.personId);
+            add("contacts", item.personId);
+          }
         } else {
           add("research", item.personId ?? undefined);
           add("contacts", item.personId ?? undefined);

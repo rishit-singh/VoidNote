@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
 
-import { researchRunPolicySchema } from "../../src/config/research-runs";
+import { readResearchPolicy } from "../../src/config/research";
+import { pinResearchRunPolicy, researchRunPolicySchema } from "../../src/config/research-runs";
 
 const execution = z.object({
   executionVersion: researchRunPolicySchema.shape.executionVersion,
@@ -32,4 +33,27 @@ void test("agent limits reject unbounded execution and permit search-disabled wo
   ]) {
     assert.equal(execution.safeParse(invalid).success, false);
   }
+});
+
+void test("new research pins a full-report output allowance while persisted limits remain exact", () => {
+  const configured = readResearchPolicy({
+    RESEARCH_ENABLED: "true",
+    RESEARCH_MODEL: "@cf/fixture/research-workflow",
+  });
+
+  assert.ok(configured);
+  const newlyPinned = pinResearchRunPolicy(configured, "research-workflow-v3");
+
+  assert.equal(newlyPinned.maxOutputTokens, 8192);
+  assert.ok(
+    newlyPinned.maxInputTokens + newlyPinned.maxOutputTokens <= newlyPinned.contextWindowTokens,
+  );
+  assert.equal(
+    researchRunPolicySchema.parse({ ...newlyPinned, maxOutputTokens: 2048 }).maxOutputTokens,
+    2048,
+  );
+  assert.equal(
+    researchRunPolicySchema.safeParse({ ...newlyPinned, maxOutputTokens: 8193 }).success,
+    false,
+  );
 });

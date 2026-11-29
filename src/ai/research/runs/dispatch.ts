@@ -12,23 +12,52 @@ import {
 
 type Binding = NonNullable<ResearchRunEnvironment["RESEARCH_RUN_WORKFLOW"]>;
 
-async function terminateWorkflowIfPresent(binding: Binding, runId: string) {
-  let instance: Awaited<ReturnType<Binding["get"]>>;
+function investigationFailure(status: {
+  status: string;
+  error?: { name: string; message: string };
+}) {
+  if (status.status === "terminated") {
+    return {
+      reason: "workflow_terminated",
+      message: "Research investigation was terminated before publication.",
+    };
+  }
 
+  // Match only application-owned text. Workflow/provider messages can contain
+  // private prompt material; never publish them or append them to diagnostics.
+  if (
+    status.error?.message === "Research model context exceeds its pinned limit." ||
+    status.error?.message === "ThinkPromptError: Research model context exceeds its pinned limit."
+  ) {
+    return {
+      reason: "context_limit",
+      message:
+        "Research exceeded its pinned model context limit before publication. Start a new, narrower investigation with fewer questions or sources.",
+    };
+  }
+
+  return {
+    reason: "workflow_failed",
+    message: "Research investigation failed before publication.",
+  };
+}
+
+async function terminateWorkflowIfPresent(binding: Binding, runId: string) {
   try {
-    instance = await binding.get(runId);
+    const instance = await binding.get(runId);
+
+    const status = await instance.status();
+
+    if (!["complete", "errored", "terminated"].includes(status.status)) {
+      await instance.terminate();
+    }
   } catch (error) {
+    // Bindings can defer instance lookup until status/termination.
     if (error instanceof Error && error.message === "instance.not_found") {
       return;
     }
 
     throw error;
-  }
-
-  const status = await instance.status();
-
-  if (!["complete", "errored", "terminated"].includes(status.status)) {
-    await instance.terminate();
   }
 }
 
@@ -45,56 +74,111 @@ export async function dispatchResearchRun(
   }
 
   if (researchRunPolicySchema.parse(work.policy).executionVersion === "research-workflow-v3") {
-    if (!env.RESEARCH_WORKFLOW_AGENT || !env.RESEARCH_INVESTIGATION_WORKFLOW) {
-      throw new Error("Research investigation bindings are unavailable.");
+    const binding = env.RESEARCH_INVESTIGATION_WORKFLOW;
+
+    if (!binding) {
+      throw new Error("Research investigation Workflow binding is unavailable.");
     }
 
-    const { getAgentByName } = await import("agents");
-
-    const agent = await getAgentByName(env.RESEARCH_WORKFLOW_AGENT, researchAgentName(key));
+    const enabled = env.RESEARCH_ENABLED === "true" && env.RESEARCH_AGENT_ENABLED === "true";
 
     if (cancel || work.status === "cancelled") {
+      if (!env.RESEARCH_WORKFLOW_AGENT) {
+        throw new Error("Research investigation Agent binding is unavailable.");
+      }
+
+      const { getAgentByName } = await import("agents");
+
+      const agent = await getAgentByName(env.RESEARCH_WORKFLOW_AGENT, researchAgentName(key));
+
       await agent.cancelResearch();
-      await terminateWorkflowIfPresent(env.RESEARCH_INVESTIGATION_WORKFLOW, key.runId);
+      await terminateWorkflowIfPresent(binding, key.runId);
+      await withJobDatabase(env, (db) =>
+        createResearchRunsRepository(db).acknowledgeCancellation(key),
+      );
 
       return;
     }
 
-    if (env.RESEARCH_AGENT_ENABLED !== "true") {
-      reportDiagnostic({
-        operation: "research_run.dispatch",
-        outcome: "skipped",
-        scope: { workspaceId: key.workspaceId, runId: key.runId },
-        details: { stage: "admission", reason: "disabled" },
-      });
+    const status = await (async () => {
+      try {
+        const instance = await binding.get(key.runId);
 
+        return await instance.status();
+      } catch (error) {
+        if (
+          enabled &&
+          work.status === "queued" &&
+          error instanceof Error &&
+          error.message === "instance.not_found"
+        ) {
+          if (!env.RESEARCH_WORKFLOW_AGENT) {
+            throw new Error("Research investigation Agent binding is unavailable.");
+          }
+
+          const { getAgentByName } = await import("agents");
+
+          const agent = await getAgentByName(env.RESEARCH_WORKFLOW_AGENT, researchAgentName(key));
+
+          try {
+            await agent.startResearch(key);
+          } catch (startError) {
+            // Inspect the same ID after a lost create acknowledgement.
+            reportDiagnostic({
+              operation: "research_run.dispatch",
+              outcome: "deferred",
+              error: startError,
+              scope: { workspaceId: key.workspaceId, runId: key.runId },
+              details: { stage: "start_reconcile" },
+            });
+          }
+
+          const instance = await binding.get(key.runId);
+
+          return await instance.status();
+        }
+
+        // Queued work may never have started before admission was disabled.
+        // Missing running instances and unexpected lookup errors require recovery.
+        if (
+          !enabled &&
+          work.status === "queued" &&
+          error instanceof Error &&
+          error.message === "instance.not_found"
+        ) {
+          reportDiagnostic({
+            operation: "research_run.dispatch",
+            outcome: "skipped",
+            scope: { workspaceId: key.workspaceId, runId: key.runId },
+            details: { stage: "workflow_reconcile", reason: "not_started_disabled" },
+          });
+
+          return null;
+        }
+
+        throw error;
+      }
+    })();
+
+    if (!status) {
       return;
     }
-
-    try {
-      await agent.startResearch(key);
-    } catch (error) {
-      // A lost create response is reconciled against the same instance below.
-      reportDiagnostic({
-        operation: "research_run.dispatch",
-        outcome: "deferred",
-        error,
-        scope: { workspaceId: key.workspaceId, runId: key.runId },
-        details: { stage: "start_reconcile" },
-      });
-    }
-
-    const instance = await env.RESEARCH_INVESTIGATION_WORKFLOW.get(key.runId);
-
-    const status = await instance.status();
 
     if (["errored", "terminated"].includes(status.status)) {
+      const failure = investigationFailure(status);
+
       await withJobDatabase(env, (db) =>
         createResearchRunsRepository(db).finish(key, {
           status: "failed",
-          error: "Research investigation stopped before publication.",
+          error: failure.message,
         }),
       );
+      reportDiagnostic({
+        operation: "research_run.dispatch",
+        outcome: "failed",
+        scope: { workspaceId: key.workspaceId, runId: key.runId },
+        details: { stage: "workflow_terminal", reason: failure.reason },
+      });
     } else if (status.status === "complete") {
       const run = await withJobDatabase(env, (db) =>
         createResearchRunsRepository(db).loadWork(key),
@@ -122,6 +206,9 @@ export async function dispatchResearchRun(
 
     if (cancel || work.status === "cancelled") {
       await agent.cancelResearchRun(key);
+      await withJobDatabase(env, (db) =>
+        createResearchRunsRepository(db).acknowledgeCancellation(key),
+      );
     } else if (env.RESEARCH_AGENT_ENABLED === "true") {
       await agent.startResearchRun(key);
     } else {
@@ -145,14 +232,11 @@ export async function dispatchResearchRun(
 
   const params = { workspaceId: key.workspaceId, runId: key.runId };
 
-  if (cancel) {
-    const instance = await binding.get(key.runId);
-
-    const status = await instance.status();
-
-    if (!["complete", "errored", "terminated"].includes(status.status)) {
-      await instance.terminate();
-    }
+  if (cancel || work.status === "cancelled") {
+    await terminateWorkflowIfPresent(binding, key.runId);
+    await withJobDatabase(env, (db) =>
+      createResearchRunsRepository(db).acknowledgeCancellation(key),
+    );
 
     return;
   }

@@ -1,6 +1,6 @@
 import { assistantPolicySchema, readAssistantPolicy } from "../config/assistant";
 import { readResearchPolicy } from "../config/research";
-import { pinResearchRunPolicy } from "../config/research-runs";
+import { readResearchRunPolicy } from "../config/research-runs";
 import type { AssistantSource } from "../contracts/assistant";
 import { WorkspaceError } from "../contracts/workspace";
 import {
@@ -462,6 +462,36 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
             ),
           );
 
+          if (run.status === "cancelled") {
+            try {
+              const { waitUntil } = await import("cloudflare:workers");
+
+              waitUntil(
+                dispatchResearchRun(
+                  env,
+                  { workspaceId: context.workspaceId, runId: run.id },
+                  true,
+                ).catch((error: unknown) => {
+                  reportDiagnostic({
+                    operation: "assistant.research_run.cancel",
+                    outcome: "deferred",
+                    error,
+                    scope: { workspaceId: context.workspaceId, runId: run.id },
+                    details: { stage: "runtime_cleanup" },
+                  });
+                }),
+              );
+            } catch (error) {
+              reportDiagnostic({
+                operation: "assistant.research_run.cancel",
+                outcome: "deferred",
+                error,
+                scope: { workspaceId: context.workspaceId, runId: run.id },
+                details: { stage: "schedule_cleanup" },
+              });
+            }
+          }
+
           return {
             summary: `Research is ${run.status}.`,
             data: { id: run.id, status: run.status, stage: run.stage },
@@ -634,7 +664,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
           const result = await readers.getContacts(input.personIds, input.fieldGroups);
 
           return {
-            summary: `Read ${result.length} current saved contacts.`,
+            summary: `Read ${result.length} current saved contacts.${input.fieldGroups.includes("researchFacts") ? " Research findings are separate generated evidence; check their identity revisions and use research_get for full citations." : ""}`,
             data: result,
             sources: result.map((person) => ({
               kind: "person",
@@ -940,8 +970,6 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
           if (usesV6AssistantTools) {
             const input = assistantToolSchemasV6.research_dispatch.parse(value);
 
-            const configured = readResearchPolicy(env);
-
             const run = await withJobDatabase(env, (db) =>
               createResearchRunsRepository(db).request(
                 current.principal,
@@ -949,16 +977,11 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
                   ...input,
                   workspaceId: context.workspaceId,
                   commandId: context.operationId,
-                  noteId: input.noteId === undefined ? current.thread.noteId : input.noteId,
+                  // Nullable model arguments mean no explicit destination, not
+                  // permission to discard the originating note's lineage.
+                  noteId: input.noteId ?? current.thread.noteId,
                 },
-                configured && env.RESEARCH_RUN_WORKFLOW
-                  ? pinResearchRunPolicy(
-                      configured,
-                      env.RESEARCH_AGENT_ENABLED === "true"
-                        ? "research-workflow-v3"
-                        : "workflow-v1",
-                    )
-                  : null,
+                readResearchRunPolicy(env),
                 context.turnId,
               ),
             );

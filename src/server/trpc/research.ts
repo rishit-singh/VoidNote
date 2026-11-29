@@ -8,9 +8,11 @@ import {
   researchScopeSchema,
   retryResearchSchema,
 } from "@/contracts/research";
+import { contactResearchHistoryEntrySchema } from "@/contracts/research/contact-history";
 import {
   cancelContactResearch,
   listContactResearch,
+  listContactResearchHistory,
   readContactResearch,
   requestContactResearch,
   researchPolicy,
@@ -20,6 +22,12 @@ import {
 import { authenticatedProcedure as procedure, router } from "./init";
 
 export const researchRouter = router({
+  contactHistory: procedure
+    .input(z.object({ workspaceId: z.uuid(), personId: z.uuid() }).strict())
+    .output(z.array(contactResearchHistoryEntrySchema))
+    .query(({ ctx, input }) =>
+      listContactResearchHistory(ctx.principal, input.workspaceId, input.personId),
+    ),
   availability: procedure
     .input(z.object({ workspaceId: z.uuid() }).strict())
     .output(z.object({ enabled: z.boolean(), reason: z.string().nullable() }))

@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { before, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,9 @@ void describe("recording MIME import and local retry (no database)", { concurren
   let uploads: Blob[];
   let processingIds: string[];
   let initializationLost: boolean;
+  let remoteInitialization: RecordingInput | undefined;
+  let overviewReads: number;
+  let pins: RecordingInput[];
   let processingLost: boolean;
   let beforeProcessingResponse: (() => void) | undefined;
   let beforeManifestWrite: (() => void) | undefined;
@@ -50,13 +53,32 @@ void describe("recording MIME import and local retry (no database)", { concurren
   const runtime = {
     scope: "test",
     identity: { userId: scope.user.id, workspaceId: scope.workspace.id, epoch: 1 },
-    queryClient: { cancelQueries: async () => {} },
-    trpc: { recordings: { overview: { queryFilter: () => ({}) } } },
+    queryClient: {
+      cancelQueries: async () => {},
+      fetchQuery: () => {
+        overviewReads++;
+        return Promise.resolve({
+          recordings: remoteInitialization ? [remoteInitialization] : [],
+          runs: [],
+        });
+      },
+    },
+    trpc: {
+      recordings: {
+        overview: {
+          queryFilter: () => ({}),
+          queryOptions: () => ({}),
+        },
+      },
+    },
     client: {
       recordings: {
         initialize: {
           mutate: ({ command }: { command: RecordingInput }) => {
+            // Initialization must be durable before the first potentially lost request.
+            assert.deepEqual(local.initialization, command);
             commands.push(command);
+            remoteInitialization = structuredClone(command);
             if (initializationLost) return Promise.reject(new Error("Response lost"));
             return Promise.resolve({
               ...command,
@@ -140,6 +162,19 @@ void describe("recording MIME import and local retry (no database)", { concurren
           assert.equal(id, local.id);
           return Promise.resolve(structuredClone(local));
         },
+        pinRecordingInitialization: (id: string, command: RecordingInput) => {
+          assert.equal(id, local.id);
+          assert.equal(local.status, "finalized");
+          if (!local.initialization) {
+            pins.push(structuredClone(command));
+            local = {
+              ...local,
+              initialization: structuredClone(command),
+              updatedAt: new Date().toISOString(),
+            };
+          }
+          return Promise.resolve(structuredClone(local));
+        },
         buildRecordingBlob: (id: string, mimeType: string) => {
           assert.equal(id, local.id);
           return Promise.resolve(new Blob([bytes], { type: mimeType }));
@@ -149,7 +184,8 @@ void describe("recording MIME import and local retry (no database)", { concurren
           const session = { ...local, processing: "submitted" as const };
           writes.push(session);
           beforeManifestWrite?.();
-          return Promise.resolve(session);
+          local = session;
+          return Promise.resolve(structuredClone(session));
         },
       },
     };
@@ -247,6 +283,9 @@ void describe("recording MIME import and local retry (no database)", { concurren
     uploads = [];
     processingIds = [];
     initializationLost = false;
+    remoteInitialization = undefined;
+    overviewReads = 0;
+    pins = [];
     processingLost = false;
     beforeProcessingResponse = undefined;
     beforeManifestWrite = undefined;
@@ -329,7 +368,7 @@ void describe("recording MIME import and local retry (no database)", { concurren
     assert.equal(loaded, 2);
   });
 
-  void it("retries a legacy m4a manifest with the same identity and bytes, without rewriting it", async () => {
+  void it("pins canonical initialization for a legacy m4a manifest without changing its source metadata", async () => {
     const original = structuredClone(local);
     await subject.queueRecordingProcessing(local.id);
     assert.equal(commands.length, 1);
@@ -338,8 +377,14 @@ void describe("recording MIME import and local retry (no database)", { concurren
     assert.equal(commands[0]?.bytes, bytes.length);
     assert.equal(uploads.length, 1);
     assert.deepEqual(new Uint8Array(await uploads[0]!.arrayBuffer()), bytes);
-    assert.deepEqual(local, original);
-    assert.deepEqual(writes, [{ ...original, processing: "submitted" }]);
+    assert.deepEqual(pins, commands);
+    assert.deepEqual(local, {
+      ...original,
+      initialization: commands[0],
+      updatedAt: local.updatedAt,
+      processing: "submitted",
+    });
+    assert.deepEqual(writes, [local]);
     assert.deepEqual(processingIds, [local.id]);
   });
 
@@ -351,12 +396,56 @@ void describe("recording MIME import and local retry (no database)", { concurren
     assert.equal(processingIds.length, 0);
     initializationLost = false;
     remotelyReady = true;
+    // A new decoder failure cannot alter or prevent replay of the persisted command.
+    videoMode = "error";
     await subject.queueRecordingProcessing(local.id);
     assert.equal(commands.length, 2);
     assert.deepEqual(commands[1], commands[0]);
     assert.equal(uploads.length, 0);
     assert.deepEqual(processingIds, [local.id]);
     assert.equal(writes.length, 1);
+    assert.equal(pins.length, 1);
+    assert.equal(overviewReads, 1);
+    assert.equal(released, 1);
+  });
+
+  void it("recovers accepted legacy metadata before pinning, without decoding its duration again", async () => {
+    remoteInitialization = {
+      id: local.id,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      bytes: bytes.length,
+      mimeType: "audio/mp4",
+      durationSeconds: 123.456789,
+    };
+    const accepted = structuredClone(remoteInitialization);
+    remotelyReady = true;
+    videoMode = "error";
+    await subject.queueRecordingProcessing(local.id);
+    assert.deepEqual(commands, [accepted]);
+    assert.deepEqual(pins, [accepted]);
+    assert.equal(local.processing, "submitted");
+    assert.equal(released, 0);
+    assert.equal(uploads.length, 0);
+  });
+
+  void it("rejects mismatched accepted metadata without pinning or initializing local audio", async () => {
+    const original = structuredClone(local);
+    remoteInitialization = {
+      id: local.id,
+      sha256: "0".repeat(64),
+      bytes: bytes.length,
+      mimeType: "audio/mp4",
+      durationSeconds: 123.456789,
+    };
+    await subject.queueRecordingProcessing(local.id);
+    assert.deepEqual(local, original);
+    assert.deepEqual(pins, []);
+    assert.deepEqual(commands, []);
+    assert.deepEqual(processingIds, []);
+    assert.equal(
+      Object.values(subject.useProcessingJobs.getState().jobs)[0]?.error,
+      "Saved upload metadata does not match the local audio.",
+    );
   });
 
   void it("leaves an unsupported legacy manifest intact without sending initialization", async () => {
@@ -370,11 +459,12 @@ void describe("recording MIME import and local retry (no database)", { concurren
   });
 
   void it("reloads lost processing acceptance with the same durable command and recording identity", async () => {
-    const saved = structuredClone(local);
     remotelyReady = true;
     processingLost = true;
     await subject.queueRecordingProcessing(local.id);
-    assert.deepEqual(local, saved);
+    const saved = structuredClone(local);
+    assert.deepEqual(saved.initialization, commands[0]);
+    assert.equal(saved.processing, "pending");
     assert.equal(writes.length, 0);
     assert.equal(
       Object.values(subject.useProcessingJobs.getState().jobs).at(-1)?.stage,
@@ -384,7 +474,9 @@ void describe("recording MIME import and local retry (no database)", { concurren
     // Reload discards ephemeral command evidence, but the persisted pending manifest survives.
     subject.useProcessingJobs.setState({ jobs: {} });
     local = structuredClone(saved);
+    sessions = { [local.id]: structuredClone(saved) };
     processingLost = false;
+    videoMode = "error";
     await subject.queueRecordingProcessing(local.id);
     assert.deepEqual(processingIds, [saved.id, saved.id]);
     assert.deepEqual(commands[1], commands[0]);
@@ -424,10 +516,10 @@ void describe("recording MIME import and local retry (no database)", { concurren
   });
 
   void it("settles the durable pending intent when an explicit start retry succeeds after a lost response", async () => {
-    const original = structuredClone(local);
     remotelyReady = true;
     processingLost = true;
     await subject.queueRecordingProcessing(local.id);
+    const original = structuredClone(local);
     assert.equal(writes.length, 0);
     processingLost = false;
     const key = `1:${scope.user.id}:${scope.workspace.id}:${noteId}`;

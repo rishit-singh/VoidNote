@@ -224,6 +224,8 @@ void describe("workspace repository / real PostgreSQL", { concurrency: false }, 
 
   void it("allocates unique titles for parallel creates and one number for concurrent exact retries", async () => {
     const { principal, workspaceId } = await workspace();
+    const self = await repo.getSelfProfile(principal, workspaceId);
+    assert.ok(self, "workspace creation seeds the owner's self profile");
     const create = note({ content: { title: "", transcript: "" } });
     const results = await Promise.all(
       Array.from({ length: 6 }, () => repo.saveNote(principal, workspaceId, create)),
@@ -241,15 +243,18 @@ void describe("workspace repository / real PostgreSQL", { concurrency: false }, 
     );
     assert.deepEqual(await counts(workspaceId), {
       notes: 9,
-      people: 0,
+      people: 1,
       events: 9,
       receipts: 9,
       outbox: 9,
     });
+    assert.deepEqual(await repo.getSelfProfile(principal, workspaceId), self);
   });
 
   void it("rolls back counter initialization and increments with rejected or failed creates", async () => {
     const { principal, workspaceId } = await workspace();
+    const self = await repo.getSelfProfile(principal, workspaceId);
+    assert.ok(self, "workspace creation seeds the owner's self profile");
     const create = note({ content: { title: "", transcript: "" } });
     await failInsert("outbox", workspaceId, async () => {
       await assert.rejects(repo.saveNote(principal, workspaceId, create), pgCode("P0001"));
@@ -274,11 +279,12 @@ void describe("workspace repository / real PostgreSQL", { concurrency: false }, 
     assert.equal(second.title, "Untitled note (2)");
     assert.deepEqual(await counts(workspaceId), {
       notes: 2,
-      people: 0,
+      people: 1,
       events: 2,
       receipts: 2,
       outbox: 2,
     });
+    assert.deepEqual(await repo.getSelfProfile(principal, workspaceId), self);
   });
 
   for (const table of ["outbox", "command_receipts"] as const) {

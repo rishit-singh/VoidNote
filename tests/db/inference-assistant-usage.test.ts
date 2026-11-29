@@ -35,7 +35,7 @@ before(async () => {
           build.onResolve(
             {
               filter:
-                /^(?:\.\.\/db\/(?:assistant|inference)|\.\/(?:assistant|assistant-services|jobs))$/,
+                /^(?:\.\.\/db\/(?:assistant|usage)|\.\.\/telemetry\/execution|\.\/(?:assistant|assistant-services|jobs))$/,
             },
             (args) => ({ path: args.path, external: true }),
           );
@@ -47,9 +47,13 @@ before(async () => {
   source = result.outputFiles[0].text;
 });
 
-function fixture(raw: Ai) {
+function fixture(raw: Ai, { failFirstRecord = false } = {}) {
   const receipts: Receipt[] = [];
+  const recorded: Receipt[] = [];
+  const pending = new Map<string, Receipt>();
   const schedules: unknown[][] = [];
+  const database = {};
+  let recordAttempts = 0;
   let current: Scope | null = scope;
   const fixtureModule = { exports: {} as { AssistantAgent: RuntimeConstructor } };
   const evaluate = compileFunction(source, ["module", "exports", "require"]) as (
@@ -59,6 +63,33 @@ function fixture(raw: Ai) {
   ) => void;
   evaluate(fixtureModule, fixtureModule.exports, (name: string) => {
     if (isBuiltin(name) || name === "zod") return requireBuiltin(name) as unknown;
+    if (name === "../telemetry/execution") {
+      return {
+        executionTrace: (_env: unknown, _scope: unknown, _name: string, run: () => unknown) =>
+          run(),
+      };
+    }
+    if (name === "./jobs") {
+      return { withJobDatabase: (_env: unknown, run: (db: object) => unknown) => run(database) };
+    }
+    if (name === "../db/usage") {
+      return {
+        createUsageRepository(db: object) {
+          assert.equal(db, database);
+          return {
+            recordInference(receipt: Receipt) {
+              assert.deepEqual(pending.get(`assistant-usage:${receipt.requestId}`), receipt);
+              recordAttempts += 1;
+              if (failFirstRecord && recordAttempts === 1) {
+                return Promise.reject(new Error("Synthetic usage persistence outage"));
+              }
+              recorded.push(receipt);
+              return Promise.resolve();
+            },
+          };
+        },
+      };
+    }
     if (name !== "./assistant") return {};
 
     return {
@@ -68,7 +99,20 @@ function fixture(raw: Ai) {
             put: (key: string, receipt: Receipt) => {
               assert.equal(key, `assistant-usage:${receipt.requestId}`);
               receipts.push(receipt);
+              pending.set(key, receipt);
               return Promise.resolve();
+            },
+            list: ({ prefix, limit }: { prefix: string; limit: number }) => {
+              assert.equal(prefix, "assistant-usage:");
+              assert.equal(limit, 20);
+              return Promise.resolve(new Map(pending));
+            },
+            delete: (key: string) => {
+              assert.ok(
+                recorded.some((receipt) => `assistant-usage:${receipt.requestId}` === key),
+                "retain raw evidence until recordInference succeeds",
+              );
+              return Promise.resolve(pending.delete(key));
             },
           },
         };
@@ -87,13 +131,13 @@ function fixture(raw: Ai) {
     };
   });
   const agent = new fixtureModule.exports.AssistantAgent();
-  // Isolate raw observation and durable receipt creation from database settlement.
-  agent.reconcileInferenceUsage = () => Promise.resolve();
-
   return {
     binding: agent.getAIBinding(),
     receipts,
+    recorded,
+    pending,
     schedules,
+    reconcile: () => agent.reconcileInferenceUsage(),
     clearScope() {
       current = null;
     },
@@ -153,6 +197,8 @@ void test("installed provider requests raw stream usage through Assistant compos
   const parts = await collect(result.stream);
   assert.ok(parts.some((part) => part.type === "text-delta" && part.delta === "hello"));
   assert.deepEqual(observed.receipts, [{ ...scope, inputTokens: 17, outputTokens: 3 }]);
+  assert.deepEqual(observed.recorded, observed.receipts);
+  assert.equal(observed.pending.size, 0);
   assert.deepEqual(observed.schedules, [[60, "reconcileInferenceUsage"]]);
   assert.equal(calls, 1);
 });
@@ -180,6 +226,8 @@ void test("requesting usage never turns absent, partial or unterminated provider
       assert.equal(finish.usage.outputTokens.total, 0);
     }
     assert.deepEqual(observed.receipts, []);
+    assert.deepEqual(observed.recorded, []);
+    assert.equal(observed.pending.size, 0);
     assert.deepEqual(observed.schedules, []);
   }
 });
@@ -220,6 +268,32 @@ void test("binding adaptation preserves inputs/options and nonstreaming raw usag
     { ...scope, inputTokens: 0, outputTokens: 0 },
     { ...scope, inputTokens: 0, outputTokens: 0 },
   ]);
+  assert.deepEqual(observed.recorded, observed.receipts);
+  assert.equal(observed.pending.size, 0);
+});
+
+void test("usage persistence failure retains the pinned raw receipt for reconciliation", async () => {
+  const observed = fixture(
+    {
+      run: () => Promise.resolve({ usage: { prompt_tokens: 17, completion_tokens: 3 } }),
+    } as unknown as Ai,
+    { failFirstRecord: true },
+  );
+  await observed.binding.run(model, { messages: [], stream: false });
+  observed.clearScope();
+  const receipt = { ...scope, inputTokens: 17, outputTokens: 3 };
+  assert.deepEqual(observed.receipts, [receipt]);
+  assert.deepEqual(observed.recorded, []);
+  assert.deepEqual([...observed.pending.values()], [receipt]);
+  assert.deepEqual(observed.schedules, [
+    [60, "reconcileInferenceUsage"],
+    [60, "reconcileInferenceUsage"],
+  ]);
+
+  await observed.reconcile();
+  assert.deepEqual(observed.recorded, [receipt]);
+  assert.equal(observed.pending.size, 0);
+  assert.equal(observed.receipts.length, 1, "reconciliation must not repeat inference");
 });
 
 void test("Summary composition requests streaming usage and persists only complete raw receipts", async () => {
@@ -248,7 +322,7 @@ void test("Summary composition requests streaming usage and persists only comple
     ],
   });
   assert.ok(result.outputFiles[0]);
-  type SummaryState = { scope: { policy: { budgetId: string } }; pendingUsage: Usage | null };
+  type SummaryState = { scope: { policy: { model: string } }; pendingUsage: Usage | null };
   type SummaryRuntime = { getAIBinding(): Ai; state: SummaryState };
 
   for (const usage of [undefined, { prompt_tokens: 23, completion_tokens: 7 }]) {
@@ -288,7 +362,7 @@ void test("Summary composition requests streaming usage and persists only comple
       return {
         Think: class {
           state: SummaryState = {
-            scope: { policy: { budgetId: "approved-synthetic-budget" } },
+            scope: { policy: { model } },
             pendingUsage: null,
           };
           getAIBinding() {

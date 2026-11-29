@@ -53,16 +53,26 @@ void it("schema generation references auth.users without managing provider-owned
   assert.match(migration[0]!, /^ALTER TABLE "user_profiles" ADD CONSTRAINT/);
   assert.match(migration[0]!, /REFERENCES "auth"\."users"/);
   const journal = z
-    .object({ entries: z.array(z.object({ idx: z.number().int().nonnegative() })).nonempty() })
+    .object({
+      entries: z
+        .array(
+          z.object({
+            idx: z.number().int().nonnegative(),
+            tag: z.string().regex(/^\d{4,}_/),
+          }),
+        )
+        .nonempty(),
+    })
     .parse(
       JSON.parse(
         await readFile(new URL("../../drizzle/meta/_journal.json", import.meta.url), "utf8"),
       ),
     );
-  const latestIndex = String(journal.entries.at(-1)!.idx).padStart(4, "0");
+  // Reconciled branches retain SQL/snapshot prefixes while journal indices are unique.
+  const latestPrefix = journal.entries.at(-1)!.tag.split("_")[0];
   const latest: unknown = JSON.parse(
     await readFile(
-      new URL(`../../drizzle/meta/${latestIndex}_snapshot.json`, import.meta.url),
+      new URL(`../../drizzle/meta/${latestPrefix}_snapshot.json`, import.meta.url),
       "utf8",
     ),
   );

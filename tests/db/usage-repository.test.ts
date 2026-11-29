@@ -13,11 +13,7 @@ import { inferenceUsage, serviceUsage } from "../../src/db/usage-schema";
 import { db, setupDatabase, sql, teardownDatabase, workspace } from "./fixture";
 
 await setupDatabase();
-after(async () => {
-  await sql`drop table if exists inference_usage`;
-  await sql`drop table if exists service_usage`;
-  await teardownDatabase();
-});
+after(teardownDatabase);
 
 const repository = createUsageRepository(db);
 const conflict = (error: unknown) => error instanceof WorkspaceError && error.code === "conflict";

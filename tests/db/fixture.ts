@@ -68,8 +68,6 @@ export async function teardownDatabase() {
     if (ownsTables) {
       // Only objects created after the empty-database check are ours to remove.
       for (const table of [
-        "inference_usage",
-        "service_usage",
         ...platformTables,
         "summary_inference_reservations",
         "summary_inference_budgets",
@@ -89,7 +87,6 @@ export async function teardownDatabase() {
         "command_receipts",
         "people",
         "notes",
-        "note_title_counters",
         "workspace_memberships",
         "workspaces",
         "user_profiles",

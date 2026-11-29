@@ -567,9 +567,12 @@ void describe("research-run repository persistence", () => {
     assert.equal(events.length, 1);
     assert.equal(events[0]?.id, fixture.accepted.id);
     assert.equal(events[0]?.type, "research.completed");
-    assert.equal(deliveries.length, 1);
-    assert.equal(deliveries[0]?.eventId, fixture.accepted.id);
-    assert.equal(deliveries[0]?.subscriber, "activity-v1");
+    assert.equal(deliveries.length, 2);
+    assert.ok(deliveries.every((delivery) => delivery.eventId === fixture.accepted.id));
+    assert.deepEqual(deliveries.map((delivery) => delivery.subscriber).sort(), [
+      "activity-v1",
+      "research-memory-v1",
+    ]);
   });
 
   void it("returns distinct matching runs when one run has multiple matching findings", async () => {

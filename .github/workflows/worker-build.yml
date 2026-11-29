@@ -52,6 +52,9 @@ jobs:
           restore-keys: |
             next-${{ runner.os }}-${{ runner.arch }}-${{ inputs.environment }}-${{ hashFiles('bun.lock', 'next.config.ts', 'open-next.config.ts', 'wrangler.jsonc') }}-
 
+      - name: Generate Cloudflare binding types for the clean build
+        run: bun run cf:typegen
+
       - name: Build Worker
         shell: bash
         run: |

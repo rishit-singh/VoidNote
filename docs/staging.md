@@ -14,14 +14,21 @@ Staging test data must not replace production data.
 
 ## Staging delivery
 
-`.github/workflows/staging.yml` runs for pushes to `staging/**` branches and
-manual dispatches. New workflows become manually dispatchable once available
-on the default branch; the staging branch push trigger supports initial delivery.
+`.github/workflows/ci.yml` owns both environments. Pushes to `staging/**` check
+and deliver staging only. Pushes to `main` run shared checks once and build each
+environment separately. Pull requests and manual dispatches run checks and the
+production browser preview without deploying; manual dispatch also builds the
+staging artifact so its packaging can be verified without a release.
 
-The workflow checks the selected commit, builds with `build:worker:staging`,
-validates packaging, applies migrations to the staging database, deploys the
-checked output, and records the commit, Worker version and health result.
-Production delivery remains in `.github/workflows/ci.yml`.
+The staging build starts alongside static, Worker/auth, and database checks.
+After its prerequisites pass, staging delivery downloads that commit's checked
+artifact, applies staging migrations, deploys without rebuilding, and records
+the commit, Worker version and health result. Production additionally requires
+the production browser checks.
+
+Push a main release to `main` only: the same run handles both environments.
+Pushing that same SHA to a staging branch as well starts an unnecessary second
+run. See [CI execution and delivery](ci.md) for the graph and artifact contract.
 
 The GitHub `staging` environment needs:
 

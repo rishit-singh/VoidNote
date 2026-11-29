@@ -12,6 +12,7 @@ dist
 dist-ssr
 *.local
 .next
+.cache
 .open-next
 .wrangler
 supabase/.temp/

@@ -1,0 +1,129 @@
+name: Worker build
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+    outputs:
+      artifact_name:
+        description: Checked Worker bundle for this environment and commit
+        value: ${{ jobs.build.outputs.artifact_name }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check ${{ inputs.environment }} Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    concurrency:
+      group: build-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.environment }}
+      cancel-in-progress: true
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+    env:
+      CI: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+      WRANGLER_SEND_METRICS: "false"
+      WORKER_ENVIRONMENT: ${{ inputs.environment }}
+    steps:
+      - name: Validate environment
+        shell: bash
+        run: |
+          case "$WORKER_ENVIRONMENT" in
+            production|staging) ;;
+            *) echo "Unsupported Worker environment" >&2; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: ./.github/actions/setup
+
+      - name: Restore environment-specific Next build cache
+        uses: actions/cache@v4
+        with:
+          path: .next/cache
+          key: next-${{ runner.os }}-${{ runner.arch }}-${{ inputs.environment }}-${{ hashFiles('bun.lock', 'next.config.ts', 'open-next.config.ts', 'wrangler.jsonc') }}-${{ github.sha }}
+          restore-keys: |
+            next-${{ runner.os }}-${{ runner.arch }}-${{ inputs.environment }}-${{ hashFiles('bun.lock', 'next.config.ts', 'open-next.config.ts', 'wrangler.jsonc') }}-
+
+      - name: Build Worker
+        shell: bash
+        run: |
+          if [[ "$WORKER_ENVIRONMENT" == production ]]; then
+            bun run build:worker
+          else
+            bun run build:worker:staging
+          fi
+
+      - name: Validate Worker packaging without deploying
+        run: bunx --no-install wrangler deploy --config wrangler.jsonc --env "$WORKER_ENVIRONMENT" --dry-run
+
+      - name: Install Chromium, WebKit and system dependencies
+        if: ${{ inputs.environment == 'production' }}
+        run: bunx --no-install playwright install --with-deps chromium webkit
+
+      # The existing preview targets production; keep its complete suite intact.
+      - name: Test the local Cloudflare production preview
+        if: ${{ inputs.environment == 'production' }}
+        run: bun run test:e2e
+
+      - name: Package the checked Worker
+        id: package
+        shell: bash
+        run: |
+          # prepare-worker-env.ts must have removed all environment-file defaults.
+          node --input-type=module <<'NODE'
+          import { readFileSync } from "node:fs";
+          const expected = ["production", "development", "test"]
+            .map((mode) => `export const ${mode} = {};\n`).join("");
+          if (readFileSync(".open-next/cloudflare/next-env.mjs", "utf8") !== expected) {
+            throw new Error("OpenNext environment module is not sanitized");
+          }
+          NODE
+          artifact_name="worker-$WORKER_ENVIRONMENT-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$RUNNER_TEMP/worker-artifact"
+          jq -n --arg commit "$GITHUB_SHA" --arg environment "$WORKER_ENVIRONMENT" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg artifact "$artifact_name" \
+            '{commit: $commit, environment: $environment, run: $run, attempt: $attempt, artifact: $artifact}' \
+            > "$RUNNER_TEMP/worker-artifact/worker-manifest.json"
+          # Tar preserves hidden assets. Never include .env/.dev.vars files, even
+          # blank scaffolds. Source/config come from the same SHA at deployment.
+          tar --exclude='.env' --exclude='.env.*' \
+            --exclude='.dev.vars' --exclude='.dev.vars.*' \
+            -czf "$RUNNER_TEMP/worker-artifact/worker.tar.gz" \
+            .open-next \
+            -C "$RUNNER_TEMP/worker-artifact" worker-manifest.json
+          (
+            cd "$RUNNER_TEMP/worker-artifact"
+            sha256sum worker.tar.gz > worker.tar.gz.sha256
+          )
+          echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload checked Worker
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: |
+            ${{ runner.temp }}/worker-artifact/worker.tar.gz
+            ${{ runner.temp }}/worker-artifact/worker.tar.gz.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload browser test diagnostics
+        if: ${{ !cancelled() && inputs.environment == 'production' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,175 @@
+name: Worker deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      artifact_name:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deliver ${{ inputs.environment }} Worker
+    if: >-
+      github.event_name == 'push' &&
+      ((inputs.environment == 'production' && github.ref == 'refs/heads/main') ||
+       (inputs.environment == 'staging' &&
+        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/staging/'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Preserve staging protection/secrets without adding a production environment.
+    environment: ${{ inputs.environment == 'staging' && 'staging' || '' }}
+    concurrency:
+      group: worker-deployment-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      CI: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+      WRANGLER_SEND_METRICS: "false"
+      WORKER_ENVIRONMENT: ${{ inputs.environment }}
+      WORKER_ARTIFACT: ${{ inputs.artifact_name }}
+      STAGING_APP_URL: ${{ vars.STAGING_APP_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: ./.github/actions/setup
+
+      # With no run-id or token override, download only from this workflow run.
+      - name: Download checked Worker
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/worker-artifact
+
+      - name: Verify and restore checked Worker
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/worker-artifact"
+          sha256sum --check worker.tar.gz.sha256
+          tar -xOf worker.tar.gz worker-manifest.json > verified-manifest.json
+          jq -e --arg commit "$GITHUB_SHA" --arg environment "$WORKER_ENVIRONMENT" \
+            --arg run "$GITHUB_RUN_ID" --arg artifact "$WORKER_ARTIFACT" \
+            '.commit == $commit and .environment == $environment and
+             .run == $run and .artifact == $artifact and
+             .artifact == ("worker-" + .environment + "-" + .commit + "-" + .run + "-" + .attempt)' \
+            verified-manifest.json
+          # This archive is produced by the checked build in this run.
+          tar -xzf worker.tar.gz -C "$GITHUB_WORKSPACE" .open-next
+
+      - name: Validate delivery configuration
+        shell: bash
+        env:
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          : "${CLOUDFLARE_API_TOKEN:?Set the CLOUDFLARE_API_TOKEN Actions secret}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Set the CLOUDFLARE_ACCOUNT_ID Actions secret}"
+          if [[ "$WORKER_ENVIRONMENT" == staging ]]; then
+            : "${STAGING_DATABASE_URL:?Set the STAGING_DATABASE_URL staging environment secret}"
+            : "${STAGING_APP_URL:?Set the STAGING_APP_URL staging environment variable}"
+          fi
+
+      - name: Select current branch commit before remote writes
+        id: release
+        shell: bash
+        run: |
+          current_sha="$(git ls-remote --exit-code origin "$GITHUB_REF" | cut -f1)"
+          if [[ "$current_sha" == "$GITHUB_SHA" ]]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$WORKER_ENVIRONMENT deployment skipped: $GITHUB_SHA was superseded on $GITHUB_REF." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Migrate the staging database
+        id: migrate
+        if: ${{ steps.release.outputs.deploy == 'true' && inputs.environment == 'staging' }}
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+        run: bun run db:migrate
+
+      - name: Deploy the checked Worker
+        id: deploy
+        if: ${{ steps.release.outputs.deploy == 'true' }}
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/worker-deploy/wrangler.jsonl
+        run: |
+          mkdir -p "$RUNNER_TEMP/worker-deploy"
+          # Explicit config bundles the restored output and exact-SHA source;
+          # it bypasses OpenNext CLI delegation and never rebuilds Next.
+          bunx --no-install wrangler deploy --config wrangler.jsonc --env "$WORKER_ENVIRONMENT" \
+            --tag "$GITHUB_SHA" \
+            --message "CI run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
+          version_id="$(jq -er -s --arg environment "$WORKER_ENVIRONMENT" '
+            [.[] | select(.type == "deploy" and .worker_name == ("voidnote-" + $environment)
+              and .wrangler_environment == $environment)]
+            | last | .version_id | select(type == "string" and length > 0)
+          ' "$WRANGLER_OUTPUT_FILE_PATH")"
+          echo "version_id=$version_id" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test Worker health
+        id: smoke
+        if: ${{ steps.deploy.outcome == 'success' }}
+        shell: bash
+        run: |
+          app_url="https://voidnote-production.rsrishitsingh.workers.dev"
+          if [[ "$WORKER_ENVIRONMENT" == staging ]]; then
+            app_url="$STAGING_APP_URL"
+          fi
+          curl --fail --silent --show-error --retry 6 --retry-all-errors \
+            --retry-delay 5 --connect-timeout 10 --max-time 20 \
+            -H 'Cache-Control: no-cache' \
+            "${app_url%/}/api/health" \
+            -o "$RUNNER_TEMP/worker-deploy/health.json"
+          jq -e '.status == "ok" and (.requestId | type == "string" and length > 0)' \
+            "$RUNNER_TEMP/worker-deploy/health.json"
+
+      - name: Record delivery
+        if: ${{ !cancelled() && steps.release.outputs.deploy == 'true' }}
+        shell: bash
+        env:
+          VERSION_ID: ${{ steps.deploy.outputs.version_id }}
+          MIGRATION_OUTCOME: ${{ steps.migrate.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/worker-deploy"
+          cp "$RUNNER_TEMP/worker-artifact/verified-manifest.json" \
+            "$RUNNER_TEMP/worker-deploy/worker-manifest.json"
+          jq -n --arg commit "$GITHUB_SHA" --arg environment "$WORKER_ENVIRONMENT" \
+            --arg artifact "$WORKER_ARTIFACT" --arg version "$VERSION_ID" \
+            --arg migration "$MIGRATION_OUTCOME" --arg deployment "$DEPLOY_OUTCOME" \
+            --arg smoke "$SMOKE_OUTCOME" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{commit: $commit, environment: $environment, artifact: $artifact,
+              cloudflareVersion: $version, migration: $migration,
+              deployment: $deployment, smoke: $smoke, run: $run}' \
+            > "$RUNNER_TEMP/worker-deploy/result.json"
+          {
+            echo "## $WORKER_ENVIRONMENT delivery"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Cloudflare version: \`${VERSION_ID:-unavailable}\`"
+            echo "- Migration: $MIGRATION_OUTCOME"
+            echo "- Deployment: $DEPLOY_OUTCOME"
+            echo "- Health smoke test: $SMOKE_OUTCOME"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload delivery evidence
+        if: ${{ !cancelled() && steps.release.outputs.deploy == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.environment }}-deploy-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-deploy/
+          if-no-files-found: error
+          retention-days: 30

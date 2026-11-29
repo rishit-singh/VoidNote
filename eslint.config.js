@@ -33,6 +33,7 @@ const domainImports = {
 
 export default defineConfig(
   globalIgnores([
+    ".cache/**",
     ".next/**",
     ".open-next/**",
     "**/.wrangler/**",

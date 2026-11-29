@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
+import { platformTables } from "./platform-tables";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import * as schema from "../../src/db/schema";
@@ -44,6 +45,11 @@ async function teardown() {
   try {
     if (ownsTables) {
       for (const table of [
+        ...platformTables,
+        "summary_inference_reservations",
+        "summary_inference_budgets",
+        "note_summaries",
+        "analysis_jobs",
         "transcript_correction_outbox",
         "transcript_sample_candidates",
         "transcript_corrections",
@@ -65,6 +71,8 @@ async function teardown() {
       ])
         await sql`drop table if exists ${sql(`public.${table}`)}`;
       await sql`drop schema if exists ${sql(migrationsSchema)} cascade`;
+      await sql`drop table if exists auth.users`;
+      await sql`drop schema if exists auth`;
     }
   } finally {
     await lock`select pg_advisory_unlock(72002, 1)`;
@@ -78,7 +86,11 @@ try {
   const existing =
     await sql`select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname not in ('pg_catalog','information_schema') and n.nspname not like 'pg_toast%' and c.relkind in ('r','p','v','m','S')`;
   assert.equal(existing.length, 0, "refusing to migrate a nonempty database");
+  const [authSchema] = await sql`select 1 from pg_namespace where nspname = 'auth'`;
+  assert.equal(authSchema, undefined, "refusing to own an existing auth schema");
   ownsTables = true;
+  await sql`create schema auth`;
+  await sql`create table auth.users (id uuid primary key)`;
   await migrate(db, {
     migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)),
     migrationsSchema,
@@ -138,6 +150,7 @@ async function newRun(owner: Owner, inputTurns = turns) {
 }
 async function fixture(inputTurns = turns) {
   const principal = { id: randomUUID(), email: null };
+  await sql`insert into auth.users (id) values (${principal.id})`;
   const workspace = await workspaceRepo.ensureWorkspace(principal);
   const note = await workspaceRepo.saveNote(principal, workspace.id, {
     id: randomUUID(),
@@ -175,13 +188,37 @@ async function counts(workspaceId: string) {
     (select count(*)::int from transcript_sample_candidates where workspace_id=${workspaceId}) as samples`;
   return row;
 }
+async function generation(state: { workspaceId: string; runId: string }) {
+  const [row] = await sql<
+    { transcript_generation: number }[]
+  >`select transcript_generation from processing_runs where workspace_id=${state.workspaceId} and id=${state.runId}`;
+  assert.ok(row);
+  return row.transcript_generation;
+}
 
 void describe("transcript corrections / isolated real PostgreSQL", { concurrency: false }, () => {
+  void it("bounded assistant pages retain every segment across cursor seams", async () => {
+    const s = await fixture();
+    const expected = (await s.page()).items.map((item) => item.id);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+
+    do {
+      const page = await repo.transcript(s.principal, s.workspaceId, s.noteId, s.runId, cursor, 1);
+      assert.ok(page.items.length <= 1);
+      seen.push(...page.items.map((item) => item.id));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+
+    assert.deepEqual(seen, expected);
+  });
+
   after(teardown);
 
   void it("assigns a selected middle span atomically, replays exactly and undoes all three children", async () => {
     const s = await fixture();
     const original = (await s.page()).items[0]!;
+    assert.equal(await generation(s), 1);
     const command: CorrectionCommand = {
       kind: "split",
       commandId: randomUUID(),
@@ -201,6 +238,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       },
     };
     const receipt = await s.command(command);
+    assert.equal(await generation(s), 2);
     assert.deepEqual(correctionResultSchema.parse(JSON.parse(JSON.stringify(receipt))), receipt);
     assert.equal(receipt.current.complete, true);
     assert.deepEqual(
@@ -211,6 +249,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       { id: original.id, revision: 1, attributionRevision: 1 },
     ]);
     assert.deepEqual(await s.command(command), receipt);
+    assert.equal(await generation(s), 2);
     const children = (await s.page()).items.filter((t) => t.parentId === original.id);
     assert.equal(children.length, 3);
     assert.equal(children.map((t) => t.text).join(""), original.text);
@@ -220,12 +259,14 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     assert.equal(children[2]!.assignment.kind, "unassigned");
     assert.deepEqual(await counts(s.workspaceId), { batches: 1, outbox: 1, samples: 1 });
     await assert.rejects(s.command({ ...command, commandId: randomUUID() }), code("conflict"));
+    assert.equal(await generation(s), 2);
     const undo = await s.command({
       kind: "undo",
       commandId: randomUUID(),
       correctionId: receipt.receipt.id,
     });
     const restored = (await s.page()).items;
+    assert.equal(await generation(s), 3);
     assert.equal(restored.length, 3);
     assert.equal(restored[0]!.id, original.id);
     assert.equal(restored[0]!.text, original.text);
@@ -237,6 +278,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       replay.current.removed,
       children.map(({ id }) => ({ id, revision: 2, attributionRevision: 2 })),
     );
+    assert.equal(await generation(s), 3);
   });
 
   void it("replays immutable receipts with current edits, tombstones and exact-ID coverage after nested splits and undo", async () => {
@@ -432,7 +474,9 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
 
   void it("materializes once, preserves provider originals/overlap and distinguishes manual unknown", async () => {
     const s = await fixture();
+    assert.equal(await generation(s), 1);
     const pages = await Promise.all(Array.from({ length: 4 }, () => s.page()));
+    assert.equal(await generation(s), 1);
     assert.deepEqual(pages[0], pages[1]);
     const initial = correctedTranscriptPageSchema.parse(pages[0]).items;
     assert.equal(initial.length, 3);
@@ -446,6 +490,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       ),
     );
     const saved = await s.command(assign([initial[0]!]));
+    assert.equal(await generation(s), 2);
     const current = (await s.page()).items;
     assert.deepEqual(current[0]!.assignment, { kind: "unknown" });
     assert.equal(current[0]!.assignmentSource, "manual");
@@ -455,6 +500,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       { start: 1, end: 2, speaker: "REPLACED", text: "Late provider response" },
     ]);
     assert.deepEqual((await s.page()).items, current);
+    assert.equal(await generation(s), 2);
     const original = await recordingRepo.transcript(
       s.principal,
       s.workspaceId,
@@ -503,6 +549,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     if (command.kind !== "assign") throw new Error();
     const results = await Promise.all(Array.from({ length: 5 }, () => s.command(command)));
     assert.ok(results.every((r) => r.receipt.id === results[0]!.receipt.id));
+    assert.equal(await generation(s), 2);
     assert.deepEqual(
       await s.command({ ...command, targets: [...command.targets].reverse() }),
       results[0],
@@ -512,6 +559,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       code("command_reused"),
     );
     const member: Principal = { id: randomUUID(), email: null };
+    await sql`insert into auth.users (id) values (${member.id})`;
     await db.insert(schema.userProfiles).values({ id: member.id });
     await db
       .insert(schema.workspaceMemberships)
@@ -523,6 +571,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     await sql`update workspace_memberships set revoked_at=now() where workspace_id=${s.workspaceId} and user_id=${s.principal.id}`;
     await assert.rejects(s.command(command), code("forbidden"));
     assert.deepEqual(await counts(s.workspaceId), { batches: 1, outbox: 1, samples: 3 });
+    assert.equal(await generation(s), 2);
   });
 
   void it("serializes competing revisions and rejects an entire stale frozen batch", async () => {
@@ -545,6 +594,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     );
     assert.deepEqual(await counts(s.workspaceId), before);
     assert.equal((await s.page()).items[1]!.revision, 0);
+    assert.equal(await generation(s), 2);
   });
 
   void it("serializes reused command IDs across different runs", async () => {
@@ -577,6 +627,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       assert.equal(current.assignment.kind, "unknown");
       assert.equal(current.originalText, original.text);
       assert.equal(current.revision, 1);
+      assert.equal(await generation(s), 2);
     },
   );
 
@@ -696,7 +747,9 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       startSeconds: original.startSeconds,
       endSeconds: original.endSeconds,
     });
+    assert.equal(await generation(s), 2);
     await s.command(assign([original]));
+    assert.equal(await generation(s), 3);
     const current = (await s.page()).items[0]!;
     assert.equal(current.text, "Corrected words only");
     assert.equal(current.assignment.kind, "unknown");
@@ -772,17 +825,25 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       leftId,
       rightId,
     });
-    const undo = await s.command({
+    assert.equal(await generation(s), 2);
+    const undoCommand: CorrectionCommand = {
       kind: "undo",
       commandId: randomUUID(),
       correctionId: split.receipt.id,
-    });
+    };
+    const undo = await s.command(undoCommand);
+    assert.equal(await generation(s), 3);
+    assert.deepEqual(await s.command(undoCommand), undo);
+    assert.equal(await generation(s), 3);
+    await assert.rejects(s.command({ ...undoCommand, commandId: randomUUID() }), code("conflict"));
+    assert.equal(await generation(s), 3);
     assert.equal((await s.page()).items.length, 3);
     const [retired] =
       await sql`select active, revision from transcript_segments where workspace_id=${s.workspaceId} and id=${leftId}`;
     assert.deepEqual(retired, { active: false, revision: 2 });
     // Compensating an undo is safe if no target has changed since it.
     await s.command({ kind: "undo", commandId: randomUUID(), correctionId: undo.receipt.id });
+    assert.equal(await generation(s), 4);
     assert.equal((await s.page()).items[0]!.id, leftId);
     const child = (await s.page()).items[0]!;
     const childLeft = randomUUID();
@@ -797,6 +858,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       leftId: childLeft,
       rightId: childRight,
     });
+    assert.equal(await generation(s), 5);
     const page = await s.page();
     assert.deepEqual(
       page.items.slice(0, 3).map((t) => t.id),
@@ -881,7 +943,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     assert.equal((await s.page()).items[0]!.text, "Newer text must survive");
   });
 
-  void it("rolls back projections, receipts, samples and history on a late outbox failure", async () => {
+  void it("rolls back projections, receipts, samples, history and generation on a late outbox failure", async () => {
     const s = await fixture();
     const initial = await s.page();
     const name = `correction_failure_${randomUUID().replaceAll("-", "")}`;
@@ -896,12 +958,14 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
       await assert.rejects(s.command(command));
       assert.deepEqual(await s.page(), initial);
       assert.deepEqual(await counts(s.workspaceId), { batches: 0, outbox: 0, samples: 0 });
+      assert.equal(await generation(s), 1);
     } finally {
       await sql.unsafe(`drop trigger ${name} on transcript_correction_outbox`);
       await sql.unsafe(`drop function public.${name}()`);
     }
     await s.command(command);
     assert.deepEqual(await counts(s.workspaceId), { batches: 1, outbox: 1, samples: 3 });
+    assert.equal(await generation(s), 2);
   });
 
   void it("scopes all reads/writes and FKs to active workspaces, notes, recordings and people", async () => {

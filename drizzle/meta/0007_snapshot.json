@@ -1,9 +1,209 @@
 {
-  "id": "077096ba-99fc-4802-8e71-7ecd986fd6cf",
+  "id": "8cdc0cdc-d0fe-4140-8ee7-5c16532b73a7",
   "prevId": "1702ed1c-cdee-42c8-9d52-38d4dfbef86b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
+    "public.analysis_jobs": {
+      "name": "analysis_jobs",
+      "schema": "",
+      "columns": {
+        "workspace_id": {
+          "name": "workspace_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "command_id": {
+          "name": "command_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "note_id": {
+          "name": "note_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_id": {
+          "name": "actor_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'queued'"
+        },
+        "source": {
+          "name": "source",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "policy": {
+          "name": "policy",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "context": {
+          "name": "context",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "error": {
+          "name": "error",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "dispatched_at": {
+          "name": "dispatched_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "analysis_jobs_dispatch_idx": {
+          "name": "analysis_jobs_dispatch_idx",
+          "columns": [
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "workspace_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"analysis_jobs\".\"dispatched_at\" is null and \"analysis_jobs\".\"status\" = 'queued'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "analysis_jobs_note_idx": {
+          "name": "analysis_jobs_note_idx",
+          "columns": [
+            {
+              "expression": "workspace_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "note_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "analysis_jobs_workspace_id_note_id_notes_workspace_id_id_fk": {
+          "name": "analysis_jobs_workspace_id_note_id_notes_workspace_id_id_fk",
+          "tableFrom": "analysis_jobs",
+          "tableTo": "notes",
+          "columnsFrom": ["workspace_id", "note_id"],
+          "columnsTo": ["workspace_id", "id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "analysis_jobs_workspace_id_run_id_processing_runs_workspace_id_id_fk": {
+          "name": "analysis_jobs_workspace_id_run_id_processing_runs_workspace_id_id_fk",
+          "tableFrom": "analysis_jobs",
+          "tableTo": "processing_runs",
+          "columnsFrom": ["workspace_id", "run_id"],
+          "columnsTo": ["workspace_id", "id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "analysis_jobs_workspace_id_actor_id_workspace_memberships_workspace_id_user_id_fk": {
+          "name": "analysis_jobs_workspace_id_actor_id_workspace_memberships_workspace_id_user_id_fk",
+          "tableFrom": "analysis_jobs",
+          "tableTo": "workspace_memberships",
+          "columnsFrom": ["workspace_id", "actor_id"],
+          "columnsTo": ["workspace_id", "user_id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "analysis_jobs_workspace_id_id_pk": {
+          "name": "analysis_jobs_workspace_id_id_pk",
+          "columns": ["workspace_id", "id"]
+        }
+      },
+      "uniqueConstraints": {
+        "analysis_jobs_command": {
+          "name": "analysis_jobs_command",
+          "nullsNotDistinct": false,
+          "columns": ["workspace_id", "command_id"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "analysis_jobs_status": {
+          "name": "analysis_jobs_status",
+          "value": "\"analysis_jobs\".\"status\" in ('queued','running','succeeded','failed','cancelled','superseded','blocked')"
+        }
+      },
+      "isRLSEnabled": true
+    },
     "public.command_receipts": {
       "name": "command_receipts",
       "schema": "",
@@ -258,42 +458,116 @@
       },
       "isRLSEnabled": true
     },
-    "public.note_title_counters": {
-      "name": "note_title_counters",
+    "public.note_summaries": {
+      "name": "note_summaries",
       "schema": "",
       "columns": {
         "workspace_id": {
           "name": "workspace_id",
           "type": "uuid",
-          "primaryKey": true,
+          "primaryKey": false,
           "notNull": true
         },
-        "last_number": {
-          "name": "last_number",
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "note_id": {
+          "name": "note_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "job_id": {
+          "name": "job_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
+        },
+        "snapshot_id": {
+          "name": "snapshot_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source": {
+          "name": "source",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "analysis": {
+          "name": "analysis",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "provenance": {
+          "name": "provenance",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
         }
       },
       "indexes": {},
       "foreignKeys": {
-        "note_title_counters_workspace_id_workspaces_id_fk": {
-          "name": "note_title_counters_workspace_id_workspaces_id_fk",
-          "tableFrom": "note_title_counters",
-          "tableTo": "workspaces",
-          "columnsFrom": ["workspace_id"],
-          "columnsTo": ["id"],
+        "note_summaries_workspace_id_note_id_notes_workspace_id_id_fk": {
+          "name": "note_summaries_workspace_id_note_id_notes_workspace_id_id_fk",
+          "tableFrom": "note_summaries",
+          "tableTo": "notes",
+          "columnsFrom": ["workspace_id", "note_id"],
+          "columnsTo": ["workspace_id", "id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "note_summaries_workspace_id_job_id_analysis_jobs_workspace_id_id_fk": {
+          "name": "note_summaries_workspace_id_job_id_analysis_jobs_workspace_id_id_fk",
+          "tableFrom": "note_summaries",
+          "tableTo": "analysis_jobs",
+          "columnsFrom": ["workspace_id", "job_id"],
+          "columnsTo": ["workspace_id", "id"],
           "onDelete": "no action",
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "compositePrimaryKeys": {
+        "note_summaries_workspace_id_id_pk": {
+          "name": "note_summaries_workspace_id_id_pk",
+          "columns": ["workspace_id", "id"]
+        }
+      },
+      "uniqueConstraints": {
+        "note_summaries_job": {
+          "name": "note_summaries_job",
+          "nullsNotDistinct": false,
+          "columns": ["workspace_id", "job_id"]
+        },
+        "note_summaries_version": {
+          "name": "note_summaries_version",
+          "nullsNotDistinct": false,
+          "columns": ["workspace_id", "note_id", "version"]
+        }
+      },
       "policies": {},
       "checkConstraints": {
-        "note_title_counters_number_check": {
-          "name": "note_title_counters_number_check",
-          "value": "\"note_title_counters\".\"last_number\" > 0"
+        "note_summaries_version_positive": {
+          "name": "note_summaries_version_positive",
+          "value": "\"note_summaries\".\"version\" > 0"
         }
       },
       "isRLSEnabled": true
@@ -899,6 +1173,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "transcript_generation": {
+          "name": "transcript_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "error": {
           "name": "error",
           "type": "text",
@@ -992,6 +1273,10 @@
         "processing_runs_status": {
           "name": "processing_runs_status",
           "value": "\"processing_runs\".\"status\" in ('queued','submitting','submission_unknown','submitted','running','succeeded','failed','blocked')"
+        },
+        "processing_runs_transcript_generation": {
+          "name": "processing_runs_transcript_generation",
+          "value": "\"processing_runs\".\"transcript_generation\" >= 0"
         }
       },
       "isRLSEnabled": true

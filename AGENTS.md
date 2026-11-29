@@ -1,10 +1,19 @@
 # VoidNote engineering and agent workflow
 
+## Reviewable explanations and progress
+
+Use short outcomes, tiny flow diagrams and relevant code/contract snippets to
+make architectural changes reviewable. Link owning files; distinguish existing
+implementation from proposed pseudocode. Updates state actual evidence, blockers
+and the next action. Diagnostics and supporting tests are not full acceptance.
+
 ## Start here
 
 - Read the relevant source and current implementation notes before changing behavior.
 - `docs/2026-11-14-recording-ux-reset.md` records the recording-first baseline.
   May documents are historical snapshots, not current architecture requirements.
+- `docs/2026-11-22-summary-agent-foundation.md` records the bounded Think/Workflow
+  proof and its separate provider/product acceptance gates.
 - The delivery roadmap lives at
   `/Users/rishit/.opencode/plan/voidnote/2026-11-13-00-shipping-plan.md` when available.
   Reconcile its status against code and deployment evidence; do not assume it is current.
@@ -13,6 +22,10 @@
 
 ## Modification and module conventions
 
+- Start with the simplest approach that meets the current requirement. Durability
+  is required, not a justification for speculative machinery, repeated checks or
+  extra persistence. Add complexity only for a demonstrated failure, measured
+  bottleneck or explicit product requirement; state the evidence and tradeoff.
 - Load `change-with-confidence` for substantive fixes, modifications and refactors.
   Load `domain-first-stack` for cross-layer architecture or domain slices. Canonical
   instructions live in `.opencode/skills/`; the plan-directory copies are handoff records.
@@ -28,13 +41,18 @@
   constants for domain/protocol invariants. Preserve settings pinned to durable work.
 - Show optimistic pending feedback separately from acknowledgement. Successful
   mutations must not wait for background refetch; rollback preserves newer edits.
+- Define each command's acknowledgement boundary. Keep accepted work visible
+  across stale/missing query projections; read failures are not command failures.
+  Rehydrate exact intent and durable acknowledgements, not stale in-flight flags.
+  All submission paths share atomic acknowledgement persistence. Follow the
+  transition/recovery checks in `change-with-confidence`.
 - Review verified lessons at the end of a substantive slice and before major
   refactors/runtime upgrades. Update the owning canonical skill only when evidence
   warrants it; record material changes in its changelog. Product decisions and
   deployment evidence belong in project instructions and implementation notes.
-- The corrective 02b plan precedes Summary/Ask implementation. Workers AI is the
-  chosen inference platform; runtime/context/memory/tool design still requires user
-  agreement before the separate agent-workflow worktree is bootstrapped.
+- Workers AI, Think and ThinkWorkflow are approved for the bounded summary proof.
+  Keep inference disabled until a model/environment/budget is explicitly selected.
+  Memory writes, overlap auto-application and Ask/tool policies still need agreement.
 
 ## State architecture
 
@@ -116,6 +134,14 @@ target as already implemented.
 
 ## Verification and delivery
 
+- In this project, **testing** means verifying the requested end-to-end user
+  behavior in its intended deployed environment, with real authentication,
+  storage, enabled background providers, semantic quality, UX, notifications,
+  recovery, telemetry and usage checked as applicable. Unit, mocked, integration,
+  build and health checks are supporting evidence, not completion. A disabled
+  feature blocks acceptance: report the exact blockers rather than claiming it was
+  fully tested. Keep actual paid calls within existing authorization; never infer
+  or silently grant a new allowance.
 - Production delivery belongs to `.github/workflows/ci.yml`: checked pushes to
   `main` deploy the tested build, record its commit/Cloudflare version and run a
   health smoke test. PRs and manual workflow dispatch run checks only. Treat local

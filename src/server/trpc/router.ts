@@ -1,7 +1,31 @@
 import "server-only";
 
 import { z } from "zod";
+import {
+  analysisJobSchema,
+  requestSummarySchema,
+  savedSummarySchema,
+  summaryAcceptedSchema,
+  summaryEvidenceSchema,
+  summaryHistoryInputSchema,
+  summaryHistorySchema,
+  summaryOverviewInputSchema,
+  summaryOverviewSchema,
+} from "@/contracts/analysis";
+import { createAnalysisRepository } from "@/db/analysis";
+import {
+  analysisPolicy,
+  notifySummaryJob,
+  summaryEvidence,
+  traceSummaryAcceptance,
+} from "@/server/analysis";
 import { workspaceOverviewSchema } from "@/contracts/workspace-overview";
+import {
+  selfProfileGetSchema,
+  selfProfileCreateSchema,
+  selfProfileLinkSchema,
+  selfProfileSchema,
+} from "@/contracts/self-profile";
 import {
   deleteSchema,
   historySchema,
@@ -37,8 +61,14 @@ import { withDatabase, type Database } from "@/db/client";
 import { createWorkspaceRepository } from "@/db/repository";
 import { createRecordingRepository } from "@/db/recording-repository";
 import { createTranscriptCorrectionRepository } from "@/db/transcript-correction-repository";
-import { recordingEnvironment } from "@/server/recording-api";
+import { processingEnvironment } from "@/server/recording-api";
 import { authenticatedProcedure as procedure, router } from "./init";
+import { assistantRouter } from "./assistant";
+import { connectorsRouter } from "./connectors";
+import { contactsRouter } from "./contacts";
+import { researchRouter } from "./research";
+import { researchRunsRouter } from "./research-runs";
+import { activityRouter } from "./activity";
 
 // Repositories and their database handles never escape withDatabase's lifetime.
 function repositoryScope<R>(factory: (db: Database) => R) {
@@ -47,6 +77,7 @@ function repositoryScope<R>(factory: (db: Database) => R) {
 const workspace = repositoryScope(createWorkspaceRepository);
 const recording = repositoryScope(createRecordingRepository);
 const correction = repositoryScope(createTranscriptCorrectionRepository);
+const analysis = repositoryScope(createAnalysisRepository);
 const scope = z.object({ workspaceId: idSchema });
 const noteScope = scope.extend({ noteId: idSchema });
 const runScope = noteScope.extend({ runId: idSchema });
@@ -72,6 +103,97 @@ const targetsInput = runScope
   );
 
 export const appRouter = router({
+  selfProfile: router({
+    get: procedure
+      .input(selfProfileGetSchema)
+      .output(selfProfileSchema)
+      .query(({ ctx, input }) =>
+        workspace((repo) => repo.getSelfProfile(ctx.principal, input.workspaceId)),
+      ),
+    create: procedure
+      .input(selfProfileCreateSchema)
+      .output(personSchema)
+      .mutation(({ ctx, input }) =>
+        workspace((repo) => repo.createSelfProfile(ctx.principal, input)),
+      ),
+    link: procedure
+      .input(selfProfileLinkSchema)
+      .output(personSchema)
+      .mutation(({ ctx, input }) =>
+        workspace((repo) => repo.linkSelfProfile(ctx.principal, input)),
+      ),
+  }),
+  connectors: connectorsRouter,
+  activity: activityRouter,
+  assistant: assistantRouter,
+  contacts: contactsRouter,
+  research: researchRouter,
+  researchRuns: researchRunsRouter,
+  summaries: router({
+    overview: procedure
+      .input(summaryOverviewInputSchema)
+      .output(summaryOverviewSchema)
+      .query(({ ctx, input }) =>
+        analysis((repo) =>
+          repo.overview(ctx.principal, input.workspaceId, input.noteId, analysisPolicy() !== null),
+        ),
+      ),
+    history: procedure
+      .input(summaryHistoryInputSchema)
+      .output(summaryHistorySchema)
+      .query(({ ctx, input }) =>
+        analysis((repo) =>
+          repo.history(ctx.principal, input.workspaceId, input.noteId, input.cursor, input.limit),
+        ),
+      ),
+    evidence: procedure
+      .input(scope.extend({ jobId: idSchema }))
+      .output(summaryEvidenceSchema)
+      .query(async ({ ctx, input }) => {
+        const snapshot = await analysis((repo) =>
+          repo.evidence(ctx.principal, input.workspaceId, input.jobId),
+        );
+
+        return summaryEvidence(input.workspaceId, input.jobId, snapshot);
+      }),
+    request: procedure
+      .input(scope.extend({ command: requestSummarySchema }))
+      .output(summaryAcceptedSchema)
+      .mutation(async ({ ctx, input }) => {
+        const policy = analysisPolicy();
+        const job = await traceSummaryAcceptance(input.workspaceId, input.command.commandId, () =>
+          analysis((repo) => repo.request(ctx.principal, input.workspaceId, input.command, policy)),
+        );
+        if (policy !== null && job.status === "queued") {
+          notifySummaryJob(input.workspaceId, job.id);
+        }
+        return { job };
+      }),
+    job: procedure
+      .input(scope.extend({ jobId: idSchema }))
+      .output(analysisJobSchema)
+      .query(({ ctx, input }) =>
+        analysis((repo) => repo.get(ctx.principal, input.workspaceId, input.jobId)),
+      ),
+    result: procedure
+      .input(scope.extend({ jobId: idSchema }))
+      .output(z.object({ summary: savedSummarySchema, freshness: z.enum(["current", "stale"]) }))
+      .query(({ ctx, input }) =>
+        analysis((repo) => repo.result(ctx.principal, input.workspaceId, input.jobId)),
+      ),
+    cancel: procedure
+      .input(scope.extend({ jobId: idSchema }))
+      .output(analysisJobSchema)
+      .mutation(async ({ ctx, input }) => {
+        const job = await analysis((repo) =>
+          repo.cancel(ctx.principal, input.workspaceId, input.jobId),
+        );
+        if (job.status === "cancelled") {
+          notifySummaryJob(input.workspaceId, job.id, true);
+        }
+        return job;
+      }),
+  }),
   workspace: router({
     overview: procedure
       .input(scope)
@@ -187,9 +309,7 @@ export const appRouter = router({
       .output(processingRunSchema)
       .mutation(({ ctx, input }) =>
         recording(async (repo) => {
-          const env = recordingEnvironment();
-          if (!env.PYANNOTE_API_KEY || !env.RECORDING_CAPABILITY_SECRET)
-            throw new Error("Configure the finalized transcription provider.");
+          const env = processingEnvironment();
           const run = await repo.requestProcessing(
             ctx.principal,
             input.workspaceId,
@@ -211,7 +331,7 @@ export const appRouter = router({
         const { runs } = await repo.overview(ctx.principal, input.workspaceId, input.noteId);
         const run = runs.find((item) => item.id === input.runId);
         if (!run) throw new WorkspaceError("not_found", "Run not found.");
-        const binding = recordingEnvironment().PROCESS_RECORDING;
+        const binding = processingEnvironment().PROCESS_RECORDING;
         const result = await binding.createBatch({
           instances: [
             { id: run.id, params: { workspaceId: input.workspaceId, runId: input.runId } },

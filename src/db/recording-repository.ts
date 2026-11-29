@@ -9,6 +9,7 @@ import {
 } from "../contracts/recording-processing";
 import { idSchema, WorkspaceError, type Principal } from "../contracts/workspace";
 import type { Database } from "./repository";
+import { appendApplicationEvent } from "./activity";
 import {
   notes,
   recordings,
@@ -456,11 +457,28 @@ export function createRecordingRepository(db: Database) {
         }
         await tx
           .update(processingRuns)
-          .set({ status: "succeeded", rawObjectKey, error: null, updatedAt: new Date() })
+          .set({
+            status: "succeeded",
+            rawObjectKey,
+            error: null,
+            transcriptGeneration: sql`${processingRuns.transcriptGeneration} + 1`,
+            updatedAt: new Date(),
+          })
           .where(and(eq(processingRuns.workspaceId, workspaceId), eq(processingRuns.id, runId)));
         await tx
           .insert(recordingEvents)
           .values({ workspaceId, recordingId: recording.id, runId, kind: "transcript.published" });
+        await appendApplicationEvent(tx, {
+          id: crypto.randomUUID(),
+          workspaceId,
+          type: "transcript.ready",
+          actorId: run.actorId,
+          executor: "workflow",
+          operationId: runId,
+          noteId: run.noteId,
+          runId,
+          generation: run.transcriptGeneration + 1,
+        });
       });
     },
   };

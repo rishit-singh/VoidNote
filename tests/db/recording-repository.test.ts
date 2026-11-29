@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
+import { platformTables } from "./platform-tables";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import * as schema from "../../src/db/schema";
@@ -32,6 +33,11 @@ async function teardown() {
   try {
     if (ownsTables) {
       for (const table of [
+        ...platformTables,
+        "summary_inference_reservations",
+        "summary_inference_budgets",
+        "note_summaries",
+        "analysis_jobs",
         "transcript_correction_outbox",
         "transcript_sample_candidates",
         "transcript_corrections",
@@ -53,6 +59,8 @@ async function teardown() {
       ])
         await sql`drop table if exists ${sql(`public.${table}`)}`;
       await sql`drop schema if exists ${sql(migrationSchema)} cascade`;
+      await sql`drop table if exists auth.users`;
+      await sql`drop schema if exists auth`;
     }
   } finally {
     await lock`select pg_advisory_unlock(72002, 1)`;
@@ -66,7 +74,11 @@ try {
   const existing =
     await sql`select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname not in ('pg_catalog','information_schema') and n.nspname not like 'pg_toast%' and c.relkind in ('r','p','v','m','S')`;
   assert.equal(existing.length, 0, "refusing to migrate nonempty database");
+  const [authSchema] = await sql`select 1 from pg_namespace where nspname = 'auth'`;
+  assert.equal(authSchema, undefined, "refusing to own an existing auth schema");
   ownsTables = true;
+  await sql`create schema auth`;
+  await sql`create table auth.users (id uuid primary key)`;
   await migrate(db, {
     migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)),
     migrationsSchema: migrationSchema,
@@ -80,6 +92,7 @@ const code = (expected: WorkspaceError["code"]) => (error: unknown) =>
   error instanceof WorkspaceError && error.code === expected;
 async function fixture(initialize = true, title = "Recording note") {
   const principal = { id: randomUUID(), email: null };
+  await sql`insert into auth.users (id) values (${principal.id})`;
   const workspace = await workspaceRepo.ensureWorkspace(principal);
   const note = await workspaceRepo.saveNote(principal, workspace.id, {
     id: randomUUID(),
@@ -266,6 +279,7 @@ void describe("recording repository / isolated real PostgreSQL", { concurrency: 
   });
   void it("publishes stable timestamped versions atomically without changing manual notes", async () => {
     const { principal, workspaceId, noteId, run } = await readyRun();
+    assert.equal((await repo.execution(workspaceId, run.id)).run.transcriptGeneration, 0);
     await repo.claimSubmission(workspaceId, run.id);
     await repo.bindJob(workspaceId, run.id, randomUUID());
     const turns = Array.from({ length: 102 }, (_, i) => ({
@@ -274,13 +288,20 @@ void describe("recording repository / isolated real PostgreSQL", { concurrency: 
       speaker: "SPEAKER_00",
       text: `Turn ${i}`,
     }));
-    await repo.publish(workspaceId, run.id, "private/raw.json", turns);
+    await Promise.all(
+      Array.from({ length: 5 }, () => repo.publish(workspaceId, run.id, "private/raw.json", turns)),
+    );
+    assert.equal((await repo.execution(workspaceId, run.id)).run.transcriptGeneration, 1);
     const page = await repo.transcript(principal, workspaceId, noteId, run.id, -1);
     assert.equal(page.items.length, 100);
     assert.equal(page.nextCursor, 99);
     const tail = await repo.transcript(principal, workspaceId, noteId, run.id, page.nextCursor);
     assert.equal(tail.items.length, 2);
     await repo.publish(workspaceId, run.id, "private/raw.json", turns);
+    assert.equal((await repo.execution(workspaceId, run.id)).run.transcriptGeneration, 1);
+    const [published] =
+      await sql`select count(*)::int as n from recording_events where workspace_id=${workspaceId} and run_id=${run.id} and kind='transcript.published'`;
+    assert.equal(published?.n, 1);
     assert.deepEqual(await repo.transcript(principal, workspaceId, noteId, run.id, -1), page);
     assert.equal(
       (await workspaceRepo.getNote(principal, workspaceId, noteId)).transcript,
@@ -302,9 +323,14 @@ void describe("recording repository / isolated real PostgreSQL", { concurrency: 
         await sql`select count(*)::int as n from transcript_utterances where run_id=${run.id}`;
       assert.equal(count?.n, 0);
       assert.equal((await repo.execution(workspaceId, run.id)).run.status, "submitted");
+      assert.equal((await repo.execution(workspaceId, run.id)).run.transcriptGeneration, 0);
     } finally {
       await sql`alter table recording_events drop constraint test_publication_failure`;
     }
+    await repo.publish(workspaceId, run.id, "private/raw.json", [
+      { start: 0, end: 1, speaker: "S", text: "Must roll back" },
+    ]);
+    assert.equal((await repo.execution(workspaceId, run.id)).run.transcriptGeneration, 1);
   });
   void it("denies cross-workspace audio, transcript and capability reads and blocks late publication after deletion", async () => {
     const a = await readyRun();
@@ -357,6 +383,7 @@ void describe("recording repository / isolated real PostgreSQL", { concurrency: 
       ]),
       code("conflict"),
     );
+    assert.equal((await repo.execution(workspaceId, run.id)).run.transcriptGeneration, 0);
     await sql`update workspace_memberships set revoked_at=now() where workspace_id=${workspaceId}`;
     await assert.rejects(repo.execution(workspaceId, run.id), code("forbidden"));
   });

@@ -45,7 +45,7 @@ test("note audio, actions, transcript and persistent player share one overview r
     await expect(page.getByLabel("Title", { exact: true })).toHaveValue(note.title);
     await expect(page.getByRole("button", { name: "Note actions", exact: true })).toBeVisible();
     await expect(page.locator("button").filter({ hasText: /^Upload audio$/ })).toBeDisabled();
-    await expect(page.getByLabel("Loading transcript", { exact: true })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "Loading transcript…" })).toBeVisible();
     await expect(page.getByTestId("persistent-audio")).toHaveCount(1);
     await expect.poll(() => overviewReads).toBe(1);
     // Note consumers plus shell polling and the player are mounted

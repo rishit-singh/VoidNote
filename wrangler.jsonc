@@ -4,6 +4,12 @@
   "main": "worker.ts",
   "compatibility_date": "2026-11-13",
   "compatibility_flags": ["nodejs_compat"],
+  // Postgres.js 3.4.9's workerd entry rejects its detached socket reader during
+  // normal client.end(). Native node:net is supported by nodejs_compat and keeps
+  // query/cleanup failures attached to their owning request or durable step.
+  "alias": {
+    "postgres": "./node_modules/postgres/src/index.js",
+  },
   "upload_source_maps": true,
   "secrets": {
     "required": [],
@@ -16,8 +22,77 @@
     "enabled": true,
     "head_sampling_rate": 1,
   },
+  // Explicit opt-in until the migration and bounded provider proof are accepted.
+  // Next fetch spans require HTTP-scoped telemetry context, which Workflows do
+  // not have. These spans are excluded by our telemetry policy in every runtime.
+  "vars": {
+    "NEXT_OTEL_FETCH_DISABLED": "1",
+    "SUMMARY_ENABLED": "false",
+    "SUMMARY_AUTO_ENABLED": "false",
+    "SUMMARY_MODEL": "",
+    "SUMMARY_REASONING_EFFORT": "none",
+    "ASSISTANT_ENABLED": "false",
+    "ASSISTANT_MODEL": "",
+    "RESEARCH_ENABLED": "false",
+    "RESEARCH_AGENT_ENABLED": "false",
+    "RESEARCH_DISCOVERY_ENABLED": "false",
+    "COMPOSIO_ENABLED": "false",
+    "COMPOSIO_SLACK_AUTH_CONFIG_ID": "",
+    "COMPOSIO_SLACK_TOOL_VERSION": "",
+    "CONVERSATION_SUMMARY_ENABLED": "false",
+    "CONVERSATION_SUMMARY_MODEL": "",
+    "RESEARCH_MODEL": "",
+  },
+  "ai": { "binding": "AI" },
+  "queues": {
+    "producers": [{ "binding": "EVENT_QUEUE", "queue": "voidnote-events-local" }],
+    "consumers": [
+      { "queue": "voidnote-events-local", "max_batch_size": 10, "max_batch_timeout": 1 },
+    ],
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "SUMMARY_AGENT", "class_name": "SummaryAgent" },
+      { "name": "ASSISTANT_AGENT", "class_name": "AssistantAgent" },
+      { "name": "RESEARCH_AGENT", "class_name": "ResearchAgent" },
+      { "name": "RESEARCH_WORKFLOW_AGENT", "class_name": "ResearchWorkflowAgent" },
+      { "name": "ACTIVITY_HUB", "class_name": "ActivityHub" },
+    ],
+  },
+  "migrations": [
+    { "tag": "summary-agent-v1", "new_sqlite_classes": ["SummaryAgent"] },
+    { "tag": "assistant-agent-v1", "new_sqlite_classes": ["AssistantAgent"] },
+    { "tag": "activity-hub-v1", "new_sqlite_classes": ["ActivityHub"] },
+    { "tag": "research-agent-v1", "new_sqlite_classes": ["ResearchAgent"] },
+    { "tag": "research-workflow-agent-v1", "new_sqlite_classes": ["ResearchWorkflowAgent"] },
+  ],
   "r2_buckets": [{ "binding": "RECORDING_ARTIFACTS", "bucket_name": "voidnote-recordings-local" }],
   "workflows": [
+    {
+      "binding": "RESEARCH_INVESTIGATION_WORKFLOW",
+      "name": "voidnote-research-investigation-local",
+      "class_name": "ResearchInvestigationWorkflow",
+    },
+    {
+      "binding": "RESEARCH_RUN_WORKFLOW",
+      "name": "voidnote-research-run-local",
+      "class_name": "ResearchRunWorkflow",
+    },
+    {
+      "binding": "CONVERSATION_SUMMARY_WORKFLOW",
+      "name": "voidnote-conversation-summary-local",
+      "class_name": "ConversationSummaryWorkflow",
+    },
+    {
+      "binding": "RESEARCH_WORKFLOW",
+      "name": "voidnote-research-local",
+      "class_name": "ResearchWorkflow",
+    },
+    {
+      "binding": "SUMMARY_WORKFLOW",
+      "name": "voidnote-summary-local",
+      "class_name": "SummaryWorkflow",
+    },
     {
       "binding": "PROCESS_RECORDING",
       "name": "voidnote-processing-local",
@@ -25,15 +100,180 @@
     },
   ],
   "env": {
+    // Local application development: Supabase Auth/Postgres + persistent workerd.
+    "development": {
+      "name": "voidnote-development",
+      "workers_dev": false,
+      "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
+      "secrets": { "required": ["SUPABASE_PUBLISHABLE_KEY", "RECORDING_CAPABILITY_SECRET"] },
+      "vars": {
+        "NEXTJS_ENV": "production",
+        "NEXT_OTEL_FETCH_DISABLED": "1",
+        "APP_URL": "http://localhost:8787",
+        "SUPABASE_URL": "http://127.0.0.1:54321",
+        "SUMMARY_ENABLED": "false",
+        "SUMMARY_AUTO_ENABLED": "false",
+        "SUMMARY_MODEL": "",
+        "SUMMARY_REASONING_EFFORT": "none",
+        "ASSISTANT_ENABLED": "false",
+        "ASSISTANT_MODEL": "",
+        "RESEARCH_ENABLED": "false",
+        "RESEARCH_AGENT_ENABLED": "false",
+        "RESEARCH_DISCOVERY_ENABLED": "false",
+        "COMPOSIO_ENABLED": "false",
+        "COMPOSIO_SLACK_AUTH_CONFIG_ID": "",
+        "COMPOSIO_SLACK_TOOL_VERSION": "",
+        "CONVERSATION_SUMMARY_ENABLED": "false",
+        "CONVERSATION_SUMMARY_MODEL": "",
+        "RESEARCH_MODEL": "",
+        "PYANNOTE_API_KEY": "",
+        "LOGFIRE_TOKEN": "",
+        "LOGFIRE_BASE_URL": "",
+        "LOGFIRE_ENVIRONMENT": "development",
+      },
+      // Inference uses the selected model and retains execution/usage receipts.
+      "ai": { "binding": "AI", "remote": true },
+      "queues": {
+        "producers": [{ "binding": "EVENT_QUEUE", "queue": "voidnote-events-development" }],
+        "consumers": [
+          { "queue": "voidnote-events-development", "max_batch_size": 10, "max_batch_timeout": 1 },
+        ],
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "SUMMARY_AGENT", "class_name": "SummaryAgent" },
+          { "name": "ASSISTANT_AGENT", "class_name": "AssistantAgent" },
+          { "name": "RESEARCH_AGENT", "class_name": "ResearchAgent" },
+          { "name": "RESEARCH_WORKFLOW_AGENT", "class_name": "ResearchWorkflowAgent" },
+          { "name": "ACTIVITY_HUB", "class_name": "ActivityHub" },
+        ],
+      },
+      "r2_buckets": [
+        { "binding": "RECORDING_ARTIFACTS", "bucket_name": "voidnote-recordings-development" },
+      ],
+      "hyperdrive": [
+        {
+          "binding": "HYPERDRIVE",
+          "id": "00000000000000000000000000000000",
+          "localConnectionString": "postgresql://postgres:postgres@127.0.0.1:54322/postgres",
+        },
+      ],
+      "workflows": [
+        {
+          "binding": "RESEARCH_RUN_WORKFLOW",
+          "name": "voidnote-research-run-development",
+          "class_name": "ResearchRunWorkflow",
+        },
+        {
+          "binding": "RESEARCH_INVESTIGATION_WORKFLOW",
+          "name": "voidnote-research-investigation-development",
+          "class_name": "ResearchInvestigationWorkflow",
+        },
+        {
+          "binding": "CONVERSATION_SUMMARY_WORKFLOW",
+          "name": "voidnote-conversation-summary-development",
+          "class_name": "ConversationSummaryWorkflow",
+        },
+        {
+          "binding": "RESEARCH_WORKFLOW",
+          "name": "voidnote-research-development",
+          "class_name": "ResearchWorkflow",
+        },
+        {
+          "binding": "SUMMARY_WORKFLOW",
+          "name": "voidnote-summary-development",
+          "class_name": "SummaryWorkflow",
+        },
+        {
+          "binding": "PROCESS_RECORDING",
+          "name": "voidnote-processing-development",
+          "class_name": "RecordingProcessingWorkflow",
+        },
+      ],
+      "triggers": { "crons": ["* * * * *"] },
+    },
     // Keep assets explicit so environment-specific type generation includes ASSETS.
     "staging": {
       "name": "voidnote-staging",
+      "workers_dev": true,
+      "triggers": { "crons": ["* * * * *"] },
+      "queues": {
+        "producers": [{ "binding": "EVENT_QUEUE", "queue": "voidnote-events-staging" }],
+        "consumers": [
+          { "queue": "voidnote-events-staging", "max_batch_size": 10, "max_batch_timeout": 1 },
+        ],
+      },
       "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
-      "secrets": { "required": [] },
+      "secrets": {
+        "required": [
+          "SUPABASE_PUBLISHABLE_KEY",
+          "RECORDING_CAPABILITY_SECRET",
+          "PYANNOTE_API_KEY",
+          "FIRECRAWL_API_KEY",
+          "LOGFIRE_TOKEN",
+        ],
+      },
+      "vars": {
+        "NEXT_OTEL_FETCH_DISABLED": "1",
+        "LOGFIRE_ENVIRONMENT": "staging",
+        "APP_URL": "https://voidnote-staging.rsrishitsingh.workers.dev",
+        "SUPABASE_URL": "https://csmrsgywdosnrcfmnmuj.supabase.co",
+        "SUMMARY_ENABLED": "false",
+        "SUMMARY_AUTO_ENABLED": "false",
+        "SUMMARY_MODEL": "",
+        "SUMMARY_REASONING_EFFORT": "none",
+        "ASSISTANT_ENABLED": "true",
+        "ASSISTANT_MODEL": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+        "RESEARCH_ENABLED": "true",
+        "RESEARCH_AGENT_ENABLED": "true",
+        "RESEARCH_DISCOVERY_ENABLED": "true",
+        "COMPOSIO_ENABLED": "false",
+        "COMPOSIO_SLACK_AUTH_CONFIG_ID": "",
+        "COMPOSIO_SLACK_TOOL_VERSION": "",
+        "CONVERSATION_SUMMARY_ENABLED": "false",
+        "CONVERSATION_SUMMARY_MODEL": "",
+        "RESEARCH_MODEL": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+      },
+      "ai": { "binding": "AI" },
+      "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "4e8f9846dda24e7ba951182735b25587" }],
+      "durable_objects": {
+        "bindings": [
+          { "name": "SUMMARY_AGENT", "class_name": "SummaryAgent" },
+          { "name": "ASSISTANT_AGENT", "class_name": "AssistantAgent" },
+          { "name": "RESEARCH_AGENT", "class_name": "ResearchAgent" },
+          { "name": "RESEARCH_WORKFLOW_AGENT", "class_name": "ResearchWorkflowAgent" },
+          { "name": "ACTIVITY_HUB", "class_name": "ActivityHub" },
+        ],
+      },
       "r2_buckets": [
         { "binding": "RECORDING_ARTIFACTS", "bucket_name": "voidnote-recordings-staging" },
       ],
       "workflows": [
+        {
+          "binding": "RESEARCH_RUN_WORKFLOW",
+          "name": "voidnote-research-run-staging",
+          "class_name": "ResearchRunWorkflow",
+        },
+        {
+          "binding": "RESEARCH_INVESTIGATION_WORKFLOW",
+          "name": "voidnote-research-investigation-staging",
+          "class_name": "ResearchInvestigationWorkflow",
+        },
+        {
+          "binding": "CONVERSATION_SUMMARY_WORKFLOW",
+          "name": "voidnote-conversation-summary-staging",
+          "class_name": "ConversationSummaryWorkflow",
+        },
+        {
+          "binding": "RESEARCH_WORKFLOW",
+          "name": "voidnote-research-staging",
+          "class_name": "ResearchWorkflow",
+        },
+        {
+          "binding": "SUMMARY_WORKFLOW",
+          "name": "voidnote-summary-staging",
+          "class_name": "SummaryWorkflow",
+        },
         {
           "binding": "PROCESS_RECORDING",
           "name": "voidnote-processing-staging",
@@ -43,11 +283,52 @@
     },
     "production": {
       "name": "voidnote-production",
+      "queues": {
+        "producers": [{ "binding": "EVENT_QUEUE", "queue": "voidnote-events-production" }],
+        "consumers": [
+          { "queue": "voidnote-events-production", "max_batch_size": 10, "max_batch_timeout": 1 },
+        ],
+      },
       "workers_dev": true,
+      "ai": { "binding": "AI" },
+      "durable_objects": {
+        "bindings": [
+          { "name": "SUMMARY_AGENT", "class_name": "SummaryAgent" },
+          { "name": "ASSISTANT_AGENT", "class_name": "AssistantAgent" },
+          { "name": "RESEARCH_AGENT", "class_name": "ResearchAgent" },
+          { "name": "RESEARCH_WORKFLOW_AGENT", "class_name": "ResearchWorkflowAgent" },
+          { "name": "ACTIVITY_HUB", "class_name": "ActivityHub" },
+        ],
+      },
       "r2_buckets": [
         { "binding": "RECORDING_ARTIFACTS", "bucket_name": "voidnote-recordings-production" },
       ],
       "workflows": [
+        {
+          "binding": "RESEARCH_RUN_WORKFLOW",
+          "name": "voidnote-research-run-production",
+          "class_name": "ResearchRunWorkflow",
+        },
+        {
+          "binding": "RESEARCH_INVESTIGATION_WORKFLOW",
+          "name": "voidnote-research-investigation-production",
+          "class_name": "ResearchInvestigationWorkflow",
+        },
+        {
+          "binding": "CONVERSATION_SUMMARY_WORKFLOW",
+          "name": "voidnote-conversation-summary-production",
+          "class_name": "ConversationSummaryWorkflow",
+        },
+        {
+          "binding": "RESEARCH_WORKFLOW",
+          "name": "voidnote-research-production",
+          "class_name": "ResearchWorkflow",
+        },
+        {
+          "binding": "SUMMARY_WORKFLOW",
+          "name": "voidnote-summary-production",
+          "class_name": "SummaryWorkflow",
+        },
         {
           "binding": "PROCESS_RECORDING",
           "name": "voidnote-processing-production",
@@ -65,6 +346,22 @@
         },
       ],
       "vars": {
+        "NEXT_OTEL_FETCH_DISABLED": "1",
+        "SUMMARY_ENABLED": "false",
+        "SUMMARY_AUTO_ENABLED": "false",
+        "SUMMARY_MODEL": "",
+        "SUMMARY_REASONING_EFFORT": "none",
+        "ASSISTANT_ENABLED": "false",
+        "ASSISTANT_MODEL": "",
+        "RESEARCH_ENABLED": "false",
+        "RESEARCH_AGENT_ENABLED": "false",
+        "RESEARCH_DISCOVERY_ENABLED": "false",
+        "COMPOSIO_ENABLED": "false",
+        "COMPOSIO_SLACK_AUTH_CONFIG_ID": "",
+        "COMPOSIO_SLACK_TOOL_VERSION": "",
+        "CONVERSATION_SUMMARY_ENABLED": "false",
+        "CONVERSATION_SUMMARY_MODEL": "",
+        "RESEARCH_MODEL": "",
         "APP_URL": "https://voidnote.app",
         "SUPABASE_URL": "https://rbacdtsvrogopijybsep.supabase.co",
       },

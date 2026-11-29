@@ -17,8 +17,11 @@ assert.ok(url.pathname.endsWith("_test"), "test database required");
 const admin = postgres(url.toString(), { max: 1, onnotice: () => {} });
 const temporary = mkdtempSync(join(tmpdir(), "voidnote-migration-history-"));
 type Entry = { tag: string; when: number };
-const merged = JSON.parse(readFileSync(join(root, "drizzle/meta/_journal.json"), "utf8"))
-  .entries as Entry[];
+const merged = (
+  JSON.parse(readFileSync(join(root, "drizzle/meta/_journal.json"), "utf8")) as {
+    entries: Entry[];
+  }
+).entries;
 const hash = (sql: string) => createHash("sha256").update(sql).digest("hex");
 const source = (ref: string, path: string) =>
   execFileSync("git", ["show", `${ref}:${path}`], { cwd: root, encoding: "utf8" });
@@ -39,7 +42,9 @@ try {
       let before: { hash: string; created_at: string }[] = [];
       if (scenario !== "fresh") {
         const ref = scenario === "production" ? "96bafc4" : "5be41cb";
-        const journal = JSON.parse(source(ref, "drizzle/meta/_journal.json"));
+        const journal = JSON.parse(source(ref, "drizzle/meta/_journal.json")) as {
+          entries: Entry[];
+        };
         if (scenario === "staging") journal.entries = journal.entries.slice(0, 22);
         baseline = journal.entries;
         const folder = join(temporary, scenario);
@@ -65,6 +70,7 @@ try {
           );
         } else {
           const [table] = await sql`SELECT to_regclass('public.note_title_counters') AS name`;
+          assert.ok(table);
           assert.equal(table.name, null, "staging must start without counters");
         }
       }
@@ -102,6 +108,7 @@ try {
       }
       const [counter] =
         await sql`SELECT last_number FROM public.note_title_counters WHERE workspace_id = ${workspace}`;
+      assert.ok(counter);
       assert.equal(counter.last_number, 41);
       await assert.rejects(
         sql`UPDATE public.note_title_counters SET last_number = 0 WHERE workspace_id = ${workspace}`,

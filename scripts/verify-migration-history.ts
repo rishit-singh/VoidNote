@@ -54,7 +54,7 @@ journal.entries.forEach((entry, index) => {
   assert.equal(entry.idx, index, "non-contiguous journal index");
   assert.ok(read(`drizzle/${entry.tag}.sql`).length > 0);
   if (index > 0) {
-    assert.ok(entry.when > journal.entries[index - 1].when);
+    assert.ok(entry.when > journal.entries[index - 1]!.when);
   }
 });
 assert.deepEqual(
@@ -82,7 +82,7 @@ const snapshots = readdirSync(`${root}/drizzle/meta`)
 assert.equal(snapshots.length, 24);
 assert.equal(new Set(snapshots.map((snapshot) => snapshot.id)).size, 24);
 snapshots.slice(1).forEach((snapshot, index) => {
-  assert.equal(snapshot.prevId, snapshots[index].id, "broken snapshot ancestry");
+  assert.equal(snapshot.prevId, snapshots[index]!.id, "broken snapshot ancestry");
 });
 const latest = snapshots.at(-1)!;
 const previous = snapshots.at(-2)!;

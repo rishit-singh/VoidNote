@@ -66,3 +66,10 @@ history instead advanced through research migration `0021`. The merged journal
 retains both original histories. `0023_note_title_counters_bridge.sql` adds the
 missing counter table to staging without changing existing production counters.
 Migration verification must cover both upgrade paths before remote application.
+
+Both upgrade paths and a fresh database passed local PostgreSQL verification,
+including unchanged history hashes, matching final schemas, and counter
+preservation. Remote staging and production migrations through `0023` then
+completed successfully. Delivery CI subsequently exposed shared test teardown
+and migration-verifier tooling placement issues; those were corrected without
+changing application behavior.

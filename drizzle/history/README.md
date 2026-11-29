@@ -25,13 +25,13 @@ older table creation. The additive `0023` bridge creates the missing table,
 constraints and private access policy, or leaves existing counter rows intact
 when the table already exists. It follows `0022` in both environments.
 
-Local verification: `bun drizzle/verify-history.ts`. This checks immutable SQL
+Local verification: `bun scripts/verify-migration-history.ts`. This checks immutable SQL
 against both merge parents, journal identities/order, snapshot ancestry and the
 merged schema. It does not execute SQL or replace isolated database migration
 tests for fresh, production-history and staging-history databases.
 
 With exclusive ownership of the local PostgreSQL test slot on `127.0.0.1:55437`,
-run `TEST_DATABASE_URL=<local-test-url> bun drizzle/verify-history-db.ts`.
+run `TEST_DATABASE_URL=<local-test-url> bun scripts/verify-migration-history-db.ts`.
 The URL must name a `_test` database. The verifier creates and removes three
 unique `_test` databases and temporary historical migration folders. It applies
 authentic parent SQL/journals, compares migration receipt hashes and final

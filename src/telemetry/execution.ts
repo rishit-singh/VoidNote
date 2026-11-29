@@ -4,6 +4,7 @@ import { ZodError } from "zod";
 import { WorkspaceError } from "../contracts/workspace";
 import { ResearchSourceError } from "../ai/research/source-errors";
 import type { ResearchExtractionFailureCode } from "../ai/research";
+import { reportDiagnostic } from "./diagnostics";
 
 type Scope = {
   workspaceId: string;
@@ -191,9 +192,20 @@ function config(env: unknown): { endpoint: string; token: string; environment?: 
   }
 }
 
-async function send(env: unknown, spans: RecordedSpan[]): Promise<void> {
-  const target = config(env);
-  if (!target) return;
+function hasExportConfiguration(env: unknown): boolean {
+  try {
+    if (typeof env !== "object" || env === null) return false;
+    return Boolean(Reflect.get(env, "LOGFIRE_TOKEN") || Reflect.get(env, "LOGFIRE_BASE_URL"));
+  } catch {
+    return true;
+  }
+}
+
+async function send(
+  target: NonNullable<ReturnType<typeof config>>,
+  scope: Scope,
+  spans: RecordedSpan[],
+): Promise<void> {
   try {
     const response = await fetch(target.endpoint, {
       method: "POST",
@@ -217,8 +229,22 @@ async function send(env: unknown, spans: RecordedSpan[]): Promise<void> {
     });
     // Never read collector response content or let cancellation delay domain work.
     void response.body?.cancel().catch(() => undefined);
-  } catch {
-    // Telemetry failure must not turn successful paid work into a retry.
+    if (!response.ok) {
+      reportDiagnostic({
+        operation: "execution.export",
+        outcome: "failed",
+        scope,
+        details: { reason: "http_error", httpStatus: response.status },
+      });
+    }
+  } catch (error) {
+    reportDiagnostic({
+      operation: "execution.export",
+      outcome: "failed",
+      error,
+      scope,
+      details: { reason: "transport_error" },
+    });
   }
 }
 
@@ -234,7 +260,24 @@ export async function executionTrace<T>(
   work: () => Promise<T>,
   details: Details = {},
 ): Promise<T> {
-  if (!uuid.test(scope.workspaceId) || !operation.test(name) || !config(env)) return work();
+  if (!uuid.test(scope.workspaceId) || !operation.test(name) || !hasExportConfiguration(env)) {
+    return work();
+  }
+  let target: ReturnType<typeof config>;
+  try {
+    target = config(env);
+  } catch {
+    target = null;
+  }
+  if (!target) {
+    reportDiagnostic({
+      operation: "execution.export",
+      outcome: "skipped",
+      scope,
+      details: { reason: "invalid_configuration" },
+    });
+    return work();
+  }
   const inherited = executions.getStore();
   const parent = inherited?.ended ? undefined : inherited;
   const external = trace.getActiveSpan()?.spanContext();
@@ -379,14 +422,14 @@ export async function executionTrace<T>(
         };
         if (context.batch.closed) {
           // A child that outlives its initiating RPC is exported when it finishes.
-          await send(env, [span]);
+          await send(target, scope, [span]);
         } else {
           context.batch.spans.push(span);
         }
       }
       if (!parent) {
         context.batch.closed = true;
-        await send(env, context.batch.spans);
+        await send(target, scope, context.batch.spans);
       }
     }
   });

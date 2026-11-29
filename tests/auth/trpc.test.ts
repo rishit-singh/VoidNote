@@ -820,9 +820,31 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     repositoryResult = () => {
       throw new Error("postgres credentials/private query");
     };
-    const failed = await handle(request("workspace.session"));
+    const reported: unknown[][] = [];
+    const originalConsoleError = console.error;
+    let failed: Response | undefined;
+    try {
+      console.error = (...args: unknown[]) => {
+        reported.push(args);
+      };
+      failed = await handle(request("workspace.session"));
+    } finally {
+      console.error = originalConsoleError;
+    }
+    assert.ok(failed);
     assert.equal(failed.status, 500);
     assert.doesNotMatch(await failed.text(), /credentials|private query|stack/);
+    assert.equal(
+      reported.filter(
+        ([prefix, diagnostic]) =>
+          prefix === "[voidnote:diagnostic]" &&
+          typeof diagnostic === "object" &&
+          diagnostic !== null &&
+          "operation" in diagnostic &&
+          diagnostic.operation === "trpc.workspace.session",
+      ).length,
+      1,
+    );
     assert.equal(opened, closed);
   });
 

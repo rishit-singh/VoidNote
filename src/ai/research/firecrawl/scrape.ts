@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import type { ResearchSource } from "../ports";
 import { publicResearchUrl } from "../sources";
 
@@ -265,7 +266,14 @@ export async function scrape(input: FirecrawlScrapeInput): Promise<FirecrawlScra
       signal,
       redirect: "error",
     });
-  } catch {
+  } catch (error) {
+    reportDiagnostic({
+      operation: "research.firecrawl.scrape",
+      outcome: "failed",
+      error,
+      details: { stage: "request", provider: "firecrawl" },
+    });
+
     return failure("request_failed");
   }
 
@@ -273,8 +281,20 @@ export async function scrape(input: FirecrawlScrapeInput): Promise<FirecrawlScra
 
   try {
     bytes = await readBoundedBody(response, input.maxResponseBytes, signal);
-  } catch {
+  } catch (error) {
     const id = requestIdFromHeaders(response);
+
+    reportDiagnostic({
+      operation: "research.firecrawl.scrape",
+      outcome: "failed",
+      error,
+      details: {
+        stage: "response_body_read",
+        provider: "firecrawl",
+        httpStatus: response.status,
+        ...(id ? { providerRequestId: id } : {}),
+      },
+    });
 
     return failure("request_failed", {
       creditsUsed: null,
@@ -297,8 +317,20 @@ export async function scrape(input: FirecrawlScrapeInput): Promise<FirecrawlScra
     body = JSON.parse(
       new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
     ) as unknown;
-  } catch {
+  } catch (error) {
     const id = requestIdFromHeaders(response);
+
+    reportDiagnostic({
+      operation: "research.firecrawl.scrape",
+      outcome: "failed",
+      error,
+      details: {
+        stage: "response_json_parse",
+        provider: "firecrawl",
+        httpStatus: response.status,
+        ...(id ? { providerRequestId: id } : {}),
+      },
+    });
 
     return failure("invalid_response", {
       creditsUsed: null,
@@ -318,6 +350,18 @@ export async function scrape(input: FirecrawlScrapeInput): Promise<FirecrawlScra
   const parsed = firecrawlResponseSchema.safeParse(body);
 
   if (!response.ok || !parsed.success || !parsed.data.success || !parsed.data.data) {
+    reportDiagnostic({
+      operation: "research.firecrawl.scrape",
+      outcome: "failed",
+      details: {
+        stage: "response_validation",
+        provider: "firecrawl",
+        httpStatus: response.status,
+        reason: !response.ok ? "http_rejected" : "invalid_response",
+        ...(requestId ? { providerRequestId: requestId } : {}),
+      },
+    });
+
     return failure(
       parsed.success && !parsed.data.success ? "provider_rejected" : "invalid_response",
       metadata,

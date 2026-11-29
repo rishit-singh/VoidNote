@@ -1,5 +1,6 @@
 import { createResearchAgentOperationsRepository } from "../../db/research/agent-operations";
 import { createUsageRepository } from "../../db/usage";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { executionTrace } from "../../telemetry/execution";
 import { observeScopedInferenceUsage, requestInferenceStreamUsage } from "../inference";
 import { ResearchAgent as NativeResearchAgent } from "./agent";
@@ -95,7 +96,18 @@ export class ResearchAgent extends NativeResearchAgent {
           await operations.markUsageSettled(key);
         });
         await this.ctx.storage.delete(storageKey);
-      } catch {
+      } catch (error) {
+        reportDiagnostic({
+          operation: "research.agent.usage_reconcile",
+          outcome: "deferred",
+          error,
+          scope: {
+            workspaceId: receipt.workspaceId,
+            runId: receipt.runId,
+            requestId: receipt.requestId,
+          },
+          details: { stage: "persist_usage_receipt" },
+        });
         deferred = true;
       }
     }

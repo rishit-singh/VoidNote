@@ -27,6 +27,7 @@ import {
 import type { AssistantOutputScope } from "../../contracts/assistant/output";
 import { conversationSummarySchema } from "../../contracts/conversation-summaries";
 import { WorkspaceError } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { executionTrace } from "../../telemetry/execution";
 import { assistantModelEvidence } from "./evidence";
 import { AssistantOutput, readAssistantOutputText } from "./output";
@@ -973,6 +974,17 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         },
         scope.turnId,
       );
+      reportDiagnostic({
+        operation: "assistant.tool",
+        outcome: "deferred",
+        error,
+        scope: {
+          workspaceId: scope.workspaceId,
+          turnId: scope.turnId,
+          operationId,
+        },
+        details: { stage: "outcome_uncertain", reason: name },
+      });
 
       return {
         status: "uncertain",
@@ -1219,6 +1231,13 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         return this.#flushPending(params);
       }
 
+      reportDiagnostic({
+        operation: "assistant.export",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: params.workspaceId, turnId: params.turnId },
+        details: { stage: "persist_terminal" },
+      });
       await this.schedule(30, "reconcileAssistantExport");
 
       return false;
@@ -1243,6 +1262,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       try {
         await this.retryExport(this.#turnInput());
       } catch {
+        // retryExport reports persistence/scheduling failures before this boundary.
         // Durable pending payload is retried by explicit reconciliation.
       }
     }

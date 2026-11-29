@@ -16,6 +16,7 @@ import { reconcileNoteSnapshot } from "@/queries/notes";
 import { reconcilePersonSnapshot } from "@/queries/people";
 import { createNoteDraftActions, prepareNoteCommand, type EditState } from "./notes";
 import { createPersonDraftActions, preparePersonCommand, type PersonDraft } from "./people";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 export type { EditState } from "./notes";
 export type { PersonDraft } from "./people";
@@ -604,6 +605,12 @@ export const useNoteStore = create<NoteStoreState>((rawSet, get) => {
         rawSet({ status: "ready", recoveryHydration: "ready", recoveredDraftCount });
       } catch (error) {
         if (!scoped(epoch)) return;
+        reportDiagnostic({
+          operation: "workspace.recovery-hydrate",
+          outcome: "failed",
+          error,
+          scope: { workspaceId: session.workspace.id },
+        });
         recoveryReady = false;
         rawSet({
           status: "error",

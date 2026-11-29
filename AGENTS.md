@@ -50,6 +50,21 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
   refactors/runtime upgrades. Update the owning canonical skill only when evidence
   warrants it; record material changes in its changelog. Product decisions and
   deployment evidence belong in project instructions and implementation notes.
+- Unexpected failures must reach their identified owner or reporter with enough
+  structured evidence to diagnose and recover. An intentionally handled outcome
+  must be explicitly classified (for example, a documented not-found fallback);
+  best-effort behavior is never silent. Preserve retry/uncertain-outcome semantics.
+  Do not log raw secrets, credentials, user content or provider payloads, and avoid
+  duplicate reports as errors cross layers. Reuse `src/telemetry/diagnostics.ts`
+  where appropriate; do not add one-off wrappers around it. Run
+  `bun scripts/audit-swallowed-errors.ts` to review AST-identified candidates;
+  it is a heuristic, not semantic proof or an automatic failure gate.
+- Operational tooling should prefer small reusable TypeScript/Bun scripts with
+  validated inputs, safe output and clear exit status over long CLI bootstrap
+  commands. Keep each script focused; do not build a script framework.
+- Keep domain → responsibility ownership, explicit public APIs, one typed owner for
+  tunable policy, and small readable reusable units. Avoid one-off abstractions that
+  merely wrap a single call site.
 - Workers AI, Think and ThinkWorkflow are approved for the bounded summary proof.
   Keep inference disabled until a model/environment/budget is explicitly selected.
   Memory writes, overlap auto-application and Ask/tool policies still need agreement.

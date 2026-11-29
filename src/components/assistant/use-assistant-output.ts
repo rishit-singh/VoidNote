@@ -12,6 +12,7 @@ import {
 } from "@/contracts/assistant";
 import { ApiError, asApiError } from "@/lib/api-error";
 import { getQueryRuntime } from "@/lib/query-runtime";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 import {
   isAssistantTurnActive,
   refreshAssistantOutput,
@@ -166,7 +167,18 @@ export function observeAssistantOutput(session: OutputSession) {
           // Even "succeeded" remains provisional until the SQL history publishes.
           stop();
           if (session.isCurrent()) {
-            void Promise.resolve(session.onTerminal()).catch(() => {});
+            void Promise.resolve(session.onTerminal()).catch((error: unknown) => {
+              reportDiagnostic({
+                operation: "assistant-output.terminal-refresh",
+                outcome: "failed",
+                error,
+                scope: {
+                  workspaceId: session.scope.workspaceId,
+                  turnId: session.scope.turnId,
+                  operationId: session.scope.threadId,
+                },
+              });
+            });
           }
         },
         error: () => {

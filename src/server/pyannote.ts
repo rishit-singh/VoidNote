@@ -22,11 +22,12 @@ const resultSchema = jobSchema.extend({
 export class ProviderRequestError extends Error {
   readonly ambiguous: boolean;
   readonly status: number | undefined;
-  constructor(ambiguous: boolean, status?: number) {
+  constructor(ambiguous: boolean, status?: number, cause?: unknown) {
     super(
       ambiguous
         ? "Provider submission outcome is unknown. Await its callback; do not submit again."
         : `Provider request rejected${status ? ` (${status})` : ""}.`,
+      cause === undefined ? undefined : { cause },
     );
     this.ambiguous = ambiguous;
     this.status = status;
@@ -89,8 +90,8 @@ export function pyannote(key: string, fetcher: typeof fetch = fetch) {
             transcriptionConfig: { model: "parakeet-tdt-0.6b-v3" },
           }),
         });
-      } catch {
-        throw new ProviderRequestError(true);
+      } catch (error) {
+        throw new ProviderRequestError(true, undefined, error);
       }
       if (!response.ok) {
         await response.body?.cancel();
@@ -101,8 +102,8 @@ export function pyannote(key: string, fetcher: typeof fetch = fetch) {
       }
       try {
         return jobSchema.parse((await boundedJSON(response, 64 * 1024)).data);
-      } catch {
-        throw new ProviderRequestError(true);
+      } catch (error) {
+        throw new ProviderRequestError(true, undefined, error);
       }
     },
     async getState(jobId: string) {

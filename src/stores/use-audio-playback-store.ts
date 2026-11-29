@@ -7,6 +7,7 @@ import { withCaptureLock } from "@/lib/recorder";
 import { useNoteStore } from "@/stores/use-note-store";
 import { isOwnedSession, useRecordingStore } from "@/stores/use-recording-store";
 import { recordingContainerDuration } from "@/lib/recording-duration";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 type PlaybackOwnerScope = {
   noteId: string;
@@ -307,8 +308,18 @@ export const useAudioPlaybackStore = create<AudioPlaybackState>((set, get) => {
         }
         replaceSource(localOwner(session, epoch), playback.url, session.mimeType, playback.blob);
       } catch (error) {
-        if (request === generation && useNoteStore.getState().epoch === epoch)
+        if (request === generation && useNoteStore.getState().epoch === epoch) {
+          reportDiagnostic({
+            operation: "playback.load-local",
+            outcome: "failed",
+            error,
+            scope: {
+              workspaceId: session?.workspaceId,
+              noteId: session?.noteId,
+            },
+          });
           set({ status: "error", error: message(error) });
+        }
       }
     },
     loadRemote: (input, startSeconds) => {
@@ -369,8 +380,18 @@ export const useAudioPlaybackStore = create<AudioPlaybackState>((set, get) => {
         if (player.ended && !pendingSeek) player.currentTime = 0;
         await player.play(); // UI follows media events, never a hopeful button click.
       } catch (error) {
-        if (request === generation && attempt === playAttempt && get().url === state.url)
+        if (request === generation && attempt === playAttempt && get().url === state.url) {
+          reportDiagnostic({
+            operation: "playback.start",
+            outcome: "failed",
+            error,
+            scope: {
+              workspaceId: state.owner.workspaceId,
+              noteId: state.owner.noteId,
+            },
+          });
           set({ status: "error", error: `Playback could not start: ${message(error)}` });
+        }
       }
     },
     pause: () => {
@@ -511,8 +532,20 @@ export function bindAudioPlayback(player: HTMLAudioElement) {
         if (!Number.isFinite(player.duration)) useAudioPlaybackStore.setState({ duration });
         sync();
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         // Optional timing failure must not turn playable audio into a playback error.
+        const stillCurrent =
+          active &&
+          localPlaybackBlob === blob &&
+          useAudioPlaybackStore.getState().url === url &&
+          player.currentSrc === url;
+        reportDiagnostic({
+          operation: "playback.duration-probe",
+          outcome: stillCurrent ? "failed" : "skipped",
+          ...(stillCurrent ? { error } : {}),
+          scope: { workspaceId: owner.workspaceId, noteId: owner.noteId },
+          details: { reason: stillCurrent ? "optional-timing" : "stale-source" },
+        });
       });
   };
   const sourceChanged = () => {

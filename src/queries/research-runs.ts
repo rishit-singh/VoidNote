@@ -9,6 +9,7 @@ import type {
 } from "@/contracts/research/runs";
 import { rpcCall } from "@/lib/api-error";
 import { getQueryRuntime, type QueryRuntime } from "@/lib/query-runtime";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 export const RESEARCH_RUN_ACTIVE_INTERVAL_MS = 5_000;
 export const RESEARCH_RUN_SAFETY_INTERVAL_MS = 20_000;
@@ -167,6 +168,13 @@ export async function cancelResearchRun(workspaceId: string, runId: string) {
     return result;
   } finally {
     mutation.reset();
-    void invalidateRunQueries(runtime, workspaceId, runId).catch(() => {});
+    void invalidateRunQueries(runtime, workspaceId, runId).catch((error: unknown) => {
+      reportDiagnostic({
+        operation: "research-run.invalidate",
+        outcome: "failed",
+        error,
+        scope: { workspaceId, runId },
+      });
+    });
   }
 }

@@ -1,4 +1,5 @@
 import { WorkspaceError } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { researchExtractionFailureCode, validateResearchExtraction } from "./extraction";
 import type {
   ResearchAdmissionPort,
@@ -82,8 +83,15 @@ export async function runResearchItem(
         execution.policy,
         AbortSignal.timeout(execution.policy.sourceTimeoutMs),
       );
-    } catch {
+    } catch (error) {
       // A failed optional URL must not discard usable independent evidence.
+      reportDiagnostic({
+        operation: "research.source.retrieve",
+        outcome: "failed",
+        error,
+        scope: { workspaceId: key.workspaceId, jobId: key.batchId },
+        details: { stage: "source_retrieve", provider: execution.policy.sourceProvider },
+      });
       sourceRetrievalFailed = true;
       continue;
     }
@@ -230,7 +238,14 @@ export async function runResearchItem(
             execution.policy,
             AbortSignal.timeout(execution.policy.discoveryTimeoutMs),
           );
-        } catch {
+        } catch (error) {
+          reportDiagnostic({
+            operation: "research.discovery.submit",
+            outcome: "failed",
+            error,
+            scope: { workspaceId: key.workspaceId, jobId: key.batchId },
+            details: { stage: "provider_submission", provider: "firecrawl" },
+          });
           await ports.store.finish(
             key,
             "needs-input",
@@ -356,7 +371,14 @@ export async function runResearchItem(
 
     try {
       await ports.admission.admit(input);
-    } catch {
+    } catch (error) {
+      reportDiagnostic({
+        operation: "research.inference.admit",
+        outcome: "failed",
+        error,
+        scope: { workspaceId: key.workspaceId, jobId: key.batchId },
+        details: { stage: "admission", reason: "no_model_request_sent" },
+      });
       await ports.store.finish(
         key,
         "needs-input",
@@ -380,7 +402,18 @@ export async function runResearchItem(
         input,
         AbortSignal.timeout(execution.policy.extractionTimeoutMs),
       );
-    } catch {
+    } catch (error) {
+      reportDiagnostic({
+        operation: "research.extraction.submit",
+        outcome: "failed",
+        error,
+        scope: {
+          workspaceId: key.workspaceId,
+          jobId: key.batchId,
+          operationId: checkpoint.operationId,
+        },
+        details: { stage: "provider_submission", provider: execution.policy.provider },
+      });
       await ports.store.finish(
         key,
         "needs-input",

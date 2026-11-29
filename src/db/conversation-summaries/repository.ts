@@ -11,6 +11,7 @@ import {
   conversationSummarySchema,
 } from "../../contracts/conversation-summaries";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import {
   authorize,
   deterministicId,
@@ -485,9 +486,16 @@ export function createConversationSummaryRepository(db: Database) {
           if (key) {
             keys.push(key);
           }
-        } catch {
+        } catch (error) {
           // Rotation already committed. One unexpected candidate/SQL failure
           // must not abort healthy later candidates or expose private inputs.
+          reportDiagnostic({
+            operation: "summary.idle_enqueue",
+            outcome: "deferred",
+            error,
+            scope: { workspaceId: candidate.workspaceId },
+            details: { stage: "candidate" },
+          });
           continue;
         }
       }

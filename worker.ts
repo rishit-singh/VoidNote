@@ -1,6 +1,7 @@
 import handler from "./.open-next/worker.js";
 import { instrumentWorker } from "./src/telemetry/worker";
 import { traceOperation } from "./src/telemetry/operations";
+import { reportDiagnostic } from "./src/telemetry/diagnostics";
 import { dispatchRecordingOutbox } from "./recording-workflow";
 import { dispatchSummaryOutbox } from "./src/ai/summary";
 import { dispatchAssistantOutbox } from "./src/ai/assistant-runtime";
@@ -39,6 +40,11 @@ export default instrumentWorker<CloudflareEnv>({
       }
 
       if (!applicationHandler.fetch) {
+        reportDiagnostic({
+          operation: "worker.fetch",
+          outcome: "failed",
+          details: { reason: "application_handler_missing" },
+        });
         return new Response("Application handler unavailable.", { status: 503 });
       }
 
@@ -46,17 +52,34 @@ export default instrumentWorker<CloudflareEnv>({
     });
   },
   async scheduled(_event, env) {
+    const dispatchers = [
+      ["events.dispatch", dispatchApplicationEvents],
+      ["recording.dispatch", dispatchRecordingOutbox],
+      ["summary.dispatch", dispatchSummaryOutbox],
+      ["assistant.dispatch", dispatchAssistantOutbox],
+      ["research.reconcile", reconcileResearch],
+      ["research.runs.reconcile", reconcileResearchRuns],
+      ["assistant.artifacts.dispatch", dispatchAssistantArtifacts],
+      ["conversation.summary.reconcile", reconcileConversationSummaries],
+    ] as const;
     await traceOperation("worker.scheduled", () =>
-      Promise.all([
-        dispatchApplicationEvents(env),
-        dispatchRecordingOutbox(env),
-        dispatchSummaryOutbox(env),
-        dispatchAssistantOutbox(env),
-        reconcileResearch(env),
-        reconcileResearchRuns(env),
-        dispatchAssistantArtifacts(env),
-        reconcileConversationSummaries(env),
-      ]),
+      Promise.all(
+        dispatchers.map(async ([operation, dispatch]) => {
+          try {
+            await traceOperation(`worker.scheduled.${operation}`, async () => {
+              await dispatch(env);
+            });
+          } catch (error) {
+            reportDiagnostic({
+              operation,
+              outcome: "retry",
+              error,
+              details: { stage: "scheduled_dispatch" },
+            });
+            throw error;
+          }
+        }),
+      ),
     );
   },
   async queue(batch, env) {
@@ -66,7 +89,13 @@ export default instrumentWorker<CloudflareEnv>({
           consumeEventDelivery(env, message.body),
         );
         message.ack();
-      } catch {
+      } catch (error) {
+        reportDiagnostic({
+          operation: "worker.queue.delivery",
+          outcome: "retry",
+          error,
+          details: { stage: "consume", attempt: message.attempts },
+        });
         message.retry();
       }
     }

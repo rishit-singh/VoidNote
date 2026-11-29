@@ -5,6 +5,7 @@ import { AuthError, requirePrincipal } from "@/auth/server";
 import { idSchema, WorkspaceError, type Principal } from "@/contracts/workspace";
 import { withDatabase } from "@/db/client";
 import { createWorkspaceRepository } from "@/db/repository";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 class RequestError extends Error {
   constructor(
@@ -93,6 +94,13 @@ export async function apiResponse(work: () => Promise<unknown>): Promise<Respons
       status = error.status;
       code = "invalid_request";
       message = error.message;
+    } else {
+      reportDiagnostic({
+        operation: "http.api_request",
+        outcome: "failed",
+        error,
+        details: { stage: "handler" },
+      });
     }
     return Response.json(
       {

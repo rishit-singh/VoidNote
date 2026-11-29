@@ -2,6 +2,7 @@ import type { WorkflowStep } from "cloudflare:workers";
 import { z } from "zod";
 
 import { conversationSummaryPolicySchema } from "../../contracts/conversation-summaries";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { INFERENCE_MAX_TOKENS } from "../inference";
 import { type ConversationSummaryKey, conversationSummaryKeySchema } from "./identity";
 import type { ConversationSummaryRuntime } from "./ports";
@@ -105,9 +106,16 @@ export async function runConversationSummary(
         },
       ),
     );
-  } catch {
+  } catch (error) {
     checkpoint.status = "rejected";
     checkpoint.error = interruptedMessage;
+    reportDiagnostic({
+      operation: "conversation_summary.generation",
+      outcome: "failed",
+      error,
+      scope: { workspaceId: key.workspaceId, jobId: key.jobId },
+      details: { stage: "generate" },
+    });
   }
 
   if (checkpoint.generation?.rawUsage) {
@@ -117,9 +125,17 @@ export async function runConversationSummary(
       await step.do("settle-conversation-summary-usage", retryPersistence, () =>
         runtime.settle(key, usage),
       );
-    } catch {
+    } catch (error) {
       // Workflow output retains the exact generation + raw receipt. Scheduled
       // reconciliation retries settlement/publication without entering a model.
+      reportDiagnostic({
+        operation: "conversation_summary.usage_settlement",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: key.workspaceId, jobId: key.jobId },
+        details: { stage: "settle" },
+      });
+
       return checkpoint;
     }
   }
@@ -154,7 +170,15 @@ export async function runConversationSummary(
 
       checkpoint.status = publication.status;
       checkpoint.error = publication.error;
-    } catch {
+    } catch (error) {
+      reportDiagnostic({
+        operation: "conversation_summary.publication",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: key.workspaceId, jobId: key.jobId },
+        details: { stage: "publish" },
+      });
+
       return checkpoint;
     }
   }
@@ -164,9 +188,16 @@ export async function runConversationSummary(
       await step.do("fail-conversation-summary", retryPersistence, () =>
         runtime.fail(key, checkpoint.error ?? interruptedMessage),
       );
-    } catch {
+    } catch (error) {
       // Preserve the rejection in Workflow output; reconciliation retries only
       // fail(), never the rejected publication or its paid generation.
+      reportDiagnostic({
+        operation: "conversation_summary.failure_persistence",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: key.workspaceId, jobId: key.jobId },
+        details: { stage: "persist_failure" },
+      });
     }
   }
 

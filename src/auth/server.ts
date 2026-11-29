@@ -4,6 +4,7 @@ import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 
 import type { Principal } from "@/contracts/workspace";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 import { AUTH_COOKIE_NAME, AuthError, getAuthConfig } from "./config";
 
 export { AuthError } from "./config";
@@ -47,6 +48,12 @@ export async function getPrincipal(): Promise<Principal | null> {
     return { id: data.user.id, email: data.user.email ?? null };
   } catch (error) {
     if (error instanceof AuthError) throw error;
+    reportDiagnostic({
+      operation: "auth.get_principal",
+      outcome: "deferred",
+      error,
+      details: { stage: "verify_user" },
+    });
     throw new AuthError("auth_unavailable", "Sign-in is temporarily unavailable.", 503);
   }
 }

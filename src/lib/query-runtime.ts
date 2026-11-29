@@ -9,6 +9,7 @@ import { RPC_BASE_PATH } from "@/config/api";
 import { queryPolicy } from "@/config/query";
 import type { ActivityItem } from "@/contracts/activity";
 import type { AppRouter } from "@/contracts/rpc";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 import { ApiError, asApiError } from "./api-error";
 
@@ -362,7 +363,23 @@ export async function notifyQueryChange(
 
   const change = changeSchema.parse({ resource, ...input });
   channel?.postMessage({ userId: runtime.identity.userId, change });
-  await invalidate(runtime, change, detailUpdated);
+  try {
+    await invalidate(runtime, change, detailUpdated);
+  } catch (error) {
+    reportDiagnostic({
+      operation: "query.invalidate",
+      outcome: "failed",
+      error,
+      scope: {
+        workspaceId: change.workspaceId,
+        ...(change.id ? { operationId: change.id } : {}),
+        ...(change.noteId ? { noteId: change.noteId } : {}),
+        ...(change.runId ? { runId: change.runId } : {}),
+      },
+      details: { reason: change.resource },
+    });
+    throw error;
+  }
 }
 
 /** Saved events are invalidation hints; authorized queries still own the records. */
@@ -420,7 +437,27 @@ export async function applyActivityChanges(
   }
 
   // Each browser receives its own feed; avoid rebroadcasting the same page.
-  await Promise.all([...changes.values()].map((change) => invalidate(runtime, change)));
+  await Promise.all(
+    [...changes.values()].map(async (change) => {
+      try {
+        await invalidate(runtime, change);
+      } catch (error) {
+        reportDiagnostic({
+          operation: "query.activity-invalidate",
+          outcome: "failed",
+          error,
+          scope: {
+            workspaceId,
+            ...(change.id ? { operationId: change.id } : {}),
+            ...(change.noteId ? { noteId: change.noteId } : {}),
+            ...(change.runId ? { runId: change.runId } : {}),
+          },
+          details: { reason: change.resource },
+        });
+        throw error;
+      }
+    }),
+  );
 }
 
 /** Only the persistent provider owns the cross-tab listener. Messages carry no records. */
@@ -445,7 +482,20 @@ export function watchQueryChanges() {
       return;
     }
 
-    void invalidate(runtime, parsed.data.change);
+    void invalidate(runtime, parsed.data.change).catch((error: unknown) => {
+      reportDiagnostic({
+        operation: "query.broadcast-invalidate",
+        outcome: "failed",
+        error,
+        scope: {
+          workspaceId: parsed.data.change.workspaceId,
+          ...(parsed.data.change.id ? { operationId: parsed.data.change.id } : {}),
+          ...(parsed.data.change.noteId ? { noteId: parsed.data.change.noteId } : {}),
+          ...(parsed.data.change.runId ? { runId: parsed.data.change.runId } : {}),
+        },
+        details: { reason: parsed.data.change.resource },
+      });
+    });
   };
 
   return () => {

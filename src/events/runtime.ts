@@ -6,6 +6,7 @@ import { createActivityRepository } from "../db/activity";
 import { createAnalysisRepository } from "../db/analysis";
 import { WorkspaceError } from "../contracts/workspace";
 import { activityHubName } from "../contracts/activity";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 
 const deliveryMessageSchema = z.object({ deliveryId: z.uuid() }).strict();
 
@@ -35,39 +36,89 @@ export async function consumeEventDelivery(env: EventEnvironment, value: unknown
           activityHubName(claim.event.workspaceId, claim.event.actorId),
         )
           .publish()
-          .catch(() => undefined);
+          .catch((error) => {
+            reportDiagnostic({
+              operation: "events.activity_wakeup",
+              outcome: "deferred",
+              error,
+              scope: { workspaceId: claim.event.workspaceId, deliveryId: claim.id },
+              details: { stage: "publish" },
+            });
+          });
       }
-    } else if (claim.subscriber === "automatic-summary-v1" && env.SUMMARY_AUTO_ENABLED === "true") {
+    } else if (claim.subscriber === "automatic-summary-v1") {
       const event = claim.event;
-      const policy = readSummaryPolicy(env);
-      const { noteId, runId, generation } = event;
-      if (policy && noteId && runId && generation !== undefined) {
-        try {
-          // Admission creates the existing durable Summary dispatch intent.
-          // Its scheduled reconciler owns execution, not the queue delivery.
-          await withJobDatabase(env, (db) =>
-            createAnalysisRepository(db).request(
-              { id: event.actorId, email: null },
-              event.workspaceId,
-              { commandId: event.id, noteId },
-              policy,
-              { runId, generation },
-            ),
-          );
-        } catch (error) {
-          // Deleted/stale sources are obsolete events, not jobs to keep retrying.
-          if (
-            !(error instanceof WorkspaceError) ||
-            !["conflict", "not_found", "forbidden"].includes(error.code)
-          )
-            throw error;
+      if (env.SUMMARY_AUTO_ENABLED !== "true") {
+        reportDiagnostic({
+          operation: "events.automatic_summary",
+          outcome: "skipped",
+          scope: {
+            workspaceId: event.workspaceId,
+            ...(event.noteId ? { noteId: event.noteId } : {}),
+            ...(event.runId ? { runId: event.runId } : {}),
+          },
+          details: { stage: "admission", reason: "disabled" },
+        });
+      } else {
+        const policy = readSummaryPolicy(env);
+        const { noteId, runId, generation } = event;
+        if (policy && noteId && runId && generation !== undefined) {
+          try {
+            // Admission creates the existing durable Summary dispatch intent.
+            // Its scheduled reconciler owns execution, not the queue delivery.
+            await withJobDatabase(env, (db) =>
+              createAnalysisRepository(db).request(
+                { id: event.actorId, email: null },
+                event.workspaceId,
+                { commandId: event.id, noteId },
+                policy,
+                { runId, generation },
+              ),
+            );
+          } catch (error) {
+            // Deleted/stale sources are obsolete events, not jobs to keep retrying.
+            if (
+              !(error instanceof WorkspaceError) ||
+              !["conflict", "not_found", "forbidden"].includes(error.code)
+            ) {
+              throw error;
+            }
+            reportDiagnostic({
+              operation: "events.automatic_summary",
+              outcome: "skipped",
+              error,
+              scope: { workspaceId: event.workspaceId, noteId, runId },
+              details: { stage: "admission", reason: "obsolete_source" },
+            });
+          }
+        } else {
+          reportDiagnostic({
+            operation: "events.automatic_summary",
+            outcome: "skipped",
+            scope: {
+              workspaceId: event.workspaceId,
+              ...(noteId ? { noteId } : {}),
+              ...(runId ? { runId } : {}),
+            },
+            details: {
+              stage: "admission",
+              reason: policy ? "missing_event_input" : "missing_policy",
+            },
+          });
         }
       }
     }
     await withJobDatabase(env, (db) =>
       createActivityRepository(db).complete(claim.id, claim.leaseId),
     );
-  } catch {
+  } catch (error) {
+    reportDiagnostic({
+      operation: "events.delivery",
+      outcome: "retry",
+      error,
+      scope: { deliveryId: claim.id, workspaceId: claim.event.workspaceId },
+      details: { stage: "consume", attempt: claim.attempts },
+    });
     await withJobDatabase(env, (db) =>
       createActivityRepository(db).retry(claim.id, claim.leaseId, claim.attempts),
     );
@@ -87,8 +138,14 @@ export async function dispatchApplicationEvents(env: EventEnvironment) {
         // Local/incremental deployment fallback uses the exact same receipt path.
         await consumeEventDelivery(env, { deliveryId: delivery.id });
       }
-    } catch {
-      console.warn("events.dispatch.deferred", { deliveryId: delivery.id });
+    } catch (error) {
+      reportDiagnostic({
+        operation: "events.dispatch",
+        outcome: "retry",
+        error,
+        scope: { deliveryId: delivery.id },
+        details: { stage: "enqueue" },
+      });
     }
   }
 }

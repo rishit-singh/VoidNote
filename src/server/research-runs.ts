@@ -9,6 +9,7 @@ import type { RequestResearchRun, ResearchRunListInput } from "@/contracts/resea
 import type { Principal } from "@/contracts/workspace";
 import { withDatabase } from "@/db/client";
 import { createResearchRunsRepository } from "@/db/research";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 function repository<T>(
   work: (repo: ReturnType<typeof createResearchRunsRepository>) => Promise<T>,
@@ -30,9 +31,16 @@ export async function requestResearchRun(principal: Principal, input: RequestRes
 
   if (run.status === "queued") {
     ctx.waitUntil(
-      dispatchResearchRun(env, { workspaceId: run.workspaceId, runId: run.id }).catch(() => {
-        console.warn("Research run dispatch deferred.");
-      }),
+      dispatchResearchRun(env, { workspaceId: run.workspaceId, runId: run.id }).catch(
+        (error: unknown) => {
+          reportDiagnostic({
+            operation: "research_run.dispatch",
+            outcome: "deferred",
+            error,
+            scope: { workspaceId: run.workspaceId, runId: run.id },
+          });
+        },
+      ),
     );
   }
 

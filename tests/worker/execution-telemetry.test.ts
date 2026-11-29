@@ -3,6 +3,7 @@ import { before, test, type TestContext } from "node:test";
 import { fileURLToPath, URL } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, Response } from "miniflare";
+import { executionTrace } from "../../src/telemetry/execution";
 
 let script: string;
 before(async () => {
@@ -223,4 +224,33 @@ void test("a stalled collector is bounded and cannot cause completed work to be 
   assert.ok(Date.now() - startTime < 4_000);
   assert.equal(bodies.length, 1);
   assert.equal(spans(bodies[0]!).length, 2);
+});
+
+void test("a rejected exporter fetch cannot change the completed business result", async () => {
+  const originalFetch = globalThis.fetch;
+  let exportAttempts = 0;
+  globalThis.fetch = () => {
+    exportAttempts += 1;
+    return Promise.reject(
+      Object.assign(new TypeError("PRIVATE collector failure"), {
+        cause: Object.assign(new Error("PRIVATE nested error"), { code: "ECONNRESET" }),
+      }),
+    );
+  };
+  const result = { status: "completed", text: "PRIVATE" };
+  try {
+    const actual = await executionTrace(
+      {
+        LOGFIRE_TOKEN: "TEST-secret",
+        LOGFIRE_BASE_URL: "https://collector.test",
+      },
+      { workspaceId: "11111111-1111-4111-8111-111111111111" },
+      "research.workflow",
+      () => Promise.resolve(result),
+    );
+    assert.equal(actual, result);
+    assert.equal(exportAttempts, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

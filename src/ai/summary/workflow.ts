@@ -4,6 +4,7 @@ import type { AgentWorkflowEvent, DefaultProgress } from "agents/workflows";
 import { NonRetryableError } from "cloudflare:workflows";
 
 import { WorkspaceError } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { summaryTrace } from "../../telemetry/summary";
 import { summaryPolicySchema } from "../runtime";
 import type { SummaryAgent, SummaryEnvironment } from "./agent";
@@ -122,8 +123,15 @@ export class SummaryWorkflow extends ThinkWorkflow<
             message = await agent.diagnoseSummaryFailure(
               error instanceof Error ? error.message : error,
             );
-          } catch {
+          } catch (diagnosticError) {
             // The generic terminal outcome remains safe if diagnostic RPC is unavailable.
+            reportDiagnostic({
+              operation: "summary.failure_diagnosis",
+              outcome: "deferred",
+              error: diagnosticError,
+              scope: { workspaceId, jobId },
+              details: { stage: "diagnose" },
+            });
           }
         }
       }

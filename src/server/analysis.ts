@@ -5,6 +5,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import type { ContextReference } from "../ai/context";
 import { readSummarySnapshot } from "../ai/context";
 import { readSummaryPolicy } from "../config/summary";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 import { summaryTrace } from "../telemetry/summary";
 
 export function analysisPolicy() {
@@ -40,10 +41,16 @@ export function notifySummaryJob(workspaceId: string, jobId: string, cancel = fa
   });
 
   ctx.waitUntil(
-    work.catch(() => {
+    work.catch((error: unknown) => {
       // Do not log model payloads/provider errors. Scheduled dispatch reconciles
       // uncertain acceptance; persisted cancellation already fences publication.
-      console.warn("Summary runtime notification deferred", { workspaceId, jobId, cancel });
+      reportDiagnostic({
+        operation: "summary.runtime_notification",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId, jobId },
+        details: { stage: cancel ? "cancel" : "start" },
+      });
     }),
   );
 }

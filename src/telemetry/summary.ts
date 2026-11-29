@@ -5,6 +5,8 @@
  * provide correlation only; no parent/child relationship is implied across
  * Durable Object, Workflow, or retry boundaries.
  */
+import { reportDiagnostic } from "./diagnostics";
+
 export type SummaryTelemetryScope = {
   workspaceId: string;
   jobId: string;
@@ -198,9 +200,25 @@ function cancelResponseBody(response: Response, signal: AbortSignal): Promise<vo
   });
 }
 
-async function exportSpan(env: unknown, span: Record<string, unknown>): Promise<void> {
+async function exportSpan(
+  env: unknown,
+  scope: SummaryTelemetryScope,
+  stage: SummaryStage,
+  span: Record<string, unknown>,
+): Promise<void> {
+  const token = readString(env, "LOGFIRE_TOKEN")?.trim();
+  const baseUrl = readString(env, "LOGFIRE_BASE_URL")?.trim();
+  if (!token && !baseUrl) return;
   const config = exportConfig(env);
-  if (!config) return;
+  if (!config) {
+    reportDiagnostic({
+      operation: "summary.export",
+      outcome: "skipped",
+      scope,
+      details: { stage, reason: "invalid_configuration" },
+    });
+    return;
+  }
   const environment = readString(env, "LOGFIRE_ENVIRONMENT");
 
   try {
@@ -238,8 +256,22 @@ async function exportSpan(env: unknown, span: Record<string, unknown>): Promise<
     // Do not parse collector responses (which may contain arbitrary content).
     // Canceling releases the body stream for success and non-success statuses.
     await cancelResponseBody(response, signal);
-  } catch {
-    // Export is best-effort: never log exporter errors or alter domain outcomes.
+    if (!response.ok) {
+      reportDiagnostic({
+        operation: "summary.export",
+        outcome: "failed",
+        scope,
+        details: { stage, reason: "http_error", httpStatus: response.status },
+      });
+    }
+  } catch (error) {
+    reportDiagnostic({
+      operation: "summary.export",
+      outcome: "failed",
+      error,
+      scope,
+      details: { stage, reason: "transport_error" },
+    });
   }
 }
 
@@ -300,7 +332,7 @@ async function safelyExport(
 ): Promise<void> {
   try {
     const traceId = await deterministicTraceId(scope);
-    await exportSpan(env, {
+    await exportSpan(env, scope, stage, {
       traceId,
       spanId: spanId(),
       // Deliberately no parentSpanId: independent durable executions/replays.
@@ -320,8 +352,15 @@ async function safelyExport(
           : 1,
       },
     });
-  } catch {
-    // Includes unexpected crypto/runtime/export failures; domain work wins.
+  } catch (error) {
+    // Do not retry export here: this catch includes trace construction failures.
+    reportDiagnostic({
+      operation: "summary.export",
+      outcome: "failed",
+      error,
+      scope,
+      details: { stage, reason: "telemetry_internal_error" },
+    });
   }
 }
 

@@ -1,5 +1,14 @@
 # Guidance changes
 
+## 2026-11-28 — Explicit failure ownership and safe reporting
+
+- Reconciled failure handling: unexpected errors propagate or reach an identified
+  reporter; expected fallbacks are classified, best-effort failures remain visible,
+  and reporting avoids sensitive payloads and duplicate logs.
+- Added a lightweight AST audit for review candidates rather than a blanket
+  swallowed-error lint rule, which would misclassify parsers and cancellation/
+  telemetry boundaries. See `bun scripts/audit-swallowed-errors.ts`.
+
 ## 2026-11-23 — Server defaults and explicit field clears
 
 - Numbered-title review reproduced an initial save overwriting a newer title clear

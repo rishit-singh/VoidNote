@@ -3,6 +3,7 @@ import { createResearchAgentOperationsRepository } from "../../../db/research/ag
 import { createUsageRepository } from "../../../db/usage";
 import { withResearchRunDatabase } from "../../../server/research/environment";
 import { createOperations } from "../../../server/research/worker";
+import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { executionTrace } from "../../../telemetry/execution";
 import { observeScopedInferenceUsage, requestInferenceStreamUsage } from "../../inference";
 import { ResearchWorkflowAgent as NativeAgent } from "./agent";
@@ -93,7 +94,18 @@ export class ResearchWorkflowAgent extends NativeAgent {
           await operations.markUsageSettled(key);
         });
         await this.ctx.storage.delete(storageKey);
-      } catch {
+      } catch (error) {
+        reportDiagnostic({
+          operation: "research.workflow.usage_reconcile",
+          outcome: "deferred",
+          error,
+          scope: {
+            workspaceId: receipt.workspaceId,
+            runId: receipt.runId,
+            requestId: receipt.requestId,
+          },
+          details: { stage: "persist_usage_receipt" },
+        });
         deferred = true;
       }
     }

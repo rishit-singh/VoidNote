@@ -6,6 +6,7 @@ import { AuthError } from "@/auth/server";
 import { WorkspaceError } from "@/contracts/workspace";
 import type { TRPCContext } from "./context";
 import { notifyApplicationEvents } from "@/server/activity";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 import { traceOperation } from "@/telemetry/operations";
 
 function domainError(error: unknown): TRPCError {
@@ -83,6 +84,23 @@ export const authenticatedProcedure = t.procedure.use(({ ctx, type, path, next }
       if (type === "mutation" && !path.startsWith("activity.")) notifyApplicationEvents();
       return result;
     } catch (error) {
+      const cause = error instanceof TRPCError ? error.cause : error;
+      const expectedCause =
+        cause instanceof WorkspaceError ||
+        cause instanceof AuthError ||
+        cause instanceof z.ZodError;
+      const unexpectedTRPCError =
+        error instanceof TRPCError && error.code === "INTERNAL_SERVER_ERROR" && !expectedCause;
+      const unexpectedError = !(error instanceof TRPCError) && !expectedCause;
+
+      if (unexpectedTRPCError || unexpectedError) {
+        reportDiagnostic({
+          operation: `trpc.${path}`,
+          outcome: "failed",
+          error,
+          details: { stage: "procedure" },
+        });
+      }
       throw domainError(error);
     }
   }),

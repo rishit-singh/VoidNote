@@ -155,6 +155,7 @@ async function runOnce(
     recovery.acknowledge(command);
     // A receipt can predate later generations/cancellation. Fetch persisted state;
     // never replace a newer list with the acceptance receipt.
+    // notifyQueryChange reports invalidation failures at its owning boundary.
     void Promise.resolve(dependencies.notify(runtime, scope)).catch(() => {});
 
     return batch;

@@ -5,6 +5,7 @@ import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { resolveResponse } from "@trpc/server/http";
 
 import { RPC_BASE_PATH } from "@/config/api";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 import { createTRPCContext, type TRPCContext } from "./context";
 
@@ -83,6 +84,15 @@ export async function handleTRPCRequest(
       responseMeta: () => ({ headers: privateHeaders }),
     });
   } catch (cause) {
+    if (!(cause instanceof TRPCError)) {
+      reportDiagnostic({
+        operation: "trpc.http_request",
+        outcome: "failed",
+        error: cause,
+        details: { stage: "request_read" },
+      });
+    }
+
     const error =
       cause instanceof TRPCError
         ? cause

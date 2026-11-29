@@ -7,6 +7,7 @@ import type { Principal } from "../contracts/workspace";
 import { createActivityRepository } from "../db/activity";
 import { withDatabase } from "../db/client";
 import { dispatchApplicationEvents } from "../events";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 
 export async function createActivitySubscription(principal: Principal, workspaceId: string) {
   await withDatabase((db) => createActivityRepository(db).assertAccess(principal, workspaceId));
@@ -19,8 +20,22 @@ export async function createActivitySubscription(principal: Principal, workspace
 export function notifyApplicationEvents() {
   try {
     const { env, ctx } = getCloudflareContext();
-    ctx.waitUntil(dispatchApplicationEvents(env).catch(() => undefined));
-  } catch {
+    ctx.waitUntil(
+      dispatchApplicationEvents(env).catch((error: unknown) => {
+        reportDiagnostic({
+          operation: "activity.dispatch",
+          outcome: "deferred",
+          error,
+        });
+      }),
+    );
+  } catch (error) {
     // Non-Worker tests and unavailable runtime context still retain durable intent.
+    reportDiagnostic({
+      operation: "activity.dispatch",
+      outcome: "deferred",
+      error,
+      details: { reason: "runtime_unavailable" },
+    });
   }
 }

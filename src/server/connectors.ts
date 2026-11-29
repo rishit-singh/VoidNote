@@ -8,6 +8,7 @@ import { WorkspaceError, type Principal } from "@/contracts/workspace";
 import { withDatabase } from "@/db/client";
 import { createConnectorRepository } from "@/db/connectors/repository";
 import { createUsageRepository, type ServiceUsageClaim } from "@/db/usage";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 function policy() {
   const { env } = getCloudflareContext();
@@ -80,8 +81,15 @@ export async function getSlackConnectorStatus(principal: Principal, workspaceId:
         ),
       );
     }
-  } catch {
+  } catch (error) {
     // Keep the persisted state; transient provider reads must not erase recovery.
+    reportDiagnostic({
+      operation: "connector.status_refresh",
+      outcome: "deferred",
+      error,
+      scope: { workspaceId },
+      details: { stage: "status_refresh" },
+    });
   }
 
   const [status, receipts, linkReceipts] = await withDatabase((db) =>
@@ -157,7 +165,14 @@ export async function createSlackConnection(
         operationId,
       }),
     );
-  } catch {
+  } catch (error) {
+    reportDiagnostic({
+      operation: "connector.link_usage_claim",
+      outcome: "failed",
+      error,
+      scope: { workspaceId, operationId },
+      details: { stage: "usage_claim" },
+    });
     await withDatabase((db) =>
       createConnectorRepository(db).finishLink(workspaceId, operationId, { status: "failed" }),
     );
@@ -203,6 +218,16 @@ export async function createSlackConnection(
   } catch (error) {
     const definite =
       error instanceof ComposioHttpError && error.status < 500 && error.status !== 408;
+    reportDiagnostic({
+      operation: "connector.link",
+      outcome: definite ? "failed" : "deferred",
+      error,
+      scope: { workspaceId, operationId },
+      details: {
+        provider: "composio",
+        ...(error instanceof ComposioHttpError ? { httpStatus: error.status } : {}),
+      },
+    });
     await withDatabase((db) =>
       createConnectorRepository(db).finishLink(workspaceId, operationId, {
         status: definite ? "failed" : "unknown",
@@ -261,7 +286,14 @@ export async function shareSavedBrief(input: {
         operationId: input.operationId,
       }),
     );
-  } catch {
+  } catch (error) {
+    reportDiagnostic({
+      operation: "connector.share_usage_claim",
+      outcome: "failed",
+      error,
+      scope: { workspaceId: input.workspaceId, operationId: input.operationId },
+      details: { stage: "usage_claim" },
+    });
     await withDatabase((db) =>
       createConnectorRepository(db).finishShare(input.workspaceId, input.operationId, {
         status: "failed",
@@ -310,9 +342,33 @@ export async function shareSavedBrief(input: {
     await withDatabase((db) =>
       createConnectorRepository(db).finishShare(input.workspaceId, input.operationId, output),
     );
+    if (!result.successful) {
+      reportDiagnostic({
+        operation: "connector.share",
+        outcome: "failed",
+        scope: { workspaceId: input.workspaceId, operationId: input.operationId },
+        details: {
+          provider: "composio",
+          stage: "provider_response",
+          ...(result.requestId ? { providerRequestId: result.requestId } : {}),
+        },
+      });
+    }
     return { operationId: input.operationId, ...output };
   } catch (error) {
-    if (error instanceof ComposioHttpError && error.status < 500 && error.status !== 408) {
+    const definite =
+      error instanceof ComposioHttpError && error.status < 500 && error.status !== 408;
+    reportDiagnostic({
+      operation: "connector.share",
+      outcome: definite ? "failed" : "deferred",
+      error,
+      scope: { workspaceId: input.workspaceId, operationId: input.operationId },
+      details: {
+        provider: "composio",
+        ...(error instanceof ComposioHttpError ? { httpStatus: error.status } : {}),
+      },
+    });
+    if (definite) {
       await withDatabase((db) =>
         createConnectorRepository(db).finishShare(input.workspaceId, input.operationId, {
           status: "failed",

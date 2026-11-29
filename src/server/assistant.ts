@@ -5,6 +5,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { readAssistantPolicy } from "@/config/assistant";
 import type { AssistantOutputScope } from "@/contracts/assistant";
 import type { Principal } from "@/contracts/workspace";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 export function createAssistantOutputLease(principal: Principal, scope: AssistantOutputScope) {
   const { env } = getCloudflareContext();
@@ -41,8 +42,14 @@ export function notifyAssistantTurn(
   });
 
   ctx.waitUntil(
-    work.catch(() => {
-      console.warn("Assistant runtime notification deferred", { workspaceId, threadId, turnId });
+    work.catch((error: unknown) => {
+      reportDiagnostic({
+        operation: "assistant.runtime_notification",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId, turnId },
+        details: { stage: cancel ? "cancel" : "start" },
+      });
     }),
   );
 }

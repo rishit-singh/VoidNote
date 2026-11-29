@@ -2,6 +2,7 @@ import { researchRunPolicySchema } from "../../../config/research-runs";
 import type { ResearchRunExecutionKey } from "../../../contracts/research/runs";
 import { createResearchRunsRepository } from "../../../db/research/runs";
 import { createUsageRepository } from "../../../db/usage";
+import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { researchAgentName } from "../agent-identity";
 import { settleResearchAgentOperations } from "../agent-settlement";
 import {
@@ -60,13 +61,27 @@ export async function dispatchResearchRun(
     }
 
     if (env.RESEARCH_AGENT_ENABLED !== "true") {
+      reportDiagnostic({
+        operation: "research_run.dispatch",
+        outcome: "skipped",
+        scope: { workspaceId: key.workspaceId, runId: key.runId },
+        details: { stage: "admission", reason: "disabled" },
+      });
+
       return;
     }
 
     try {
       await agent.startResearch(key);
-    } catch {
+    } catch (error) {
       // A lost create response is reconciled against the same instance below.
+      reportDiagnostic({
+        operation: "research_run.dispatch",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: key.workspaceId, runId: key.runId },
+        details: { stage: "start_reconcile" },
+      });
     }
 
     const instance = await env.RESEARCH_INVESTIGATION_WORKFLOW.get(key.runId);
@@ -110,6 +125,12 @@ export async function dispatchResearchRun(
     } else if (env.RESEARCH_AGENT_ENABLED === "true") {
       await agent.startResearchRun(key);
     } else {
+      reportDiagnostic({
+        operation: "research_run.dispatch",
+        outcome: "skipped",
+        scope: { workspaceId: key.workspaceId, runId: key.runId },
+        details: { stage: "admission", reason: "disabled" },
+      });
       await agent.reconcileResearchPublication();
     }
 
@@ -138,9 +159,16 @@ export async function dispatchResearchRun(
 
   try {
     await binding.create({ id: key.runId, params });
-  } catch {
+  } catch (error) {
     // The create acknowledgement can be lost. Existing instance status below is
     // authoritative; never invent another Workflow ID or operation identity.
+    reportDiagnostic({
+      operation: "research_run.dispatch",
+      outcome: "deferred",
+      error,
+      scope: { workspaceId: key.workspaceId, runId: key.runId },
+      details: { stage: "create_reconcile" },
+    });
   }
 
   const instance = await binding.get(key.runId);
@@ -217,6 +245,58 @@ export async function reconcileResearchRuns(env: ResearchRunEnvironment, limit =
       ),
     ),
   ]);
+
+  dispatchResults.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const key = pending[index];
+
+      if (!key) {
+        return;
+      }
+
+      reportDiagnostic({
+        operation: "research_run.reconciliation",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: key.workspaceId, runId: key.runId },
+        details: { stage: "workflow_reconcile" },
+      });
+    }
+  });
+  settlementResults.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const operation = settled[index];
+
+      if (!operation) {
+        return;
+      }
+
+      reportDiagnostic({
+        operation: "research_run.discovery_settlement",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: operation.workspaceId, operationId: operation.operationId },
+        details: { stage: "persist_usage" },
+      });
+    }
+  });
+  inferenceSettlementResults.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const operation = inferenceSettlements[index];
+
+      if (!operation) {
+        return;
+      }
+
+      reportDiagnostic({
+        operation: "research_run.inference_settlement",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: operation.workspaceId, runId: operation.runId },
+        details: { stage: "persist_usage" },
+      });
+    }
+  });
 
   return {
     agentSettlement,

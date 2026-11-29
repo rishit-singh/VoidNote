@@ -16,6 +16,7 @@ import {
   createResearchRunsRepository,
 } from "../db/research";
 import { createUsageRepository } from "../db/usage";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 import { executionTrace } from "../telemetry/execution";
 import type { AssistantExecution, AssistantServices } from "./assistant";
 import {
@@ -963,9 +964,23 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
             );
 
             if (run.status === "queued") {
-              await Promise.allSettled([
+              const [result] = await Promise.allSettled([
                 dispatchResearchRun(env, { workspaceId: context.workspaceId, runId: run.id }),
               ]);
+
+              if (result.status === "rejected") {
+                reportDiagnostic({
+                  operation: "assistant.research_run.dispatch",
+                  outcome: "deferred",
+                  error: result.reason,
+                  scope: {
+                    workspaceId: context.workspaceId,
+                    runId: run.id,
+                    operationId: context.operationId,
+                    turnId: context.turnId,
+                  },
+                });
+              }
             }
 
             return {
@@ -997,18 +1012,34 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
           // Acceptance is already durable. Failed acceleration is reconciled by
           // the scheduled dispatcher, never represented as failed acceptance.
-          await Promise.allSettled(
-            batch.items
-              .filter((item) => item.status === "queued")
-              .map((item) =>
-                dispatchResearchItem(env, {
-                  workspaceId: context.workspaceId,
-                  batchId: batch.id,
-                  personId: item.personId,
-                  generation: item.generation,
-                }),
-              ),
+          const queuedItems = batch.items.filter((item) => item.status === "queued");
+
+          const dispatches = await Promise.allSettled(
+            queuedItems.map((item) =>
+              dispatchResearchItem(env, {
+                workspaceId: context.workspaceId,
+                batchId: batch.id,
+                personId: item.personId,
+                generation: item.generation,
+              }),
+            ),
           );
+
+          dispatches.forEach((result) => {
+            if (result.status === "rejected") {
+              reportDiagnostic({
+                operation: "assistant.contact_research.dispatch",
+                outcome: "deferred",
+                error: result.reason,
+                scope: {
+                  workspaceId: context.workspaceId,
+                  operationId: context.operationId,
+                  turnId: context.turnId,
+                },
+                details: { stage: "item_dispatch" },
+              });
+            }
+          });
 
           return {
             summary: `Research ${batch.status}; findings are not ready until published.`,

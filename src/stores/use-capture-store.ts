@@ -17,6 +17,7 @@ import {
   putRecordingSession,
 } from "@/lib/idb-recordings";
 import { recordingRequest } from "@/lib/recording-processing-client";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 import { importedRecordingMimeType } from "@/lib/recording-media";
 import {
   MAX_RECORDING_BYTES,
@@ -177,11 +178,26 @@ export const useCaptureStore = create<CaptureState>((set, get) => {
         }
         if (sameScope(run.owner) && runtime === run) set({ status: "idle", error: null });
       } catch (error) {
+        if (!run.cancelled && sameScope(run.owner)) {
+          reportDiagnostic({
+            operation: "capture.finalize",
+            outcome: "failed",
+            error,
+            scope: { workspaceId: run.owner.workspaceId, noteId: run.owner.noteId },
+          });
+        }
         if (run.sessionId)
           await useRecordingStore
             .getState()
             .failSession(run.sessionId, errorMessage(error), run.owner.epoch)
-            .catch(() => {});
+            .catch((failure: unknown) => {
+              reportDiagnostic({
+                operation: "capture.persist-failure",
+                outcome: "failed",
+                error: failure,
+                scope: { workspaceId: run.owner.workspaceId, noteId: run.owner.noteId },
+              });
+            });
         if (sameScope(run.owner) && runtime === run) fail(error);
       } finally {
         run.stream?.getTracks().forEach((track) => track.stop());
@@ -326,13 +342,28 @@ export const useCaptureStore = create<CaptureState>((set, get) => {
         );
         set({ status: "recording", sessionId: session.id, stream: run.stream });
       } catch (error) {
+        if (run && !run.cancelled && sameScope(run.owner)) {
+          reportDiagnostic({
+            operation: "capture.start",
+            outcome: "failed",
+            error,
+            scope: { workspaceId: run?.owner.workspaceId, noteId },
+          });
+        }
         run?.stream?.getTracks().forEach((track) => track.stop());
         run?.release?.();
         if (run?.sessionId)
           await useRecordingStore
             .getState()
             .failSession(run.sessionId, errorMessage(error), run.cancelled ? null : run.owner.epoch)
-            .catch(() => {});
+            .catch((failure: unknown) => {
+              reportDiagnostic({
+                operation: "capture.persist-failure",
+                outcome: "failed",
+                error: failure,
+                scope: { workspaceId: run?.owner.workspaceId, noteId },
+              });
+            });
         if (runtime === run || !run) {
           runtime = null;
           if (!run || (sameScope(run.owner) && !run.cancelled)) fail(error);
@@ -390,11 +421,27 @@ export const useCaptureStore = create<CaptureState>((set, get) => {
         attachAudio(owner, id, playback);
         if (sameScope(owner)) set({ status: "idle" });
       } catch (error) {
+        if (useNoteStore.getState().epoch === epoch) {
+          reportDiagnostic({
+            operation: "recording.upload-local",
+            outcome: "failed",
+            error,
+            scope: { noteId },
+            details: { stage: id ? "persist-or-finalize" : "prepare" },
+          });
+        }
         if (id)
           await useRecordingStore
             .getState()
             .failSession(id, errorMessage(error), epoch)
-            .catch(() => {});
+            .catch((failure: unknown) => {
+              reportDiagnostic({
+                operation: "recording.persist-failure",
+                outcome: "failed",
+                error: failure,
+                scope: { noteId },
+              });
+            });
         if (useNoteStore.getState().epoch === epoch) fail(error);
       } finally {
         release?.();
@@ -429,6 +476,9 @@ export const useCaptureStore = create<CaptureState>((set, get) => {
         attachAudio(owner, id, playback);
         if (sameScope(owner)) set({ status: "idle", error: null });
       } catch (error) {
+        if (useNoteStore.getState().epoch === epoch) {
+          reportDiagnostic({ operation: "recording.recover", outcome: "failed", error });
+        }
         if (useNoteStore.getState().epoch === epoch) fail(error);
       }
     },

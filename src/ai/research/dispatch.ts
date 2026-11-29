@@ -1,5 +1,6 @@
 import { createResearchRepository } from "../../db/research";
 import { createUsageRepository } from "../../db/usage";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { withJobDatabase } from "../jobs";
 import { researchWorkflowId } from "./identity";
 import type { ResearchExecutionKey } from "./ports";
@@ -19,8 +20,15 @@ export async function dispatchResearchItem(
     // create is idempotent by Workflow ID; a failed create is reconciled by get.
     try {
       await env.RESEARCH_WORKFLOW.create({ id, params: key });
-    } catch {
+    } catch (error) {
       /* inspect existing below */
+      reportDiagnostic({
+        operation: "research.dispatch",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: key.workspaceId, operationId: key.batchId },
+        details: { stage: "cancel_create_reconcile" },
+      });
     }
 
     const instance = await env.RESEARCH_WORKFLOW.get(id);
@@ -38,8 +46,15 @@ export async function dispatchResearchItem(
 
   try {
     await env.RESEARCH_WORKFLOW.create({ id, params: key });
-  } catch {
+  } catch (error) {
     // A lost create acknowledgement is not an instruction to invent a new ID.
+    reportDiagnostic({
+      operation: "research.dispatch",
+      outcome: "deferred",
+      error,
+      scope: { workspaceId: key.workspaceId, operationId: key.batchId },
+      details: { stage: "create_reconcile" },
+    });
     const instance = await env.RESEARCH_WORKFLOW.get(id);
 
     const status = await instance.status();
@@ -79,6 +94,24 @@ export async function reconcileResearch(env: ResearchDispatchEnvironment, limit 
     pending.map((key) => dispatchResearchItem(env, key, key.status === "cancelled")),
   );
 
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const key = pending[index];
+
+      if (!key) {
+        return;
+      }
+
+      reportDiagnostic({
+        operation: "research.reconciliation",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: key.workspaceId, operationId: key.batchId },
+        details: { stage: "workflow_reconcile" },
+      });
+    }
+  });
+
   const usage = await withJobDatabase(env, (db) => createResearchRepository(db).pendingUsage(5));
 
   // A terminal/cancelled item can still own known usage awaiting settlement.
@@ -95,6 +128,24 @@ export async function reconcileResearch(env: ResearchDispatchEnvironment, limit 
       });
     }),
   );
+
+  settlements.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const receipt = usage[index];
+
+      if (!receipt) {
+        return;
+      }
+
+      reportDiagnostic({
+        operation: "research.usage_settlement",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: receipt.workspaceId, operationId: receipt.operationId },
+        details: { stage: "persist_usage" },
+      });
+    }
+  });
 
   return {
     attempted: pending.length,

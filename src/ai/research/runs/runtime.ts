@@ -9,6 +9,7 @@ import type {
 } from "../../../contracts/research/runs";
 import { createResearchRunsRepository } from "../../../db/research/runs";
 import { createUsageRepository } from "../../../db/usage";
+import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { executionTrace } from "../../../telemetry/execution";
 import type { InferenceUsage } from "../../inference";
 import { inferenceInputTokenBound, observeInferenceUsage } from "../../inference";
@@ -1276,18 +1277,40 @@ export async function runResearchRun(
       return { status: "cancelled", quality: null as ResearchRunDetail["quality"] };
     }
 
-    const terminalized = await repo
-      .finish(key, {
+    let terminalized = false;
+
+    try {
+      terminalized = await repo.finish(key, {
         status: "failed",
         error: safeCode(error),
-      })
-      .catch(() => false);
+      });
+    } catch (terminalError) {
+      reportDiagnostic({
+        operation: "research.run.terminalize",
+        outcome: "deferred",
+        error: terminalError,
+        scope: { workspaceId: key.workspaceId, runId: key.runId },
+        details: { stage: "persist_terminal_failure" },
+      });
+    }
 
     if (!terminalized) {
-      return await persistedOutcome().catch(() => ({
-        status: "failed" as const,
-        quality: null as ResearchRunDetail["quality"],
-      }));
+      try {
+        return await persistedOutcome();
+      } catch (readError) {
+        reportDiagnostic({
+          operation: "research.run.outcome_recovery",
+          outcome: "deferred",
+          error: readError,
+          scope: { workspaceId: key.workspaceId, runId: key.runId },
+          details: { stage: "read_persisted_outcome" },
+        });
+
+        return {
+          status: "failed",
+          quality: null as ResearchRunDetail["quality"],
+        };
+      }
     }
 
     return { status: "failed", quality: null as ResearchRunDetail["quality"] };

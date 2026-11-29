@@ -1,5 +1,6 @@
 import type { AssistantArtifactPublication } from "../db/assistant";
 import { createAssistantRepository } from "../db/assistant";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 import { withJobDatabase } from "./jobs";
 
 type PublicationPorts = {
@@ -26,8 +27,15 @@ export async function publishAssistantArtifacts(
         // these object keys publicly; remove the losing write.
         await ports.remove(item);
       }
-    } catch {
+    } catch (error) {
       deferred += 1;
+      reportDiagnostic({
+        operation: "assistant.artifact.publish",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: item.workspaceId },
+        details: { stage: "publish" },
+      });
     }
   }
 
@@ -41,7 +49,20 @@ export async function dispatchAssistantArtifacts(
     createAssistantRepository(db).pendingArtifactDeletions(20),
   );
 
-  await Promise.allSettled(cleanup.map((item) => env.RECORDING_ARTIFACTS.delete(item.objectKey)));
+  const deletions = await Promise.allSettled(
+    cleanup.map((item) => env.RECORDING_ARTIFACTS.delete(item.objectKey)),
+  );
+  deletions.forEach((result, index) => {
+    if (result.status === "rejected") {
+      reportDiagnostic({
+        operation: "assistant.artifact.cleanup",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: cleanup[index]?.workspaceId },
+        details: { stage: "delete" },
+      });
+    }
+  });
 
   const pending = await withJobDatabase(env, (db) =>
     createAssistantRepository(db).pendingArtifactPublications(20),

@@ -4,6 +4,7 @@ import { withRecordingDatabase } from "./src/server/recording-database";
 import { ProviderRequestError, pyannote, boundedJSON } from "./src/server/pyannote";
 import { signedRecordingURL } from "./src/server/recording-capability";
 import { WorkspaceError } from "./src/contracts/workspace";
+import { reportDiagnostic } from "./src/telemetry/diagnostics";
 
 export async function dispatchRecordingOutbox(env: CloudflareEnv) {
   const pending = await withRecordingDatabase(env.HYPERDRIVE.connectionString, (repo) =>
@@ -14,7 +15,20 @@ export async function dispatchRecordingOutbox(env: CloudflareEnv) {
     instances: pending.map((params) => ({ id: params.runId, params })),
   });
   const accepted = new Set(result.created.map((instance) => instance.id));
-  for (const error of result.errors) if (error.code === 10405 && error.id) accepted.add(error.id);
+  for (const error of result.errors) {
+    if (error.code === 10405 && error.id) {
+      accepted.add(error.id);
+      continue;
+    }
+    const params = pending.find((item) => item.runId === error.id);
+    reportDiagnostic({
+      operation: "recording.dispatch",
+      outcome: "retry",
+      error,
+      ...(params ? { scope: { workspaceId: params.workspaceId, runId: params.runId } } : {}),
+      details: { stage: "create_workflow", reason: "batch_item_rejected" },
+    });
+  }
   for (const item of pending)
     if (accepted.has(item.runId))
       await withRecordingDatabase(env.HYPERDRIVE.connectionString, (repo) =>
@@ -74,6 +88,20 @@ export class RecordingProcessingWorkflow extends WorkflowEntrypoint<
               error instanceof ProviderRequestError && !error.ambiguous
                 ? "failed"
                 : "submission_unknown";
+            reportDiagnostic({
+              operation: "recording.provider.submit",
+              outcome: status === "failed" ? "failed" : "deferred",
+              error,
+              scope: { workspaceId, runId },
+              details: {
+                provider: "pyannote",
+                stage: "submit",
+                reason: status,
+                ...(error instanceof ProviderRequestError && error.status
+                  ? { httpStatus: error.status }
+                  : {}),
+              },
+            });
             await database((repo) =>
               repo.status(
                 workspaceId,
@@ -103,6 +131,12 @@ export class RecordingProcessingWorkflow extends WorkflowEntrypoint<
             const provider = pyannote(this.env.PYANNOTE_API_KEY);
             const result = await provider.getState(state.run.providerJobId);
             if (result.status === "failed" || result.status === "canceled") {
+              reportDiagnostic({
+                operation: "recording.provider.observe",
+                outcome: result.status === "canceled" ? "skipped" : "failed",
+                scope: { workspaceId, runId },
+                details: { provider: "pyannote", stage: "observe", reason: result.status },
+              });
               await database((repo) =>
                 repo.status(
                   workspaceId,
@@ -144,6 +178,12 @@ export class RecordingProcessingWorkflow extends WorkflowEntrypoint<
         await step.sleep(`wait ${attempt}`, "30 seconds");
       }
       await step.do("record polling deadline", async () => {
+        reportDiagnostic({
+          operation: "recording.provider.observe",
+          outcome: "deferred",
+          scope: { workspaceId, runId },
+          details: { stage: "observe", reason: "polling_deadline" },
+        });
         const state = await database((repo) => repo.execution(workspaceId, runId));
         await database((repo) =>
           repo.status(
@@ -156,6 +196,13 @@ export class RecordingProcessingWorkflow extends WorkflowEntrypoint<
       });
       return { status: "deadline" };
     } catch (error) {
+      reportDiagnostic({
+        operation: "recording.workflow",
+        outcome: "failed",
+        error,
+        scope: { workspaceId, runId },
+        details: { stage: "execute" },
+      });
       await step.do("record failure", async () => {
         if (
           error instanceof WorkspaceError &&
@@ -186,7 +233,7 @@ export class RecordingProcessingWorkflow extends WorkflowEntrypoint<
           ),
         );
       });
-      throw new Error("Recording processing could not complete.");
+      throw new Error("Recording processing could not complete.", { cause: error });
     }
   }
 }

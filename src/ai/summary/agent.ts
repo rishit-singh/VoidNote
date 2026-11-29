@@ -9,6 +9,7 @@ import { Think } from "@cloudflare/think";
 import { wrapLanguageModel } from "ai";
 
 import { WorkspaceError } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { emitSummaryUsage, summaryTrace } from "../../telemetry/summary";
 import { requestInferenceStreamUsage } from "../inference";
 import type { SummaryPolicy, SummaryUsage } from "../runtime";
@@ -283,9 +284,17 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       this.setState({ ...this.state, pendingUsage: null });
 
       return true;
-    } catch {
+    } catch (error) {
       // Retain the original hold until settlement succeeds. Never log usage
       // payloads or database errors, and never re-enter inference from recovery.
+      reportDiagnostic({
+        operation: "summary.usage_settlement",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.workspaceId, jobId: scope.jobId },
+        details: { stage: "settle" },
+      });
+
       return false;
     }
   }
@@ -375,7 +384,14 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
         // propagate the error so the durable outbox can retry this same ID.
         try {
           await this.#confirmWorkflow(workflowId);
-        } catch {
+        } catch (confirmationError) {
+          reportDiagnostic({
+            operation: "summary.dispatch",
+            outcome: "deferred",
+            error: confirmationError,
+            scope: { workspaceId: params.workspaceId, jobId: params.jobId },
+            details: { stage: "confirm_after_create_failure" },
+          });
           throw creationError;
         }
       }
@@ -485,12 +501,15 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     const scope = this.#scope();
     try {
       await failSummary(this.env, scope.workspaceId, scope.jobId, "failed", interruptedMessage);
-    } catch {
+    } catch (error) {
       // The durable uncertainty marker survives database outages. Do not throw
       // from this hook: the SDK must still receive the no-continuation decision.
-      console.error("summary.recovery.failure_pending", {
-        workspaceId: scope.workspaceId,
-        jobId: scope.jobId,
+      reportDiagnostic({
+        operation: "summary.recovery",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.workspaceId, jobId: scope.jobId },
+        details: { stage: "persist_terminal_failure" },
       });
     }
 

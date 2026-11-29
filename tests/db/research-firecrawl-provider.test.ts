@@ -136,6 +136,55 @@ void test("malformed and oversized responses fail closed without inventing usage
   );
 });
 
+void test("scrape diagnoses request rejection separately from response body read failure", async () => {
+  const diagnostics: unknown[][] = [];
+  const originalError = console.error;
+  console.error = (...values: unknown[]) => diagnostics.push(values);
+
+  try {
+    await withFetcher(
+      () => Promise.reject(new DOMException("private request detail", "AbortError")),
+      async () => {
+        assert.equal((await scrape(input)).ok, false);
+      },
+    );
+
+    await withFetcher(
+      () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                controller.error(new Error("private body detail"));
+              },
+            }),
+            { headers: { "x-request-id": "body-read-1" } },
+          ),
+        ),
+      async () => {
+        assert.deepEqual(await scrape(input), {
+          ok: false,
+          failure: "request_failed",
+          creditsUsed: null,
+          providerRequestId: "body-read-1",
+        });
+      },
+    );
+  } finally {
+    console.error = originalError;
+  }
+
+  const records = diagnostics.map((entry) => entry[1] as Record<string, unknown>);
+  assert.deepEqual(
+    records.map(({ stage }) => stage),
+    ["request", "response_body_read"],
+  );
+  assert.equal(records[0]?.errorCategory, "AbortError");
+  assert.equal(records[1]?.errorCategory, "Error");
+  assert.equal(records[1]?.providerRequestId, "body-read-1");
+  assert.equal(JSON.stringify(records).includes("private"), false);
+});
+
 void test("invalid response content preserves documented provider usage", async () => {
   await withFetcher(
     () =>

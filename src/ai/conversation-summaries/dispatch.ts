@@ -1,5 +1,6 @@
 import { readConversationSummaryPolicy } from "../../config/conversation-summary";
 import { createConversationSummaryRepository } from "../../db/conversation-summaries";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { withJobDatabase } from "../jobs";
 import { reconcileConversationSummaryCheckpoint } from "./execution";
 import { type ConversationSummaryKey, conversationSummaryWorkflowId } from "./identity";
@@ -29,8 +30,15 @@ export async function dispatchConversationSummary(
   if (!recoveryOnly) {
     try {
       await binding.create({ id, params });
-    } catch {
+    } catch (error) {
       // Get/status below distinguishes a duplicate from unavailable infrastructure.
+      reportDiagnostic({
+        operation: "conversation_summary.dispatch",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: params.workspaceId, jobId: params.jobId },
+        details: { stage: "create_reconcile" },
+      });
     }
   }
 
@@ -59,9 +67,21 @@ export async function reconcileConversationSummaries(env: ConversationSummaryEnv
       await withJobDatabase(env, (db) =>
         createConversationSummaryRepository(db).enqueueIdle(policy, 10),
       );
-    } catch {
+    } catch (error) {
       enqueueDeferred = true;
+      reportDiagnostic({
+        operation: "conversation_summary.admission",
+        outcome: "deferred",
+        error,
+        details: { stage: "enqueue" },
+      });
     }
+  } else {
+    reportDiagnostic({
+      operation: "conversation_summary.admission",
+      outcome: "skipped",
+      details: { stage: "admission", reason: "disabled_or_missing_policy" },
+    });
   }
 
   const pending: Array<ConversationSummaryKey & { recoveryOnly?: true }> = await withJobDatabase(
@@ -81,6 +101,24 @@ export async function reconcileConversationSummaries(env: ConversationSummaryEnv
       ),
     ),
   );
+
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const key = pending[index];
+
+      if (!key) {
+        return;
+      }
+
+      reportDiagnostic({
+        operation: "conversation_summary.reconciliation",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: key.workspaceId, jobId: key.jobId },
+        details: { stage: "workflow_reconcile" },
+      });
+    }
+  });
 
   return {
     attempted: pending.length,

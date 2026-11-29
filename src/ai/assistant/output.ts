@@ -8,6 +8,8 @@ import {
   type AssistantOutputScope,
   assistantOutputScopeSchema,
 } from "../../contracts/assistant/output";
+import { WorkspaceError } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import type { AssistantExecution } from "./services";
 
 const mintSchema = assistantOutputScopeSchema.extend({ actorId: z.string().min(1).max(256) });
@@ -355,9 +357,23 @@ export class AssistantOutput {
           enqueue({ type: "terminal", turnId: lease.turnId, status });
           close();
         }
-      } catch {
+      } catch (error) {
         // Revocation, unavailable authorization and unsupported native formats
         // fail closed, without publishing an invented SQL status.
+        const expected =
+          abort.signal.aborted ||
+          (error instanceof WorkspaceError &&
+            ["forbidden", "not_found", "conflict"].includes(error.code));
+
+        reportDiagnostic({
+          operation: "assistant.output.stream",
+          outcome: expected ? "skipped" : "failed",
+          error,
+          scope: { workspaceId: lease.workspaceId, turnId: lease.turnId },
+          details: expected
+            ? { reason: abort.signal.aborted ? "stream_closed" : "authorization_changed" }
+            : { stage: "snapshot" },
+        });
         close();
       } finally {
         running = false;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { idSchema } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import type { SummaryEnvironment } from "./agent";
 
 export const summaryWorkflowParamsSchema = z
@@ -24,7 +25,7 @@ export function summaryAgentName(params: SummaryWorkflowParams): string {
 type DispatchOperations = {
   start(params: SummaryWorkflowParams): Promise<string | null>;
   dispatched(params: SummaryWorkflowParams): Promise<void>;
-  failed(params: SummaryWorkflowParams): void;
+  failed(params: SummaryWorkflowParams, error: unknown): void;
 };
 
 type MaintenanceOperations = DispatchOperations & {
@@ -32,7 +33,7 @@ type MaintenanceOperations = DispatchOperations & {
   pendingCancellationCleanup(limit: number): Promise<readonly SummaryWorkflowParams[]>;
   cancel(params: SummaryWorkflowParams): Promise<void>;
   cancellationCleaned(params: SummaryWorkflowParams): Promise<void>;
-  cancellationFailed(params: SummaryWorkflowParams): void;
+  cancellationFailed(params: SummaryWorkflowParams, error: unknown): void;
 };
 
 const MAINTENANCE_BATCH_SIZE = 10;
@@ -49,6 +50,12 @@ export async function dispatchSummaryJobs(
     try {
       const workflowId = await operations.start(params);
       if (workflowId === null) {
+        reportDiagnostic({
+          operation: "summary.dispatch",
+          outcome: "skipped",
+          scope: { workspaceId: params.workspaceId, jobId: params.jobId },
+          details: { stage: "start", reason: "already_terminal_or_uncertain" },
+        });
         continue;
       }
 
@@ -57,8 +64,8 @@ export async function dispatchSummaryJobs(
       }
 
       await operations.dispatched(params);
-    } catch {
-      operations.failed(params);
+    } catch (error) {
+      operations.failed(params, error);
     }
   }
 }
@@ -73,13 +80,19 @@ export async function dispatchSummaryMaintenance(
     try {
       await operations.cancel(params);
       await operations.cancellationCleaned(params);
-    } catch {
-      operations.cancellationFailed(params);
+    } catch (error) {
+      operations.cancellationFailed(params, error);
     }
   }
 
   // Disabling inference never disables recovery of already accepted cleanup.
   if (!enabled) {
+    reportDiagnostic({
+      operation: "summary.dispatch",
+      outcome: "skipped",
+      details: { stage: "admission", reason: "disabled" },
+    });
+
     return;
   }
 
@@ -109,8 +122,14 @@ export async function dispatchSummaryOutbox(
     async cancellationCleaned({ workspaceId, jobId }) {
       await withAnalysisDatabase(env, (repo) => repo.cancellationCleaned(workspaceId, jobId));
     },
-    cancellationFailed({ workspaceId, jobId }) {
-      console.error("summary.cancel.cleanup_retry", { workspaceId, jobId });
+    cancellationFailed({ workspaceId, jobId }, error) {
+      reportDiagnostic({
+        operation: "summary.cancellation_cleanup",
+        outcome: "retry",
+        error,
+        scope: { workspaceId, jobId },
+        details: { stage: "cleanup" },
+      });
     },
     pendingDispatch(limit) {
       return withAnalysisDatabase(env, (repo) => repo.pendingDispatch(limit));
@@ -123,8 +142,14 @@ export async function dispatchSummaryOutbox(
     async dispatched({ workspaceId, jobId }) {
       await withAnalysisDatabase(env, (repo) => repo.dispatched(workspaceId, jobId));
     },
-    failed({ workspaceId, jobId }) {
-      console.error("summary.dispatch.retry", { workspaceId, jobId });
+    failed({ workspaceId, jobId }, error) {
+      reportDiagnostic({
+        operation: "summary.dispatch",
+        outcome: "retry",
+        error,
+        scope: { workspaceId, jobId },
+        details: { stage: "dispatch" },
+      });
     },
   });
 }
@@ -142,7 +167,13 @@ export async function cancelSummaryExecution(
     const { getAgentByName } = await import("agents");
     const agent = await getAgentByName(env.SUMMARY_AGENT, summaryAgentName(params));
     await agent.cancelSummary(params);
-  } catch {
-    console.error("summary.cancel.cleanup_failed", { workspaceId, jobId });
+  } catch (error) {
+    reportDiagnostic({
+      operation: "summary.cancel.cleanup",
+      outcome: "deferred",
+      error,
+      scope: { workspaceId, jobId },
+      details: { stage: "cleanup" },
+    });
   }
 }

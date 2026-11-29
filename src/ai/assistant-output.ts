@@ -4,6 +4,8 @@ import {
   assistantOutputFrameSchema,
   assistantOutputScopeSchema,
 } from "../contracts/assistant";
+import { WorkspaceError } from "../contracts/workspace";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 import { assistantAgentName } from "./assistant";
 
 const MAX_FRAME_BYTES = 512_000;
@@ -25,7 +27,14 @@ export async function assistantOutputResponse(
 
   try {
     appOrigin = new URL(env.APP_URL).origin;
-  } catch {
+  } catch (error) {
+    reportDiagnostic({
+      operation: "assistant.output.websocket",
+      outcome: "failed",
+      error,
+      details: { stage: "app_origin" },
+    });
+
     return new Response("Output subscription unavailable.", { status: 503 });
   }
 
@@ -62,7 +71,25 @@ export async function assistantOutputResponse(
     );
 
     stream = await agent.openAcceptedTurnOutput({ ...scope.data, ticket });
-  } catch {
+  } catch (error) {
+    const expected =
+      error instanceof WorkspaceError &&
+      ["forbidden", "not_found", "conflict"].includes(error.code);
+    if (!expected) {
+      reportDiagnostic({
+        operation: "assistant.output.websocket",
+        outcome: "failed",
+        error,
+        scope: {
+          workspaceId: scope.data.workspaceId,
+          turnId: scope.data.turnId,
+        },
+        details: { stage: "open" },
+      });
+    }
+
+    // Preserve the existing fail-closed response; reporting distinguishes an
+    // unexpected runtime failure without exposing the ticket or conversation.
     return new Response("Output subscription unavailable.", { status: 403 });
   }
 
@@ -74,6 +101,7 @@ export async function assistantOutputResponse(
   server.accept();
 
   let closed = false;
+  let readerCancellation: Promise<void> | undefined;
   const stop = (code: number) => {
     if (closed) {
       return;
@@ -81,7 +109,15 @@ export async function assistantOutputResponse(
 
     closed = true;
     server.close(code, "Output subscription closed.");
-    void reader.cancel().catch(() => {});
+    readerCancellation = reader.cancel().catch((error: unknown) => {
+      reportDiagnostic({
+        operation: "assistant.output.websocket",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.data.workspaceId, turnId: scope.data.turnId },
+        details: { stage: "reader_cancel" },
+      });
+    });
   };
 
   server.addEventListener("message", () => stop(1008));
@@ -143,12 +179,31 @@ export async function assistantOutputResponse(
             }
           }
         }
-      } catch {
+      } catch (error) {
+        if (!closed) {
+          reportDiagnostic({
+            operation: "assistant.output.websocket",
+            outcome: "failed",
+            error,
+            scope: { workspaceId: scope.data.workspaceId, turnId: scope.data.turnId },
+            details: { stage: "stream" },
+          });
+        }
+
         stop(1011);
       } finally {
         clearTimeout(deadline);
         stop(1000);
-        await reader.cancel().catch(() => {});
+        await (readerCancellation ??
+          reader.cancel().catch((error: unknown) => {
+            reportDiagnostic({
+              operation: "assistant.output.websocket",
+              outcome: "deferred",
+              error,
+              scope: { workspaceId: scope.data.workspaceId, turnId: scope.data.turnId },
+              details: { stage: "reader_cancel" },
+            });
+          }));
         reader.releaseLock();
       }
     })(),

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import type { ResearchPolicy } from "../../../config/research";
+import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { publicResearchUrl } from "../sources";
 
 export type ResearchCandidate = {
@@ -111,35 +112,81 @@ export async function searchResearchCandidates(input: {
     throw new Error("Research source discovery is unavailable.");
   }
 
-  const response = await (input.fetcher ?? fetch)("https://api.firecrawl.dev/v2/search", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${input.apiKey}`,
-      "content-type": "application/json",
-    },
-    redirect: "error",
-    signal: input.signal,
-    body: JSON.stringify({
-      query: input.query.slice(0, 500),
-      limit: input.policy.maxSearchResults,
-      sources: ["web"],
-      highlights: false,
-      ignoreInvalidURLs: true,
-    }),
-  });
+  let response: Response;
+
+  try {
+    response = await (input.fetcher ?? fetch)("https://api.firecrawl.dev/v2/search", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${input.apiKey}`,
+        "content-type": "application/json",
+      },
+      redirect: "error",
+      signal: input.signal,
+      body: JSON.stringify({
+        query: input.query.slice(0, 500),
+        limit: input.policy.maxSearchResults,
+        sources: ["web"],
+        highlights: false,
+        ignoreInvalidURLs: true,
+      }),
+    });
+  } catch (error) {
+    reportDiagnostic({
+      operation: "research.firecrawl.discovery",
+      outcome: "failed",
+      error,
+      details: { stage: "request", provider: "firecrawl" },
+    });
+    throw error;
+  }
 
   if (!response.ok) {
-    await response.body?.cancel();
+    const requestId = response.headers.get("x-request-id")?.trim();
+
+    reportDiagnostic({
+      operation: "research.firecrawl.discovery",
+      outcome: "failed",
+      details: {
+        stage: "http_response",
+        reason: "provider_rejected",
+        provider: "firecrawl",
+        httpStatus: response.status,
+        ...(requestId && /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(requestId)
+          ? { providerRequestId: requestId }
+          : {}),
+      },
+    });
+
+    await response.body?.cancel().catch(() => {});
     throw new Error("Research discovery request failed.");
   }
 
-  const raw = await readBounded(response, input.policy.maxDiscoveryBytes, input.signal);
+  let raw: string;
+
+  try {
+    raw = await readBounded(response, input.policy.maxDiscoveryBytes, input.signal);
+  } catch (error) {
+    reportDiagnostic({
+      operation: "research.firecrawl.discovery",
+      outcome: "failed",
+      error,
+      details: { stage: "response_body_read", provider: "firecrawl", httpStatus: response.status },
+    });
+    throw error;
+  }
 
   let parsedJson: unknown;
 
   try {
     parsedJson = JSON.parse(raw) as unknown;
-  } catch {
+  } catch (error) {
+    reportDiagnostic({
+      operation: "research.firecrawl.discovery",
+      outcome: "failed",
+      error,
+      details: { stage: "response_json_parse", provider: "firecrawl", httpStatus: response.status },
+    });
     throw new Error("Research discovery returned malformed JSON.");
   }
 

@@ -110,6 +110,13 @@ Use the relevant checks, rather than mechanically adding state machinery everywh
 - **AI changes:** follow approved runtime/context/memory/tool/output decisions and
   current platform guidance. Enforce permissions in services/tools; persist versioned
   outputs and provenance. Keep unknown external outcomes recoverable.
+- **Failure handling:** an unexpected failure reaches its owning boundary/reporter
+  with structured, actionable evidence; do not silently swallow it or disguise it as
+  success. Explicitly classify intentional outcomes such as absence or cancellation.
+  Best-effort work still needs an observable failure path. Preserve retries and
+  uncertain outcomes, report once at the owning boundary, and never emit raw
+  credentials, user content or provider payloads. Prefer the established diagnostics
+  boundary when appropriate; avoid pass-through logging wrappers.
 
 ## 4. Verify the changed behavior
 

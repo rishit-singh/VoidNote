@@ -19,6 +19,7 @@ import {
   type Principal,
   WorkspaceError,
 } from "../../contracts/workspace";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import {
   assistantArtifactPublications,
   assistantArtifacts,
@@ -320,6 +321,14 @@ export function createKnowledgeOperations(db: Database) {
             ) {
               throw error;
             }
+
+            reportDiagnostic({
+              operation: "assistant.memory.retrieval",
+              outcome: "skipped",
+              error,
+              scope: { workspaceId },
+              details: { reason: "stale_source" },
+            });
           }
         }
 

@@ -28,6 +28,8 @@ import {
   createAssistantOutputLease,
   notifyAssistantTurn,
 } from "@/server/assistant";
+import { captureTraceContext } from "@/telemetry/context";
+import { enrichOperation } from "@/telemetry/operations";
 
 import { authenticatedProcedure as procedure, router } from "./init";
 
@@ -100,6 +102,7 @@ export const assistantRouter = router({
     .input(sendAssistantTurnSchema)
     .output(assistantTurnSchema)
     .mutation(async ({ ctx, input }) => {
+      enrichOperation({ "voidnote.request.input": input });
       const policy = assistantPolicy();
 
       if (!policy) {
@@ -125,6 +128,7 @@ export const assistantRouter = router({
           input.turnId,
           input.text,
           policy,
+          captureTraceContext(),
         ),
       );
 

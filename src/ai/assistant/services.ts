@@ -10,6 +10,7 @@ import type { AssistantMemoryMutation } from "../../contracts/assistant/lineage"
 import type { AssistantProfileMutation } from "../../contracts/assistant/lineage";
 import type { ConversationSummary } from "../../contracts/conversation-summaries";
 import type { Principal } from "../../contracts/workspace";
+import type { TraceCarrier } from "../../telemetry/context";
 import type { AssistantToolName } from "./tools";
 
 export type AssistantTurnInput = { workspaceId: string; turnId: string };
@@ -20,6 +21,7 @@ export type AssistantExecution = {
   turn: AssistantTurn;
   text: string;
   policy: AssistantPolicy;
+  traceContext?: TraceCarrier | null;
 };
 
 export type AssistantCompletion = {

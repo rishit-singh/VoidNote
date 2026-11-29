@@ -1,4 +1,5 @@
 import type { ResearchRunPolicy } from "../../config/research-runs";
+import type { TraceCarrier } from "../../telemetry/context";
 import type { researchAgentToolSchemas } from "./agent";
 import { type ResearchAgentScope } from "./agent";
 
@@ -12,6 +13,7 @@ export type ResearchAgentRunKey = {
 };
 
 export type ResearchAgentExecution = {
+  traceContext?: TraceCarrier | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   scope: ResearchAgentScope;
   policy: ResearchRunPolicy;

@@ -19,6 +19,7 @@ import type {
   ConversationSummaryExecution,
   ConversationSummaryPolicy,
 } from "../contracts/conversation-summaries";
+import type { TraceCarrier } from "../telemetry/context";
 import { assistantThreads } from "./assistant-schema";
 
 const time = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
@@ -38,6 +39,7 @@ export const conversationSummaryJobs = pgTable(
     messages: jsonb("messages").$type<ConversationSummaryExecution["messages"]>().notNull(),
     sources: jsonb("sources").$type<AssistantSource[]>().notNull(),
     policy: jsonb("policy").$type<ConversationSummaryPolicy>().notNull(),
+    traceContext: jsonb("trace_context").$type<TraceCarrier>(),
     inputBytes: integer("input_bytes").notNull(),
     text: text("text"),
     error: text("error"),

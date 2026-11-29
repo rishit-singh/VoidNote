@@ -21,6 +21,7 @@ import type {
   AssistantToolResult,
   AssistantTurn,
 } from "../contracts/assistant";
+import type { TraceCarrier } from "../telemetry/context";
 import { notes, people, userProfiles, workspaceMemberships, workspaces } from "./schema";
 
 const time = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
@@ -71,6 +72,7 @@ export const assistantTurns = pgTable(
     status: text("status").$type<AssistantTurn["status"]>().notNull().default("queued"),
     text: text("text").notNull(),
     policy: jsonb("policy").$type<unknown>().notNull(),
+    traceContext: jsonb("trace_context").$type<TraceCarrier>(),
     fingerprint: text("fingerprint").notNull(),
     outputFingerprint: text("output_fingerprint"),
     error: text("error"),

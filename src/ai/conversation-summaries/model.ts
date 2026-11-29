@@ -1,4 +1,4 @@
-import { generateText } from "ai";
+import { generateText, type TelemetryOptions } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 
 import type {
@@ -18,6 +18,7 @@ export function createConversationSummaryModel(
   requireEnabled: (policy: ConversationSummaryPolicy) => void = () => {
     throw new Error("Conversation summary inference is disabled.");
   },
+  telemetry?: TelemetryOptions,
 ) {
   return async (
     execution: ConversationSummaryExecution,
@@ -51,6 +52,7 @@ export function createConversationSummaryModel(
 
     try {
       const result = await generateText({
+        ...(telemetry ? { telemetry } : {}),
         model: provider(execution.policy.model),
         system,
         prompt,

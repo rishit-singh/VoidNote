@@ -12,20 +12,32 @@ import {
   researchWorkflowCandidateSchema,
   researchWorkflowPublicationResultSchema,
 } from "../../../contracts/research/workflow";
+import { type TraceCarrier, withTraceContext } from "../../../telemetry/context";
 import { reportDiagnostic } from "../../../telemetry/diagnostics";
+import { executionTrace } from "../../../telemetry/execution";
 import type { ResearchWorkflowAgent, ResearchWorkflowAgentEnvironment } from "./agent";
 import { researchWorkflowCorrectionInstructions } from "./instructions";
 
 const MAX_FEEDBACK_CHARACTERS = 1000;
 
+type ResearchWorkflowParams = ResearchAgentRunKey & { traceContext?: TraceCarrier | null };
+
 export class ResearchInvestigationWorkflow extends ThinkWorkflow<
   ResearchWorkflowAgent,
-  ResearchAgentRunKey,
+  ResearchWorkflowParams,
   DefaultProgress,
   ResearchWorkflowAgentEnvironment
 > {
-  override async run(event: AgentWorkflowEvent<ResearchAgentRunKey>, step: ThinkWorkflowStep) {
-    const key = event.payload;
+  override async run(event: AgentWorkflowEvent<ResearchWorkflowParams>, step: ThinkWorkflowStep) {
+    return withTraceContext(event.payload.traceContext, () =>
+      executionTrace(this.env, event.payload, "research.workflow.run", () =>
+        this.#run(event, step),
+      ),
+    );
+  }
+
+  async #run(event: AgentWorkflowEvent<ResearchWorkflowParams>, step: ThinkWorkflowStep) {
+    const key = { workspaceId: event.payload.workspaceId, runId: event.payload.runId };
 
     if (event.instanceId !== key.runId) {
       throw new Error("Research Workflow identity does not match the run.");

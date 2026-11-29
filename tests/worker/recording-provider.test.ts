@@ -169,16 +169,17 @@ function startWorker(t: TestContext, variables: z.infer<typeof variablesSchema>)
 }
 
 void test(
-  "without the flag, warmed Next tracing makes submission ambiguous before transport",
+  "without the flag, the upgraded tracer drops out-of-handler spans without losing an acknowledgement",
   { timeout: 20_000 },
   async (t) => {
     const worker = startWorker(t, {});
     assert.deepEqual(await worker.execute(), {
-      status: "submission_unknown",
+      submission: { status: "submitted", jobId },
+      observation: { status: "succeeded", jobId },
       requestSpanActive: false,
     });
-    assert.deepEqual(worker.submissions, []);
-    assert.deepEqual(worker.observations, []);
+    assert.equal(worker.submissions.length, 1);
+    assert.deepEqual(worker.observations, [`https://api.pyannote.ai/v1/jobs/${jobId}`]);
   },
 );
 
@@ -190,6 +191,7 @@ for (const environment of ["base", "development", "staging", "production"] as co
       // Named Wrangler environments do not inherit vars from the base config.
       const variables =
         environment === "base" ? configuration.vars : configuration.env[environment].vars;
+      assert.equal(variables.NEXT_OTEL_FETCH_DISABLED, "1");
       const worker = startWorker(t, variables);
       assert.deepEqual(await worker.execute(), {
         submission: { status: "submitted", jobId },

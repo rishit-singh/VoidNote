@@ -19,6 +19,9 @@ import type {
 import { researchRunExecutionKeySchema } from "../../../contracts/research/runs";
 import { researchWorkflowCandidateSchema } from "../../../contracts/research/workflow";
 import { createOperations } from "../../../server/research/worker";
+import { createAgentTelemetry } from "../../../telemetry/agent";
+import { type TraceCarrier, withTraceContext } from "../../../telemetry/context";
+import { executionTrace } from "../../../telemetry/execution";
 import {
   boundResearchModelContext,
   RESEARCH_FINAL_ANSWER_TOOL,
@@ -30,6 +33,7 @@ import { createResearchWorkflowTools } from "./tools";
 export type ResearchWorkflowAgentEnvironment = Cloudflare.Env;
 
 type AgentState = {
+  traceContext?: TraceCarrier | null;
   version: 1;
   scope: ResearchAgentScope | null;
   policy: ResearchRunPolicy | null;
@@ -69,6 +73,29 @@ async function stableRequestId(identity: readonly string[]): Promise<string> {
 
 /** Think owns model turns and tool execution; the Workflow owns durable stages. */
 export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironment, AgentState> {
+  #telemetry: ReturnType<typeof createAgentTelemetry>;
+
+  override async onChatResponse(result: Parameters<Think["onChatResponse"]>[0]): Promise<void> {
+    try {
+      await super.onChatResponse(result);
+    } finally {
+      await this.#telemetry?.flush();
+      this.#telemetry = undefined;
+    }
+  }
+
+  override async onChatError(
+    error: unknown,
+    context?: Parameters<Think["onChatError"]>[1],
+  ): Promise<unknown> {
+    try {
+      return await super.onChatError(error, context);
+    } finally {
+      await this.#telemetry?.flush();
+      this.#telemetry = undefined;
+    }
+  }
+
   override initialState: AgentState = initialAgentState;
   override includeMcpTools = false;
   override sendReasoning = false;
@@ -226,6 +253,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
       ...this.state,
       scope: execution.scope,
       policy: execution.policy,
+      traceContext: execution.traceContext ?? null,
     });
 
     return execution;
@@ -233,6 +261,23 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
 
   /** Publication uses the app operation, never a model-visible publish tool. */
   async publishResearchCandidate(candidate: unknown): Promise<{
+    published: boolean;
+    feedback?: string;
+  }> {
+    return withTraceContext(this.state.traceContext, () =>
+      executionTrace(
+        this.env,
+        {
+          workspaceId: this.#scope().workspaceId,
+          runId: this.#scope().runId,
+        },
+        "research.workflow.publish",
+        () => this.#publishResearchCandidate(candidate),
+      ),
+    );
+  }
+
+  async #publishResearchCandidate(candidate: unknown): Promise<{
     published: boolean;
     feedback?: string;
   }> {
@@ -288,6 +333,20 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
   }
 
   override async beforeTurn(context: TurnContext): Promise<TurnConfig> {
+    return withTraceContext(this.state.traceContext, () =>
+      executionTrace(
+        this.env,
+        {
+          workspaceId: this.#scope().workspaceId,
+          runId: this.#scope().runId,
+        },
+        "research.workflow.prepare",
+        () => this.#prepareTurn(context),
+      ),
+    );
+  }
+
+  async #prepareTurn(context: TurnContext): Promise<TurnConfig> {
     const scope = this.#scope();
 
     const policy = this.#policy();
@@ -309,7 +368,15 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
       throw new Error("Research model must resolve before request admission.");
     }
 
+    this.#telemetry = createAgentTelemetry(this.env, {
+      workspaceId: scope.workspaceId,
+      runId: scope.runId,
+      agentName: "ResearchWorkflowAgent",
+      ...(this.state.traceContext ? { traceContext: this.state.traceContext } : {}),
+    });
+
     return {
+      telemetry: this.#telemetry?.options,
       model: wrapLanguageModel({
         model: context.model,
         middleware: {

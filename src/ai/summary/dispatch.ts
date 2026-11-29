@@ -5,7 +5,20 @@ import { reportDiagnostic } from "../../telemetry/diagnostics";
 import type { SummaryEnvironment } from "./agent";
 
 export const summaryWorkflowParamsSchema = z
-  .object({ workspaceId: idSchema, jobId: idSchema })
+  .object({
+    workspaceId: idSchema,
+    jobId: idSchema,
+    traceContext: z
+      .object({
+        traceparent: z.string().max(55),
+        tracestate: z.string().max(512).optional(),
+      })
+      .transform(({ traceparent, tracestate }) => ({
+        traceparent,
+        ...(tracestate ? { tracestate } : {}),
+      }))
+      .optional(),
+  })
   .strict();
 
 export type SummaryWorkflowParams = z.infer<typeof summaryWorkflowParamsSchema>;

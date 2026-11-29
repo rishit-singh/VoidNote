@@ -111,9 +111,21 @@ void describe("assistant persistence and execution fences", () => {
   void it("accepts one turn and user message under concurrent exact retries; disabled replay retains policy", async () => {
     const f = await fixture();
     const turnId = randomUUID();
+    const traceContext = {
+      traceparent: "00-11111111111111111111111111111111-2222222222222222-01",
+      tracestate: "vendor=original",
+    };
     const accepted = await Promise.all(
       Array.from({ length: 4 }, () =>
-        assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, turnId, "Question", policy),
+        assistant.requestTurn(
+          f.principal,
+          f.workspaceId,
+          f.thread.id,
+          turnId,
+          "Question",
+          policy,
+          traceContext,
+        ),
       ),
     );
     assert.ok(accepted.every((turn) => turn.id === turnId && turn.status === "queued"));
@@ -124,9 +136,15 @@ void describe("assistant persistence and execution fences", () => {
       turnId,
       "Question",
       null,
+      { traceparent: "00-33333333333333333333333333333333-4444444444444444-01" },
     );
     assert.equal(replay.id, turnId);
     assert.deepEqual((await assistant.execution(f.workspaceId, turnId))?.policy, policy);
+    assert.deepEqual(
+      (await assistant.execution(f.workspaceId, turnId))?.traceContext,
+      traceContext,
+    );
+    assert.equal("traceContext" in replay, false);
     assert.equal(
       (await assistant.history(f.principal, f.workspaceId, f.thread.id)).messages.length,
       1,

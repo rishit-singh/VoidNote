@@ -75,7 +75,8 @@ before(async () => {
               export const createUsageRepository = () => {};
               export const withResearchRunDatabase = () => {};
               export const reportDiagnostic = () => {};
-              export const executionTrace = () => {};
+              export const withTraceContext = (_carrier, work) => work();
+              export const executionTrace = (_env, _scope, _name, work) => work();
               export const observeScopedInferenceUsage = () => {};
               export const requestInferenceStreamUsage = () => {};
             `,

@@ -27,6 +27,8 @@ import {
 import type { AssistantOutputScope } from "../../contracts/assistant/output";
 import { conversationSummarySchema } from "../../contracts/conversation-summaries";
 import { WorkspaceError } from "../../contracts/workspace";
+import { createAgentTelemetry } from "../../telemetry/agent";
+import { type TraceCarrier, withTraceContext } from "../../telemetry/context";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { executionTrace } from "../../telemetry/execution";
 import { assistantModelEvidence } from "./evidence";
@@ -169,6 +171,7 @@ type PendingExport =
 
 type ActiveExecution = {
   turnId: string;
+  traceContext?: TraceCarrier | null;
   principalId?: string;
   policy: AssistantPolicy;
   begun: boolean;
@@ -209,6 +212,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   #exporting: Promise<boolean> | null = null;
   #output: AssistantOutput | null = null;
   #refreshedSkillVersion: string | null = null;
+  #telemetry: ReturnType<typeof createAgentTelemetry>;
 
   async createOutputLease(input: AssistantOutputScope & { actorId: string }) {
     return this.#outputTransport().createLease(input);
@@ -334,9 +338,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   async startTurn(input: AssistantTurnInput): Promise<ThinkSubmissionInspection | null> {
     const params = turnInputSchema.parse(input);
 
-    const operation = this.#starting.then(() =>
-      executionTrace(this.env, params, "assistant.start", () => this.#start(params)),
-    );
+    const operation = this.#starting.then(() => this.#start(params));
 
     this.#starting = operation.catch(() => undefined);
 
@@ -350,6 +352,18 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
     this.#assertIdentity(input, execution);
 
+    return withTraceContext(execution.traceContext, () =>
+      executionTrace(this.env, input, "assistant.start", () =>
+        this.#startExecution(input, execution, services),
+      ),
+    );
+  }
+
+  async #startExecution(
+    input: AssistantTurnInput,
+    execution: AssistantExecution,
+    services: AssistantServices,
+  ): Promise<ThinkSubmissionInspection | null> {
     if (this.state.active?.pending) {
       const exportingTurnId = this.state.active.turnId;
 
@@ -406,6 +420,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
         ...this.state,
         active: {
           turnId: input.turnId,
+          traceContext: execution.traceContext ?? null,
           principalId: execution.principal.id,
           policy,
           begun: false,
@@ -451,12 +466,20 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       {
         submissionId: input.turnId,
         idempotencyKey: `assistant:${input.workspaceId}:${input.turnId}`,
-        metadata: { turnId: input.turnId },
+        metadata: { turnId: input.turnId, traceContext: this.#active().traceContext ?? null },
       },
     );
   }
 
   override async beforeTurn(context: TurnContext): Promise<TurnConfig> {
+    return withTraceContext(this.#active().traceContext, () =>
+      executionTrace(this.env, this.#turnInput(), "assistant.prepare", () =>
+        this.#prepareTurn(context),
+      ),
+    );
+  }
+
+  async #prepareTurn(context: TurnContext): Promise<TurnConfig> {
     const input = this.#turnInput();
 
     const active = this.#active();
@@ -598,7 +621,15 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       throw new Error("Assistant model must resolve before budget admission.");
     }
 
+    this.#telemetry = createAgentTelemetry(this.env, {
+      ...input,
+      threadId: execution.thread.id,
+      agentName: "assistant",
+      ...(active.traceContext ? { traceContext: active.traceContext } : {}),
+    });
+
     return {
+      ...(this.#telemetry ? { telemetry: this.#telemetry.options } : {}),
       model: wrapLanguageModel({
         model: context.model,
         middleware: {
@@ -805,8 +836,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     const turnId = this.#active().turnId;
 
     const run = () =>
-      executionTrace(this.env, this.#turnInput(), `assistant.tool.${name}`, () =>
-        this.#runTool(name, input, toolCallId, turnId),
+      withTraceContext(this.#active().traceContext, () =>
+        executionTrace(this.env, this.#turnInput(), `assistant.tool.${name}`, () =>
+          this.#runTool(name, input, toolCallId, turnId),
+        ),
       );
 
     if (!writeTools.has(name)) {
@@ -1155,8 +1188,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return this.#exporting;
     }
 
-    const operation = executionTrace(this.env, params, "assistant.publish", () =>
-      this.#flushPending(params),
+    const telemetry = this.#telemetry;
+
+    const operation = withTraceContext(this.#active().traceContext, () =>
+      executionTrace(this.env, params, "assistant.publish", () => this.#flushPending(params)),
     );
 
     this.#exporting = operation;
@@ -1167,6 +1202,8 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       if (this.#exporting === operation) {
         this.#exporting = null;
       }
+
+      await telemetry?.flush();
     }
   }
 

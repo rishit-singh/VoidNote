@@ -28,6 +28,7 @@ import {
   summaryResearchTargetsSchema,
 } from "../../contracts/analysis/research-targets";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
+import { captureTraceContext } from "../../telemetry/context";
 import { appendApplicationEvent } from "../activity";
 import type { Database } from "../repository";
 import {
@@ -928,6 +929,7 @@ export function createAnalysisRepository(db: Database) {
               generation: run.transcriptGeneration,
             },
             policy: summaryPolicySchema.parse(policy),
+            traceContext: captureTraceContext(),
           })
           .onConflictDoNothing();
         const [job] = await tx

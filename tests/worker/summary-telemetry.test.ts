@@ -19,6 +19,7 @@ before(async () => {
     format: "esm",
     platform: "browser",
     conditions: ["workerd"],
+    external: ["node:*"],
     target: "es2022",
   });
   const output = bundle.outputFiles[0];

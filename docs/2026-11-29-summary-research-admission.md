@@ -207,3 +207,11 @@ This establishes the local seeded-transcript → summary → admitted birth-date
 research → profile → persisted memory → Ask reuse path. It does not establish
 capture/transcription, hosted telemetry, hosted delivery, exhaustive extraction,
 identity-resolution UI, or authoritative settlement of Firecrawl units.
+
+### Staging delivery
+
+Commit `30759eccd8cdbeb3082ba5b3dfc072169f1e0d47` was pushed to PR #18.
+Staging run `46300475918` stopped at lint with Node's 4 GiB heap exhausted;
+migration and deployment did not run. The lint command now explicitly allows a
+6 GiB heap for its seven TypeScript programs, retaining all existing lint rules.
+The corrected command and a new staging run must pass before delivery is claimed.

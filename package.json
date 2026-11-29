@@ -28,7 +28,7 @@
     "test:auth": "node --test tests/auth/*.test.ts",
     "eval:summary": "bun scripts/evaluate-summary.ts",
     "start": "next start",
-    "lint": "bun run types:generate && eslint . --max-warnings=0",
+    "lint": "bun run types:generate && node --max-old-space-size=6144 node_modules/eslint/bin/eslint.js . --max-warnings=0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "typecheck": "bun run types:generate && tsc --noEmit && tsc --project tsconfig.tools.json --noEmit && tsc --project tsconfig.worker.json --noEmit && tsc --project tsconfig.worker-tests.json --noEmit && tsc --project tsconfig.auth-tests.json --noEmit && tsc --project tsconfig.db-tests.json --noEmit && tsc --project tests/e2e/tsconfig.json --noEmit",

@@ -100,7 +100,7 @@ export function createFirecrawlResearchDiscovery(
           },
         }),
         signal,
-        redirect: "error",
+        redirect: "manual",
       });
 
       if (!response.ok) {

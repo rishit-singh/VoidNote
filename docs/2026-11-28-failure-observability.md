@@ -78,3 +78,40 @@ automatic summaries were disabled are not replayed merely by enabling the flag.
 The reported hosted Firecrawl retrieval failures and automatic summary/research
 reliability still require deployed evidence. Browser/layout and CI redesign
 belong to the separate workflow. Production remains unchanged.
+
+### Staging delivery — November 29
+
+- PR: https://github.com/rishit-singh/VoidNote/pull/18
+- Commit: `c11f9bf3ed8158f29d34a1f3ee7ec65c96abf27f`
+- Cloudflare version: `3534b841-2df8-469c-891d-79f0696abf04`
+- CI: https://github.com/rishit-singh/VoidNote/actions/runs/46240301803
+- Formatting, lint, all type projects, Worker tests, isolated database tests,
+  auth tests, staging build/packaging, migrations and deployed health passed.
+- Deployed settings confirm automatic summaries enabled with the selected model.
+- Hosted Logfire credentials are configured as Worker secrets. Existing staging
+  spans are visible in Logfire; the earlier missing local credentials do not
+  establish a hosted export failure.
+- Authenticated browser preflight passed. Live summary/research acceptance is
+  in progress and is separate from the successful deployment.
+
+### First live cases and targeted correction
+
+- Automatic summary: note `34e71ebe-1c23-429d-b48e-f26983dbb816`, transcription
+  `04579027-f7c8-432a-bf0b-3832dd7adb9a`, job
+  `a3a7b6db-0fec-4c84-9bdd-9161664dc883`. Real uploaded speech was transcribed;
+  `transcript.ready` admitted the summary in one completed delivery, without
+  a manual summary request. The saved summary correctly retained Friday's review,
+  Maya's budget task, Alex's Thursday feedback task and the security-review
+  dependency. Citation playback and saved-summary reload passed. Usage settled:
+  3,051 input tokens and 886 output tokens.
+- The first harness citation assertion ran before evidence loading completed.
+  Waiting for the actual citation control and reopening the same saved note
+  passed; no extra inference was submitted.
+- Research `27534956-e5cf-5cc6-a071-23c52ecdfcad` reproduced failed retrieval.
+  Hosted logs identify `TypeError` at the Firecrawl request stage.
+  All three Firecrawl request paths used `redirect: "error"`, which
+  [Workers explicitly does not support](https://developers.cloudflare.com/workers/runtime-apis/request/).
+  The corrected requests use `manual`; existing non-success checks reject
+  redirects rather than forwarding credentials. A real workerd regression test
+  covers outbound success and redirect rejection, unlike the earlier mocked
+  fetch tests.

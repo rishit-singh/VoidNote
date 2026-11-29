@@ -35,7 +35,7 @@ void test("scrape returns a full-page Markdown snapshot and requests fresh Markd
     (request, init) => {
       assert.equal(request, "https://api.firecrawl.dev/v2/scrape");
       assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-key");
-      assert.equal(init?.redirect, "error");
+      assert.equal(init?.redirect, "manual");
       const requestBody = init?.body;
       assert.equal(typeof requestBody, "string");
       assert.deepEqual(JSON.parse(requestBody as string), {

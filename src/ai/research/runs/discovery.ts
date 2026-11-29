@@ -121,7 +121,7 @@ export async function searchResearchCandidates(input: {
         authorization: `Bearer ${input.apiKey}`,
         "content-type": "application/json",
       },
-      redirect: "error",
+      redirect: "manual",
       signal: input.signal,
       body: JSON.stringify({
         query: input.query.slice(0, 500),

@@ -30,6 +30,8 @@ function parseArguments(args: string[]) {
       user: { type: "string" },
       preflight: { type: "boolean", default: false },
       "inspect-run": { type: "string" },
+      "summary-audio": { type: "string" },
+      "summary-note": { type: "string" },
     },
     strict: true,
   });
@@ -56,6 +58,8 @@ function parseArguments(args: string[]) {
     userId: userIdSchema.parse(values.user),
     preflight: values.preflight,
     inspectRun: values["inspect-run"] ? z.uuid().parse(values["inspect-run"]) : undefined,
+    summaryAudio: values["summary-audio"],
+    summaryNote: values["summary-note"] ? z.uuid().parse(values["summary-note"]) : undefined,
   };
 }
 
@@ -71,7 +75,9 @@ async function sessionFor(page: Page) {
 }
 
 async function main() {
-  const { baseUrl, userId, preflight, inspectRun } = parseArguments(process.argv.slice(2));
+  const { baseUrl, userId, preflight, inspectRun, summaryAudio, summaryNote } = parseArguments(
+    process.argv.slice(2),
+  );
   const supabaseUrl = requiredEnvironment("STAGING_SUPABASE_URL");
   const serviceRoleKey = requiredEnvironment("STAGING_SUPABASE_SERVICE_ROLE_KEY");
   const publishableKey = requiredEnvironment("STAGING_SUPABASE_PUBLISHABLE_KEY");
@@ -182,15 +188,74 @@ async function main() {
       return;
     }
 
-    await page.getByRole("button", { name: "New note" }).click();
-    await page.waitForURL((url) => /^\/notes\/[0-9a-f-]{36}$/.test(url.pathname), {
-      timeout: 15_000,
-    });
+    if (summaryNote) {
+      await page.goto(`${baseUrl}/notes/${summaryNote}`);
+    } else {
+      await page.getByRole("button", { name: "New note" }).click();
+      await page.waitForURL((url) => /^\/notes\/[0-9a-f-]{36}$/.test(url.pathname), {
+        timeout: 15_000,
+      });
+    }
     const noteId = z.uuid().parse(new URL(page.url()).pathname.split("/").at(-1));
-    console.log(JSON.stringify({ checkpoint: "staging-note-created", noteId }));
+    console.log(
+      JSON.stringify({
+        checkpoint: summaryNote ? "saved-note-opened" : "staging-note-created",
+        noteId,
+      }),
+    );
     const title = page.getByLabel("Title", { exact: true });
-    await title.fill(`Staging research acceptance ${new Date().toISOString()}`);
+    if (!summaryNote) {
+      await title.fill(
+        `Staging ${summaryAudio ? "summary" : "research"} acceptance ${new Date().toISOString()}`,
+      );
+    }
     await title.waitFor({ state: "visible" });
+    if (summaryAudio) {
+      await page.getByLabel("Upload audio", { exact: true }).setInputFiles(summaryAudio);
+      const transcript = page.getByRole("region", { name: "Transcript", exact: true });
+      await transcript
+        .getByText(/launch review/i)
+        .first()
+        .waitFor({ timeout: 10 * 60_000 });
+      console.log(JSON.stringify({ checkpoint: "real-transcript-ready", noteId }));
+    }
+    if (summaryAudio || summaryNote) {
+      await page.getByRole("tab", { name: "Summary", exact: true }).click();
+      const summary = page.getByRole("tabpanel");
+      await summary.getByRole("heading", { name: "At a glance", exact: true }).waitFor({
+        timeout: 10 * 60_000,
+      });
+      const text = await summary.innerText();
+      assert.match(text, /Friday/i);
+      assert.match(text, /(?:budget|financial)/i);
+      const citations = summary.getByRole("button", { name: /^Play source:/ });
+      await citations.first().waitFor({ timeout: 30_000 });
+      assert.ok((await citations.count()) > 0, "Automatic summary must expose source citations.");
+      await citations.first().click();
+      const audio = page.getByTestId("persistent-audio");
+      await audio.waitFor({ state: "attached" });
+      assert.match((await audio.getAttribute("src")) ?? "", /\/recordings\/[^/]+\/audio/);
+      await page.reload();
+      await page.getByRole("tab", { name: "Summary", exact: true }).click();
+      await summary.getByRole("heading", { name: "At a glance", exact: true }).waitFor();
+      assert.equal(
+        await summary.innerText(),
+        text,
+        "Saved automatic summary changed after reload.",
+      );
+      assert.deepEqual(pageErrors, []);
+      console.log(
+        JSON.stringify({
+          result: "automatic-summary-browser-checks-passed",
+          noteId,
+          summaryText: text,
+          manualSummaryRequests: 0,
+          remaining:
+            "Verify durable event/job lineage, usage, notifications and telemetry separately.",
+        }),
+      );
+      return;
+    }
     await page.getByRole("button", { name: "Ask", exact: true }).waitFor({
       state: "visible",
       timeout: 30_000,

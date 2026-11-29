@@ -1,5 +1,12 @@
 # Guidance changes
 
+## 2026-11-29 — Provider request construction in the target runtime
+
+- Hosted Firecrawl retrieval failed before network I/O because Workers rejects
+  `redirect: "error"`, while mocked fetch tests accepted it. Provider transport
+  checks should exercise request construction in the target runtime, retaining
+  a controlled outbound service for deterministic assertions.
+
 ## 2026-11-28 — Explicit failure ownership and safe reporting
 
 - Reconciled failure handling: unexpected errors propagate or reach an identified

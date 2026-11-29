@@ -264,7 +264,9 @@ export async function scrape(input: FirecrawlScrapeInput): Promise<FirecrawlScra
         timeout: input.timeoutMs,
       }),
       signal,
-      redirect: "error",
+      // Workers rejects redirect:"error" before sending. Manual keeps credentials
+      // on this endpoint; the non-success response check below rejects redirects.
+      redirect: "manual",
     });
   } catch (error) {
     reportDiagnostic({

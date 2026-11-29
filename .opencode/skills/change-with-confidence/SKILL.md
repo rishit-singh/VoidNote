@@ -125,6 +125,9 @@ Use the relevant checks, rather than mechanically adding state machinery everywh
 - Run the appropriate existing focused checks first. Add regression coverage when
   it proves a meaningful failure mode or contract; do not mirror implementation or
   create tests merely for reversible low-impact edits.
+- For provider transport changes, exercise request construction in the target
+  runtime. Replacing global fetch can hide unsupported request options; use a
+  controlled outbound service when verifying runtime compatibility and redirects.
 - Prioritize applicable races: stale read after mutation, late hydration, lost
   response after commit, exact retry, concurrent edit/Undo, infinite-query invalidation,
   pagination seams, account switching and interrupted upload/replay.

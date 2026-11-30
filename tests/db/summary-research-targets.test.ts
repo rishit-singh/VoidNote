@@ -164,6 +164,43 @@ void test("v10 retains supported targets, severs a wrong identity, and never nar
   );
 });
 
+void test("v10 requires a complete name within an exact cited occurrence in the pinned passage", () => {
+  const snapshot = structuredClone(context);
+  const source = snapshot.passages[0]!;
+  const ada = snapshot.people.find((person) => person.displayName === "Ada")!;
+  source.assignment = { kind: "person", personId: ada.personId };
+  const support = [{ evidenceId: source.evidenceId, quote: "Discussion continued." }];
+  for (const [text, quote, anchored] of [
+    ["Adam spoke.", "Ada", false],
+    ["𐐀Ada spoke.", "Ada spoke", false],
+    ["Ada spoke earlier. They thanked Adam.", "thanked Ada", false],
+    ["Ada\u0301 spoke. BrynAda spoke.", "Ada", false],
+    ["Adam spoke. Later Ada spoke.", "Ada", true],
+    ["BrynAda spoke. Ada spoke again.", "Ada spoke", true],
+  ] as const) {
+    source.text = `Discussion continued. ${text}`;
+    const person = {
+      ...manifest.people[0]!,
+      name: "Ada",
+      personId: ada.personId,
+      citations: [{ evidenceId: source.evidenceId, quote }],
+    };
+    const researchTargets = {
+      ...manifest,
+      people: [person],
+      claims: [{ ...manifest.claims[0]!, citations: support }],
+    };
+    const input = { ...draft, claims: [{ ...draft.claims[0]!, support }], researchTargets };
+    const current = interpretSummaryPublication("summary-v10", input, snapshot, 128_000);
+    assert.deepEqual(current.researchTargets?.people, anchored ? [person] : []);
+    assert.deepEqual(current.researchTargets?.claims, anchored ? researchTargets.claims : []);
+    assert.equal(current.researchTargets?.coverage, anchored ? "complete" : "incomplete");
+    const historical = interpretSummaryPublication("summary-v9", input, snapshot, 128_000);
+    assert.deepEqual(historical.researchTargets, researchTargets);
+    assert.deepEqual(current.analysis, historical.analysis);
+  }
+});
+
 void test("v10's optional field does not weaken any core evidence, references, schema, or byte limits", () => {
   const current = { ...draft, researchTargets: "not an inventory" };
   assert.deepEqual(summaryModelOutputSchema("summary-v10").parse(current), current);

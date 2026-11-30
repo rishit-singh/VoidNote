@@ -163,19 +163,39 @@ export function projectSummaryResearchTargets(
   return targets;
 }
 
-export function containsDisplayName(quote: string, name: string): boolean {
-  if (!name.trim()) {
+export function containsDisplayName(text: string, name: string, quote = text): boolean {
+  if (!name.trim() || name.length > quote.length) {
     return false;
   }
 
-  let offset = quote.indexOf(name);
+  let quoteStart = text.indexOf(quote);
+  if (quoteStart === -1) {
+    return false;
+  }
+
+  let offset = text.indexOf(name, quoteStart);
 
   while (offset !== -1) {
+    const end = offset + name.length;
+    if (end > quoteStart + quote.length) {
+      // Seek the next exact quotation that could contain this occurrence.
+      // Both cursors advance, even for repeated or overlapping quotations.
+      quoteStart = text.indexOf(quote, end - quote.length);
+      if (quoteStart === -1) {
+        return false;
+      }
+
+      if (offset < quoteStart) {
+        offset = text.indexOf(name, quoteStart);
+      }
+
+      continue;
+    }
+
     // Two UTF-16 units contain the adjacent code point, including a surrogate
     // pair. Anchor the tests so only the immediate neighbor affects the match.
-    const end = offset + name.length;
-    const before = quote.slice(Math.max(0, offset - 2), offset);
-    const after = quote.slice(end, end + 2);
+    const before = text.slice(Math.max(0, offset - 2), offset);
+    const after = text.slice(end, end + 2);
 
     // Literal, case-sensitive name boundaries only: Ada must not match Adam.
     // This is not a test of assignment, reference resolution or entailment.
@@ -183,7 +203,7 @@ export function containsDisplayName(quote: string, name: string): boolean {
       return true;
     }
 
-    offset = quote.indexOf(name, offset + 1);
+    offset = text.indexOf(name, offset + 1);
   }
 
   return false;

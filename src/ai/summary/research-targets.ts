@@ -103,7 +103,9 @@ export function collectSummaryResearchTargets(
 
     if (
       !hasExactEvidence(person.citations) ||
-      !person.citations.some((citation) => containsDisplayName(citation.quote, person.name))
+      !person.citations.some((citation) =>
+        containsDisplayName(passages.get(citation.evidenceId)!, person.name, citation.quote),
+      )
     ) {
       reasons.add("People without an exact cited name in the snapshot were omitted.");
       continue;

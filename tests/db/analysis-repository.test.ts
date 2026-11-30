@@ -461,7 +461,10 @@ void describe("summary job repository", () => {
     const job = await f.request();
     queryCount = 0;
     const context = await repo.prepareContext(f.workspaceId, job.id);
-    assert.ok(queryCount <= 11, `snapshot used ${queryCount} queries`);
+    assert.ok(
+      queryCount <= 12,
+      `snapshot including workspace name discovery used ${queryCount} queries`,
+    );
     assert.deepEqual(context.people, [
       {
         personId: person.id,
@@ -483,6 +486,213 @@ void describe("summary job repository", () => {
       ["SPEAKER_00", "SPEAKER_01"],
     );
     assert.ok(context.passages.every((passage) => passage.attributionRevision > 0));
+  });
+
+  void it("pins only unique literal workspace mentions on v10 without assigning raw speakers", async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const mention = "Renée Park";
+    const text = `${mention} wrote it. Alex Li spoke with Adam and Al Stonehouse.`;
+    await sql`update transcript_utterances set text=${text}
+      where workspace_id=${f.workspaceId} and id=${f.utterances[0]!.id}`;
+    const [renee] = await db
+      .insert(schema.people)
+      .values(
+        [mention, "Alex Li", "aLEX   li", "Ada", "Al Stone", "Parked"].map((displayName) => ({
+          workspaceId: f.workspaceId,
+          id: randomUUID(),
+          revision: 3,
+          displayName,
+        })),
+      )
+      .returning();
+    await db.insert(schema.people).values([
+      { workspaceId: other.workspaceId, id: randomUUID(), revision: 1, displayName: mention },
+      {
+        workspaceId: f.workspaceId,
+        id: randomUUID(),
+        revision: 1,
+        displayName: mention,
+        deletedAt: new Date(),
+      },
+    ]);
+    const legacy = await f.request(randomUUID(), { ...policy, promptVersion: "summary-v9" });
+    const legacyContext = await repo.prepareContext(f.workspaceId, legacy.id);
+    assert.deepEqual(legacyContext.people, []);
+    await repo.pinContext(f.workspaceId, legacy.id, referenceFor(legacyContext));
+    const preparedJob = await prepared(f);
+    assert.deepEqual(preparedJob.context.people, [
+      { personId: renee!.id, revision: 3, displayName: mention, authoredDescription: "" },
+    ]);
+    assert.ok(preparedJob.context.passages.every((p) => p.assignment.kind === "unassigned"));
+    const newProfile = {
+      workspaceId: f.workspaceId,
+      id: randomUUID(),
+      revision: 1,
+      displayName: "Adam",
+    };
+    await db.insert(schema.people).values(newProfile);
+    assert.deepEqual(
+      await repo.pinContext(f.workspaceId, preparedJob.job.id, preparedJob.reference),
+      preparedJob.reference,
+    );
+    const pending = await prepared(f);
+    const summary = await repo.publish(
+      f.workspaceId,
+      preparedJob.job.id,
+      preparedJob.reference,
+      preparedJob.analysis,
+      {
+        version: "summary-research-v1",
+        coverage: "complete",
+        gaps: [],
+        people: [
+          {
+            key: "p1",
+            personId: renee!.id,
+            name: mention,
+            citations: [{ evidenceId: f.utterances[0]!.id, quote: mention }],
+          },
+        ],
+        claims: [
+          {
+            key: "r1",
+            statement: `${mention} wrote it.`,
+            personKeys: ["p1"],
+            citations: [{ evidenceId: f.utterances[0]!.id, quote: `${mention} wrote it.` }],
+          },
+        ],
+      },
+    );
+    assert.ok(summary);
+    const current = () =>
+      db.transaction((tx) =>
+        isSummaryResearchSourceCurrent(tx, f.principal, f.workspaceId, {
+          summaryId: summary.id,
+          snapshotId: preparedJob.job.id,
+          targetKeys: ["r1"],
+        }),
+      );
+    assert.equal(await current(), true);
+    await workspaceRepo.savePerson(f.principal, f.workspaceId, {
+      commandId: randomUUID(),
+      id: renee!.id,
+      expectedRevision: 3,
+      content: { displayName: mention, description: "Edited after the snapshot." },
+    });
+    assert.equal(await current(), false);
+    assert.equal(
+      await repo.publish(f.workspaceId, pending.job.id, pending.reference, pending.analysis),
+      null,
+    );
+    assert.equal(
+      (await repo.result(f.principal, f.workspaceId, preparedJob.job.id)).freshness,
+      "stale",
+    );
+  });
+
+  void it("keeps mandatory attribution and affordable mentions under optional byte pressure", async () => {
+    const f = await fixture();
+    const speaker = await assigned(f);
+    const text = "Ada quotes Vera Wang and Bea Jones.";
+    await corrections.command(f.principal, f.workspaceId, f.noteId, f.runId, {
+      kind: "edit",
+      commandId: randomUUID(),
+      utteranceId: f.utterances[0]!.id,
+      expectedRevision: 1,
+      text,
+      startSeconds: 0,
+      endSeconds: 5,
+    });
+    const affordableId = randomUUID();
+    await db.insert(schema.people).values([
+      { workspaceId: f.workspaceId, id: randomUUID(), revision: 1, displayName: "ADA" },
+      {
+        workspaceId: f.workspaceId,
+        id: randomUUID(),
+        revision: 1,
+        displayName: "Vera Wang",
+        description: '"'.repeat(2000),
+      },
+      {
+        workspaceId: f.workspaceId,
+        id: affordableId,
+        revision: 2,
+        displayName: "Bea Jones",
+        description: "Editor",
+      },
+    ]);
+    const job = await f.request(randomUUID(), { ...policy, maxContextBytes: 3000 });
+    const context = await repo.prepareContext(f.workspaceId, job.id);
+    assert.deepEqual(
+      context.people.map((p) => p.personId),
+      [speaker.id, affordableId].sort(),
+    );
+    assert.equal(context.people.find((p) => p.personId === speaker.id)?.mentionAmbiguous, true);
+    assert.ok(
+      context.passages.every(
+        (p) => p.assignment.kind === "person" && p.assignment.personId === speaker.id,
+      ),
+    );
+    assert.ok(Buffer.byteLength(JSON.stringify(context)) <= 3000);
+    await repo.pinContext(f.workspaceId, job.id, referenceFor(context));
+  });
+
+  void it("keeps a complete transcript and a deterministic bounded set of optional mentions", async () => {
+    const f = await fixture();
+    const rows = Array.from({ length: 103 }, (_, index) => ({
+      workspaceId: f.workspaceId,
+      id: randomUUID(),
+      revision: 1,
+      displayName: `Person ${String(index).padStart(3, "0")}`,
+    }));
+    await db.insert(schema.people).values(rows);
+    const text = rows.map((row) => row.displayName).join(", ");
+    await sql`update transcript_utterances set text=${text}
+      where workspace_id=${f.workspaceId} and id=${f.utterances[0]!.id}`;
+    const { context } = await prepared(f);
+    assert.deepEqual(
+      context.people.map((profile) => profile.personId),
+      rows.map((row) => row.id).sort().slice(0, 100),
+    );
+    assert.equal(context.passages[0]!.text, text);
+    assert.deepEqual(context.passages[0]!.assignment, { kind: "unassigned" });
+  });
+
+  void it("omits a mention whose profile changes while acquiring the snapshot locks", async () => {
+    const f = await fixture();
+    const id = randomUUID();
+    await db.insert(schema.people).values({ workspaceId: f.workspaceId, id, revision: 1, displayName: "Friday" });
+    const job = await f.request();
+    const readerSql = postgres(url, { max: 1, prepare: false, connect_timeout: 5 });
+    const reader = createAnalysisRepository(drizzle(readerSql, { schema }));
+    const updated = Promise.withResolvers<number>();
+    const release = Promise.withResolvers<void>();
+    const writer = sql.begin(async (connection) => {
+      const [backend] = await connection<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      await connection`update people set display_name='Sunday', revision=2 where workspace_id=${f.workspaceId} and id=${id}`;
+      updated.resolve(backend!.pid);
+      await release.promise;
+    }).catch((error: unknown) => {
+      updated.reject(error);
+      throw error;
+    });
+    let read: Promise<SummaryContext> | undefined;
+    try {
+      const writerPid = await updated.promise;
+      const [backend] = await readerSql<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      read = reader.prepareContext(f.workspaceId, job.id);
+      await waitForDatabaseBlock(backend!.pid, writerPid);
+      release.resolve();
+      const context = await read;
+      assert.deepEqual(context.people, []);
+      assert.equal(context.passages[0]!.text, f.utterances[0]!.text);
+      await repo.pinContext(f.workspaceId, job.id, referenceFor(context));
+    } finally {
+      release.resolve();
+      await Promise.allSettled([writer, read]);
+      await readerSql.end({ timeout: 5 });
+    }
   });
 
   void it("pins exact context identity and rejects changed checksums, object keys, and profile omissions", async () => {
@@ -849,7 +1059,7 @@ void describe("summary job repository", () => {
       code("conflict"),
     );
     assert.ok(
-      queryCount <= 10,
+      queryCount <= 11,
       "oversize descriptions should fail after metadata-only profile read",
     );
   });

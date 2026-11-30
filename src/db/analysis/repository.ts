@@ -9,6 +9,7 @@ import {
   summaryContextSchema,
 } from "../../ai/context";
 import { type SummaryPolicy, summaryPolicySchema } from "../../ai/runtime";
+import { containsDisplayName } from "../../ai/summary/draft";
 import {
   type AnalysisJob,
   analysisJobSchema,
@@ -343,22 +344,46 @@ async function terminal(
   return updated!;
 }
 
-async function lockProfiles(tx: Transaction, workspaceId: string, personIds: string[]) {
-  if (!personIds.length) {
-    return [];
-  }
+const maxSnapshotProfiles = 100;
 
-  return tx
-    .select({
-      personId: people.id,
-      revision: people.revision,
-      deletedAt: people.deletedAt,
-      bytes: sql<number>`octet_length(${people.displayName}) + octet_length(${people.description})`,
-    })
-    .from(people)
-    .where(and(eq(people.workspaceId, workspaceId), inArray(people.id, personIds)))
-    .orderBy(asc(people.id))
-    .for("share");
+/** Count all live namesakes before the candidate limit. A literal substring is
+ * only a SQL prefilter: the full name must occur within one passage at Unicode
+ * word boundaries before its profile can enter the snapshot. */
+async function transcriptProfileCandidates(
+  tx: Transaction,
+  workspaceId: string,
+  assignedIds: string[],
+  passages: EvidencePassage[],
+) {
+  const transcript = passages.map((passage) => passage.text).join("\n");
+  const assigned = inArray(people.id, assignedIds);
+  const candidates = await tx.execute<{
+    id: string;
+    revision: number;
+    name: string;
+    ambiguous: boolean;
+    assigned: boolean;
+  }>(sql`
+    with names as (
+      select ${people.id} as id, ${people.revision} as revision, ${people.displayName} as name,
+        ${assigned} as assigned,
+        count(*) over (partition by lower(normalize(btrim(regexp_replace(
+          ${people.displayName}, '[[:space:]]+', ' ', 'g'
+        )), NFC))) > 1 as ambiguous,
+        octet_length(${people.description}) as description_bytes
+      from ${people}
+      where ${people.workspaceId} = ${workspaceId} and ${people.deletedAt} is null
+    )
+    select id, revision, name, ambiguous, assigned from names
+    where assigned or (not ambiguous and name <> '' and strpos(${transcript}, name) > 0)
+    order by assigned desc, description_bytes, id
+    limit ${maxSnapshotProfiles + assignedIds.length}
+  `);
+
+  return candidates.filter(
+    (row) =>
+      row.assigned || passages.some((passage) => containsDisplayName(passage.text, row.name)),
+  );
 }
 
 async function referenceCurrent(tx: Transaction, locked: LockedJob, reference: ContextReference) {
@@ -371,11 +396,24 @@ async function referenceCurrent(tx: Transaction, locked: LockedJob, reference: C
     return false;
   }
 
-  const rows = await lockProfiles(
-    tx,
-    locked.job.workspaceId,
-    reference.profiles.map((profile) => profile.personId),
-  );
+  if (!reference.profiles.length) {
+    return true;
+  }
+
+  const rows = await tx
+    .select({ personId: people.id, revision: people.revision, deletedAt: people.deletedAt })
+    .from(people)
+    .where(
+      and(
+        eq(people.workspaceId, locked.job.workspaceId),
+        inArray(
+          people.id,
+          reference.profiles.map((profile) => profile.personId),
+        ),
+      ),
+    )
+    .orderBy(asc(people.id))
+    .for("share");
 
   return rows.every((row) => row.deletedAt === null) && sameProfiles(rows, reference.profiles);
 }
@@ -498,43 +536,17 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
     );
   }
 
-  const personIds = [
+  const assignedIds = [
     ...new Set(
       passages.flatMap((passage) =>
         passage.assignment.kind === "person" ? [passage.assignment.personId] : [],
       ),
     ),
   ];
-  if (personIds.length > 100) {
+  if (assignedIds.length > maxSnapshotProfiles) {
     throw new WorkspaceError("conflict", "Transcript exceeds the complete-context profile budget.");
   }
 
-  // Lock only metadata and byte lengths first, so authored descriptions are not
-  // transferred until their combined size is known to fit the pinned budget.
-  const profileMetadata = await lockProfiles(tx, job.workspaceId, personIds);
-  if (profileMetadata.length !== personIds.length || profileMetadata.some((row) => row.deletedAt)) {
-    throw new WorkspaceError("conflict", "A referenced person is unavailable.");
-  }
-
-  if (
-    profileMetadata.reduce((bytes, profile) => bytes + profile.bytes, size.bytes) >
-    policy.maxContextBytes
-  ) {
-    throw new WorkspaceError("conflict", "Profiles exceed the complete-context byte budget.");
-  }
-
-  const profileRows = personIds.length
-    ? await tx
-        .select({
-          personId: people.id,
-          revision: people.revision,
-          displayName: people.displayName,
-          authoredDescription: people.description,
-        })
-        .from(people)
-        .where(and(eq(people.workspaceId, job.workspaceId), inArray(people.id, personIds)))
-        .orderBy(asc(people.id))
-    : [];
   const context = summaryContextSchema.parse({
     schemaVersion: 1,
     snapshotId: job.id,
@@ -543,21 +555,99 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
     noteRevision: note.revision,
     title: note.title,
     passages,
-    people: profileRows.map(({ personId, revision, displayName, authoredDescription }) => ({
-      personId,
-      revision,
-      displayName,
-      authoredDescription,
-    })),
+    people: [],
     agenda: null,
     relatedConversations: [],
     coverage: { complete: true, passageCount: passages.length },
   });
-  if (new TextEncoder().encode(JSON.stringify(context)).byteLength > policy.maxContextBytes) {
+  const encoder = new TextEncoder();
+  let contextBytes = encoder.encode(JSON.stringify(context)).byteLength;
+  if (contextBytes > policy.maxContextBytes) {
     throw new WorkspaceError("conflict", "Transcript exceeds the complete-context byte budget.");
   }
 
-  return context;
+  const candidates =
+    policy.promptVersion === "summary-v10"
+      ? await transcriptProfileCandidates(tx, job.workspaceId, assignedIds, passages)
+      : [];
+  const mentions = new Map(candidates.map((candidate) => [candidate.id, candidate]));
+  const candidateIds = [...new Set([...assignedIds, ...mentions.keys()])];
+  if (!candidateIds.length) {
+    return context;
+  }
+
+  // Lock all selected rows together in ID order. Size escaped descriptions
+  // server-side; only transfer the ones known to fit the actual JSON budget.
+  const metadata = await tx
+    .select({
+      personId: people.id,
+      revision: people.revision,
+      displayName: people.displayName,
+      deletedAt: people.deletedAt,
+      descriptionBytes: sql<number>`octet_length(to_json(${people.description})::text) - 2`,
+    })
+    .from(people)
+    .where(and(eq(people.workspaceId, job.workspaceId), inArray(people.id, candidateIds)))
+    .orderBy(asc(people.id))
+    .for("share");
+  const assigned = new Set(assignedIds);
+  // Discovery sees one READ COMMITTED statement snapshot. Reuse that decision
+  // only for the same live row revision under lock; an optional edit or delete
+  // needn't invalidate independent transcript evidence. Required rows cannot drop.
+  const available = metadata.filter(
+    (row) =>
+      !row.deletedAt &&
+      (policy.promptVersion !== "summary-v10" ||
+        mentions.get(row.personId)?.revision === row.revision),
+  );
+  if (available.filter((row) => assigned.has(row.personId)).length !== assigned.size) {
+    throw new WorkspaceError("conflict", "A referenced person changed or is unavailable.");
+  }
+
+  const profiles = available.map(({ personId, displayName, revision, descriptionBytes }) => {
+    const profile = {
+      personId,
+      revision,
+      displayName,
+      ...(mentions.get(personId)?.ambiguous ? { mentionAmbiguous: true as const } : {}),
+      authoredDescription: "",
+    };
+    return {
+      profile,
+      required: assigned.has(personId),
+      bytes: encoder.encode(JSON.stringify(profile)).byteLength + descriptionBytes,
+    };
+  });
+  // Mandatory assignments first, then fit as many optional mentions as possible.
+  // Stable sort preserves the locked ID order on ties.
+  profiles.sort((a, b) => Number(b.required) - Number(a.required) || a.bytes - b.bytes);
+  for (const { profile, required, bytes } of profiles) {
+    const nextBytes = contextBytes + bytes + Number(context.people.length > 0);
+    if (nextBytes > policy.maxContextBytes || context.people.length === maxSnapshotProfiles) {
+      if (required) {
+        throw new WorkspaceError("conflict", "Profiles exceed the complete-context byte budget.");
+      }
+      break;
+    }
+    context.people.push(profile);
+    contextBytes = nextBytes;
+  }
+
+  if (context.people.length) {
+    const selected = new Map(context.people.map((profile) => [profile.personId, profile]));
+    const descriptions = await tx
+      .select({ personId: people.id, description: people.description })
+      .from(people)
+      .where(and(eq(people.workspaceId, job.workspaceId), inArray(people.id, [...selected.keys()])))
+      .orderBy(asc(people.id));
+    context.people = descriptions.map(({ personId, description }) => ({
+      ...selected.get(personId)!,
+      authoredDescription: description,
+    }));
+  }
+
+  // Preserve the schema validation and canonical field order of historical snapshots.
+  return summaryContextSchema.parse(context);
 }
 
 /** Use inside the caller's publication/admission transaction to retain the source fence. */
@@ -1170,6 +1260,18 @@ export function createAnalysisRepository(db: Database) {
         requireAvailable(locked);
         if (locked.job.context && !sameReference(locked.job.context, reference)) {
           throw new WorkspaceError("conflict", "Analysis context is already pinned.");
+        }
+
+        if (locked.job.context && locked.job.policy.promptVersion === "summary-v10") {
+          // A replay checks the original pin. People subsequently added to the
+          // workspace cannot change the membership of an immutable snapshot.
+          if (!active(locked.job) || !(await referenceCurrent(tx, locked, reference))) {
+            throw new WorkspaceError(
+              "conflict",
+              "The pinned analysis context is no longer current.",
+            );
+          }
+          return locked.job.context;
         }
 
         const context = await contextFor(tx, locked);

@@ -42,6 +42,18 @@ function investigationFailure(status: {
   };
 }
 
+function isMissingWorkflow(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    [
+      "instance.not_found",
+      "(instance.not_found) Instance does not exist",
+      "workflows.api.error.instance.not_found",
+      "workflows.api.error.instance.not_found [10400]",
+    ].includes(error.message)
+  );
+}
+
 async function terminateWorkflowIfPresent(binding: Binding, runId: string) {
   try {
     const instance = await binding.get(runId);
@@ -53,7 +65,7 @@ async function terminateWorkflowIfPresent(binding: Binding, runId: string) {
     }
   } catch (error) {
     // Bindings can defer instance lookup until status/termination.
-    if (error instanceof Error && error.message === "instance.not_found") {
+    if (isMissingWorkflow(error)) {
       return;
     }
 
@@ -100,68 +112,48 @@ export async function dispatchResearchRun(
       return;
     }
 
-    const status = await (async () => {
+    if (enabled && work.status === "queued") {
       try {
-        const instance = await binding.get(key.runId);
+        if (!env.RESEARCH_WORKFLOW_AGENT) {
+          throw new Error("Research investigation Agent binding is unavailable.");
+        }
 
-        return await instance.status();
+        const { getAgentByName } = await import("agents");
+
+        const agent = await getAgentByName(env.RESEARCH_WORKFLOW_AGENT, researchAgentName(key));
+
+        await agent.startResearch(key);
       } catch (error) {
-        if (
-          enabled &&
-          work.status === "queued" &&
-          error instanceof Error &&
-          error.message === "instance.not_found"
-        ) {
-          if (!env.RESEARCH_WORKFLOW_AGENT) {
-            throw new Error("Research investigation Agent binding is unavailable.");
-          }
-
-          const { getAgentByName } = await import("agents");
-
-          const agent = await getAgentByName(env.RESEARCH_WORKFLOW_AGENT, researchAgentName(key));
-
-          try {
-            await agent.startResearch(key);
-          } catch (startError) {
-            // Inspect the same ID after a lost create acknowledgement.
-            reportDiagnostic({
-              operation: "research_run.dispatch",
-              outcome: "deferred",
-              error: startError,
-              scope: { workspaceId: key.workspaceId, runId: key.runId },
-              details: { stage: "start_reconcile" },
-            });
-          }
-
-          const instance = await binding.get(key.runId);
-
-          return await instance.status();
-        }
-
-        // Queued work may never have started before admission was disabled.
-        // Missing running instances and unexpected lookup errors require recovery.
-        if (
-          !enabled &&
-          work.status === "queued" &&
-          error instanceof Error &&
-          error.message === "instance.not_found"
-        ) {
-          reportDiagnostic({
-            operation: "research_run.dispatch",
-            outcome: "skipped",
-            scope: { workspaceId: key.workspaceId, runId: key.runId },
-            details: { stage: "workflow_reconcile", reason: "not_started_disabled" },
-          });
-
-          return null;
-        }
-
-        throw error;
+        // A previous dispatch may have started this Workflow even if the Agent is unavailable.
+        reportDiagnostic({
+          operation: "research_run.dispatch",
+          outcome: "deferred",
+          error,
+          scope: { workspaceId: key.workspaceId, runId: key.runId },
+          details: { stage: "start_reconcile" },
+        });
       }
-    })();
+    }
 
-    if (!status) {
-      return;
+    let status;
+
+    try {
+      const instance = await binding.get(key.runId);
+
+      status = await instance.status();
+    } catch (error) {
+      if (!enabled && work.status === "queued" && isMissingWorkflow(error)) {
+        reportDiagnostic({
+          operation: "research_run.dispatch",
+          outcome: "skipped",
+          scope: { workspaceId: key.workspaceId, runId: key.runId },
+          details: { stage: "workflow_reconcile", reason: "not_started_disabled" },
+        });
+
+        return;
+      }
+
+      throw error;
     }
 
     if (["errored", "terminated"].includes(status.status)) {

@@ -58,6 +58,12 @@ export class ResearchWorkflowAgent extends NativeAgent {
       return key.runId;
     }
 
+    // runWorkflow records the stable ID after create succeeds. Repeated dispatch
+    // can then inspect the same instance without issuing another create.
+    if (this.getWorkflow(key.runId)) {
+      return key.runId;
+    }
+
     if (await this.ctx.storage.get<boolean>(cancellationFenceKey)) {
       return key.runId;
     }

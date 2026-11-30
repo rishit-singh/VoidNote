@@ -516,6 +516,7 @@ void test(
     const worker = startWorker(t);
 
     assert.deepEqual(await worker.dispatch("/start"), { workflowId: runId });
+    assert.deepEqual(await worker.dispatch("/start"), { workflowId: runId });
 
     const result = await worker.settled();
 

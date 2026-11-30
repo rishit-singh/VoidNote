@@ -66,6 +66,7 @@ before(async () => {
             contents: `
               export class ResearchWorkflowAgent {
                 constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+                getWorkflow() { return undefined; }
                 runWorkflow() { return this.env.runWorkflow(); }
                 listSubmissions() { return this.env.listSubmissions(); }
                 cancelSubmission(id) { return this.env.cancelSubmission(id); }

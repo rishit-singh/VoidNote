@@ -1,3 +1,5 @@
+import { getAgentByName } from "agents";
+
 import type {
   ResearchAgentRunKey,
   ResearchAgentServices,
@@ -174,7 +176,7 @@ export default {
   async fetch(request: Request, env: Cloudflare.Env) {
     const url = new URL(request.url);
     const namespace = env.RESEARCH_WORKFLOW_AGENT as DurableObjectNamespace<ResearchWorkflowAgent>;
-    const agent = namespace.get(namespace.idFromName(researchAgentName(fixtureKey)));
+    const agent = await getAgentByName(namespace, researchAgentName(fixtureKey));
 
     try {
       if (url.pathname === "/start") {

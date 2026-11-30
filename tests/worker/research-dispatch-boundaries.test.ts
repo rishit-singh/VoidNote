@@ -22,6 +22,8 @@ type Harness = {
     cancellations: number;
     acknowledgements: number;
     executionVersion: string;
+    startError: Error | null;
+    initializationError: Error | null;
     agentCancellationError: Error | null;
     cleanupGate: Promise<void> | null;
     cleanupError: Error | null;
@@ -88,7 +90,7 @@ before(async () => {
                 noteId: null, requests: [], finishes: [], diagnostics: [],
                 workStatus: "running", agentLookups: 0, starts: 0,
                 cancellations: 0, acknowledgements: 0,
-                executionVersion: "research-workflow-v3", agentCancellationError: null,
+                executionVersion: "research-workflow-v3", startError: null, agentCancellationError: null,
                 cleanupGate: null, cleanupError: null, tasks: [], accelerations: []
               };
               const repository = {
@@ -130,8 +132,12 @@ before(async () => {
               export const reportDiagnostic = (input) => state.diagnostics.push(input);
               export const getAgentByName = async () => {
                 state.agentLookups += 1;
+                if (state.initializationError) throw state.initializationError;
                 return {
-                  startResearch: async () => { state.starts += 1; },
+                  startResearch: async () => {
+                    state.starts += 1;
+                    if (state.startError) throw state.startError;
+                  },
                   cancelResearch: async () => {
                     state.cancellations += 1;
                     if (state.agentCancellationError) throw state.agentCancellationError;
@@ -175,6 +181,8 @@ beforeEach(() => {
   harness.state.cancellations = 0;
   harness.state.acknowledgements = 0;
   harness.state.executionVersion = "research-workflow-v3";
+  harness.state.startError = null;
+  harness.state.initializationError = null;
   harness.state.agentCancellationError = null;
   harness.state.cleanupGate = null;
   harness.state.cleanupError = null;
@@ -327,7 +335,9 @@ void test("disabled queued admission intentionally tolerates only an absent work
   harness.state.workStatus = "queued";
   for (const boundary of ["get", "status"]) {
     harness.state.diagnostics = [];
-    const missing = new Error("instance.not_found");
+    const missing = new Error(
+      boundary === "get" ? "instance.not_found" : "workflows.api.error.instance.not_found [10400]",
+    );
     await harness.dispatchResearchRun(
       {
         RESEARCH_AGENT_ENABLED: "false",
@@ -351,6 +361,7 @@ void test("missing running workflows, enabled admission failures and unexpected 
     ["running", "false", "instance.not_found"],
     ["queued", "true", "instance.not_found"],
     ["queued", "false", "Workflow service unavailable"],
+    ["queued", "false", "lookup failed: workflows.api.error.instance.not_found [10400]"],
   ] as const) {
     harness.state.workStatus = workStatus;
     const failure = new Error(message);
@@ -386,13 +397,15 @@ void test("both admission flags are required to start an absent queued V3 workfl
           RESEARCH_AGENT_ENABLED: agentEnabled,
           RESEARCH_WORKFLOW_AGENT: {},
           RESEARCH_INVESTIGATION_WORKFLOW: {
-            get: () =>
-              Promise.resolve({
+            get: () => {
+              assert.equal(harness.state.starts, Number(shouldStart));
+              return Promise.resolve({
                 status: () =>
                   harness.state.starts > 0
                     ? Promise.resolve({ status: "running" })
-                    : Promise.reject(new Error("instance.not_found")),
-              }),
+                    : Promise.reject(new Error("workflows.api.error.instance.not_found [10400]")),
+              });
+            },
           },
         } as unknown as Parameters<typeof dispatchResearchRun>[0],
         { workspaceId, runId: operationId },
@@ -418,6 +431,95 @@ void test("RESEARCH_ENABLED=false still reconciles an existing errored V3 workfl
   assert.equal(harness.state.starts, 0);
   assert.equal(harness.state.agentLookups, 0);
   assert.equal(harness.state.finishes.length, 1);
+});
+
+for (const bindingAvailable of [true, false]) {
+  const failure = bindingAvailable ? "rejected Agent initialization" : "missing Agent binding";
+  void test(`${failure} still publishes the existing Workflow's terminal failure`, async () => {
+    harness.state.workStatus = "queued";
+    harness.state.initializationError = new Error("Agent initialization unavailable");
+    const inspected: string[] = [];
+    await harness.dispatchResearchRun(
+      {
+        RESEARCH_ENABLED: "true",
+        RESEARCH_AGENT_ENABLED: "true",
+        RESEARCH_WORKFLOW_AGENT: bindingAvailable ? {} : undefined,
+        RESEARCH_INVESTIGATION_WORKFLOW: {
+          get: (id: string) => {
+            inspected.push(id);
+            return { status: () => ({ status: "errored" }) };
+          },
+          create: () => assert.fail("Reconciliation must not create a Workflow."),
+        },
+      } as unknown as Parameters<typeof dispatchResearchRun>[0],
+      { workspaceId, runId: operationId },
+    );
+    assert.deepEqual(inspected, [operationId]);
+    assert.equal(harness.state.agentLookups, Number(bindingAvailable));
+    assert.equal(harness.state.starts, 0);
+    assert.deepEqual(harness.state.finishes, [
+      { status: "failed", error: "Research investigation failed before publication." },
+    ]);
+  });
+}
+
+void test("a lost start acknowledgement reconciles the same instance; an unavailable status remains retryable", async () => {
+  harness.state.workStatus = "queued";
+  harness.state.startError = new Error("Agent response lost");
+  const unavailable = new Error("Workflow service unavailable");
+  for (const visible of [true, false]) {
+    const dispatch = harness.dispatchResearchRun(
+      {
+        RESEARCH_ENABLED: "true",
+        RESEARCH_AGENT_ENABLED: "true",
+        RESEARCH_WORKFLOW_AGENT: {},
+        RESEARCH_INVESTIGATION_WORKFLOW: {
+          get: (id: string) => {
+            assert.equal(id, operationId);
+            return Promise.resolve({
+              status: () =>
+                visible ? Promise.resolve({ status: "running" }) : Promise.reject(unavailable),
+            });
+          },
+        },
+      } as unknown as Parameters<typeof dispatchResearchRun>[0],
+      { workspaceId, runId: operationId },
+    );
+    if (visible) {
+      await dispatch;
+    } else {
+      await assert.rejects(dispatch, (error) => error === unavailable);
+    }
+  }
+  assert.equal(harness.state.starts, 2);
+  assert.equal(harness.state.diagnostics.length, 2);
+  assert.equal(harness.state.finishes.length, 0);
+});
+
+void test("queued V1 and V2 pins dispatch through their original runtime", async () => {
+  harness.state.workStatus = "queued";
+  const key = { workspaceId, runId: operationId };
+  const starts: unknown[] = [];
+  for (const version of ["workflow-v1", "research-agent-v2"]) {
+    harness.state.executionVersion = version;
+    await harness.dispatchResearchRun(
+      {
+        RESEARCH_ENABLED: "true",
+        RESEARCH_AGENT_ENABLED: "true",
+        RESEARCH_AGENT: {
+          idFromName: (name: string) => name,
+          get: () => ({ startResearchRun: (params: unknown) => starts.push(params) }),
+        },
+        RESEARCH_RUN_WORKFLOW: {
+          create: (params: unknown) => starts.push(params),
+          get: () => ({ status: () => ({ status: "running" }) }),
+        },
+      } as unknown as Parameters<typeof dispatchResearchRun>[0],
+      key,
+    );
+  }
+  assert.deepEqual(starts, [{ id: operationId, params: key }, key]);
+  assert.equal(harness.state.agentLookups, 0);
 });
 
 void test("V3 cancellation acknowledges only after both runtime cleanup operations and safely retries failures", async () => {

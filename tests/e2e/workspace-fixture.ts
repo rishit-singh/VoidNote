@@ -358,6 +358,19 @@ export class WorkspaceFixture {
     }
     if (method === "POST" && path === "/api/activity.subscribe") {
       const input = activityScopeSchema.parse(request.postDataJSON());
+      if (!this.session) {
+        // A request issued before sign-out may reach the transport after the session ends.
+        return route.fulfill({
+          status: 401,
+          json: {
+            error: {
+              message: "Signed out.",
+              code: -32001,
+              data: { code: "UNAUTHORIZED", httpStatus: 401, path: "activity.subscribe" },
+            },
+          },
+        });
+      }
       if (input.workspaceId !== this.session?.workspace.id) return block();
       await route.fulfill({
         status: 503,

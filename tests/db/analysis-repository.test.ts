@@ -634,7 +634,7 @@ void describe("summary job repository", () => {
         (p) => p.assignment.kind === "person" && p.assignment.personId === speaker.id,
       ),
     );
-    assert.ok(Buffer.byteLength(JSON.stringify(context)) <= 3000);
+    assert.ok(new TextEncoder().encode(JSON.stringify(context)).byteLength <= 3000);
     await repo.pinContext(f.workspaceId, job.id, referenceFor(context));
   });
 
@@ -653,7 +653,10 @@ void describe("summary job repository", () => {
     const { context } = await prepared(f);
     assert.deepEqual(
       context.people.map((profile) => profile.personId),
-      rows.map((row) => row.id).sort().slice(0, 100),
+      rows
+        .map((row) => row.id)
+        .sort()
+        .slice(0, 100),
     );
     assert.equal(context.passages[0]!.text, text);
     assert.deepEqual(context.passages[0]!.assignment, { kind: "unassigned" });
@@ -662,21 +665,25 @@ void describe("summary job repository", () => {
   void it("omits a mention whose profile changes while acquiring the snapshot locks", async () => {
     const f = await fixture();
     const id = randomUUID();
-    await db.insert(schema.people).values({ workspaceId: f.workspaceId, id, revision: 1, displayName: "Friday" });
+    await db
+      .insert(schema.people)
+      .values({ workspaceId: f.workspaceId, id, revision: 1, displayName: "Friday" });
     const job = await f.request();
     const readerSql = postgres(url, { max: 1, prepare: false, connect_timeout: 5 });
     const reader = createAnalysisRepository(drizzle(readerSql, { schema }));
     const updated = Promise.withResolvers<number>();
     const release = Promise.withResolvers<void>();
-    const writer = sql.begin(async (connection) => {
-      const [backend] = await connection<{ pid: number }[]>`select pg_backend_pid() as pid`;
-      await connection`update people set display_name='Sunday', revision=2 where workspace_id=${f.workspaceId} and id=${id}`;
-      updated.resolve(backend!.pid);
-      await release.promise;
-    }).catch((error: unknown) => {
-      updated.reject(error);
-      throw error;
-    });
+    const writer = sql
+      .begin(async (connection) => {
+        const [backend] = await connection<{ pid: number }[]>`select pg_backend_pid() as pid`;
+        await connection`update people set display_name='Sunday', revision=2 where workspace_id=${f.workspaceId} and id=${id}`;
+        updated.resolve(backend!.pid);
+        await release.promise;
+      })
+      .catch((error: unknown) => {
+        updated.reject(error);
+        throw error;
+      });
     let read: Promise<SummaryContext> | undefined;
     try {
       const writerPid = await updated.promise;

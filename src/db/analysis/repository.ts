@@ -613,6 +613,7 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
       ...(mentions.get(personId)?.ambiguous ? { mentionAmbiguous: true as const } : {}),
       authoredDescription: "",
     };
+
     return {
       profile,
       required: assigned.has(personId),
@@ -628,8 +629,10 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
       if (required) {
         throw new WorkspaceError("conflict", "Profiles exceed the complete-context byte budget.");
       }
+
       break;
     }
+
     context.people.push(profile);
     contextBytes = nextBytes;
   }
@@ -1273,6 +1276,7 @@ export function createAnalysisRepository(db: Database) {
               "The pinned analysis context is no longer current.",
             );
           }
+
           return locked.job.context;
         }
 

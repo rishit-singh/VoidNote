@@ -7,6 +7,7 @@ import {
   summaryDraftV7Schema,
 } from "../../src/ai/summary/draft";
 import { renderSummaryPrompt, resolveSummaryPrompt } from "../../src/ai/summary/instructions";
+import { projectSummaryEvidence } from "../../src/ai/summary/projection";
 import { summaryWordBudget, summaryWordCount } from "../../src/ai/summary/limits";
 import { summaryQualityFixtures } from "./fixtures/summary-quality";
 
@@ -173,4 +174,51 @@ void test("v8 renders the same exact budget while requesting a selective compact
   assert.match(rendered.system, /smallest complete exact quotation/u);
   assert.match(rendered.system, /explicit commitments or assignments only/u);
   assert.match(rendered.system, /Do not build an exhaustive inventory/u);
+});
+
+void test("v11 renders every passage in snapshot order without sending its lineage", () => {
+  const { context } = boundedFixture();
+  context.passages = Array.from({ length: 178 }, (_, i) => ({
+    ...context.passages[0]!,
+    evidenceId: crypto.randomUUID(),
+    sequence: i,
+    text: `${i} ${"repeated speech ".repeat(5)}end`,
+  }));
+  context.coverage.passageCount = context.passages.length;
+  const rendered = renderSummaryPrompt("summary-v11", context);
+  const view = JSON.parse(rendered.user.split("\n").at(-1)!) as {
+    excerpts: [number, string, string][];
+  };
+  assert.deepEqual(
+    view.excerpts.map(([id, , text]) => [id, text]),
+    context.passages.map(({ text }, i) => [i + 1, text]),
+  );
+  const encoder = new TextEncoder();
+  assert.ok(encoder.encode(JSON.stringify(context)).byteLength > 64_000);
+  assert.ok(encoder.encode(rendered.system + rendered.user).byteLength < 32_000);
+  assert.ok(!rendered.user.includes(context.passages[0]!.segmentId));
+  assert.deepEqual(renderSummaryPrompt("summary-v11", structuredClone(context)), rendered);
+});
+
+void test("v11 preserves overlapping pinned names and bounds punctuation-only rows", () => {
+  const { context } = boundedFixture();
+  const words = Array.from({ length: 400 }, (_, i) => String.fromCharCode(0x4e00 + i)).join("");
+  // Each name overlaps the next. The chain crosses the 320-unit excerpt ceiling.
+  const names = [words.slice(0, 180), words.slice(125, 305), words.slice(250)];
+  context.people = names.map((displayName) => ({
+    ...context.people[0]!,
+    personId: crypto.randomUUID(),
+    displayName,
+  }));
+  const first = { ...context.passages[0]!, text: words };
+  const punctuation = { ...first, evidenceId: crypto.randomUUID(), text: ". ".repeat(400) };
+  context.passages = [first, punctuation];
+  context.coverage.passageCount = 2;
+  const { citations } = projectSummaryEvidence(context);
+  const quotes = Array.from(citations.values());
+  assert.ok(names.every((name) => quotes.some((citation) => citation.quote.includes(name))));
+  assert.ok(quotes.every((citation) => citation.quote.length <= 320));
+  assert.ok(
+    quotes.filter((citation) => citation.evidenceId === punctuation.evidenceId).length <= 3,
+  );
 });

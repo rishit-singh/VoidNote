@@ -38,6 +38,7 @@ export type ResearchAgentPublication =
  */
 export interface ResearchAgentServices {
   execution(scope: ResearchAgentRunKey): Promise<ResearchAgentExecution>;
+  executionState(scope: ResearchAgentRunKey): Promise<Omit<ResearchAgentExecution, "scope">>;
   beginRun(scope: ResearchAgentRunKey): Promise<boolean>;
   isCancelled(scope: ResearchAgentRunKey): Promise<boolean>;
   executeTool(
@@ -50,7 +51,7 @@ export interface ResearchAgentServices {
     input: unknown,
     operationId: string,
   ): Promise<ResearchAgentPublication>;
-  failRun(scope: ResearchAgentScope, message: string): Promise<void>;
+  failRun(scope: ResearchAgentRunKey, message: string): Promise<void>;
   admitModelRequest(
     scope: ResearchAgentScope & { requestId: string; inputTokenBound: number },
     policy: ResearchRunPolicy,

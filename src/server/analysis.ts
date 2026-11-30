@@ -4,8 +4,8 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 
 import type { ContextReference } from "../ai/context";
 import { readSummarySnapshot } from "../ai/context";
+import { notifySummaryRuntime } from "../ai/summary/notification";
 import { readSummaryPolicy } from "../config/summary";
-import { reportDiagnostic } from "../telemetry/diagnostics";
 import { summaryTrace } from "../telemetry/summary";
 
 export function analysisPolicy() {
@@ -28,31 +28,7 @@ export function traceSummaryAcceptance<T>(
 // This is only an acceleration: the committed job remains its durable outbox.
 export function notifySummaryJob(workspaceId: string, jobId: string, cancel = false) {
   const { env, ctx } = getCloudflareContext();
-  const work = Promise.resolve().then(async () => {
-    const agent = env.SUMMARY_AGENT.get(
-      env.SUMMARY_AGENT.idFromName(`summary:${workspaceId}:${jobId}`),
-    );
-
-    if (cancel) {
-      await agent.cancelSummary({ workspaceId, jobId });
-    } else {
-      await agent.startSummary({ workspaceId, jobId });
-    }
-  });
-
-  ctx.waitUntil(
-    work.catch((error: unknown) => {
-      // Do not log model payloads/provider errors. Scheduled dispatch reconciles
-      // uncertain acceptance; persisted cancellation already fences publication.
-      reportDiagnostic({
-        operation: "summary.runtime_notification",
-        outcome: "deferred",
-        error,
-        scope: { workspaceId, jobId },
-        details: { stage: cancel ? "cancel" : "start" },
-      });
-    }),
-  );
+  ctx.waitUntil(notifySummaryRuntime(env.SUMMARY_AGENT, { workspaceId, jobId }, cancel));
 }
 
 export async function summaryEvidence(

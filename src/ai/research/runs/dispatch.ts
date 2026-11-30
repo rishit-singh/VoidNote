@@ -79,7 +79,9 @@ export async function dispatchResearchRun(
   key: ResearchRunExecutionKey,
   cancel = false,
 ) {
-  const work = await withJobDatabase(env, (db) => createResearchRunsRepository(db).loadWork(key));
+  const work = await withJobDatabase(env, (db) =>
+    createResearchRunsRepository(db).loadExecutionState(key),
+  );
 
   if (!work) {
     return;
@@ -173,7 +175,7 @@ export async function dispatchResearchRun(
       });
     } else if (status.status === "complete") {
       const run = await withJobDatabase(env, (db) =>
-        createResearchRunsRepository(db).loadWork(key),
+        createResearchRunsRepository(db).loadExecutionState(key),
       );
 
       if (run?.status === "running") {
@@ -259,7 +261,9 @@ export async function dispatchResearchRun(
       });
     });
   } else if (status.status === "complete") {
-    const run = await withJobDatabase(env, (db) => createResearchRunsRepository(db).loadWork(key));
+    const run = await withJobDatabase(env, (db) =>
+      createResearchRunsRepository(db).loadExecutionState(key),
+    );
 
     if (run?.status === "running") {
       await withJobDatabase(env, (db) =>

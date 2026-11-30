@@ -22,7 +22,8 @@ export const summaryPolicySchema = z
       .max(200),
     promptVersion: z.enum(SUMMARY_PROMPT_VERSIONS),
     schemaVersion: z.literal(SUMMARY_SCHEMA_VERSION),
-    maxContextBytes: z.number().int().min(1024).max(128_000),
+    // Immutable snapshot storage (including lineage); not the model input window.
+    maxContextBytes: z.number().int().min(1024).max(512_000),
     maxPassages: z.number().int().min(1).max(1000),
     maxOutputBytes: z.number().int().min(1024).max(256_000),
     maxSteps: z.number().int().min(1).max(6),
@@ -40,7 +41,7 @@ export function summaryPolicy(model: string, budgetId?: string) {
     reasoningEffort: "none",
     promptVersion: SUMMARY_PROMPT_VERSION,
     schemaVersion: SUMMARY_SCHEMA_VERSION,
-    maxContextBytes: 64_000,
+    maxContextBytes: 512_000,
     maxPassages: 1000,
     maxOutputBytes: 128_000,
     maxSteps: 1,

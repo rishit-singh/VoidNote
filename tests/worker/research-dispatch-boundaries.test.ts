@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 import { before, beforeEach, test } from "node:test";
 
@@ -107,7 +108,7 @@ before(async () => {
                   state.requests.push({ input, turnId });
                   return { id: input.commandId, status: "blocked", question: input.question };
                 },
-                loadWork: async () => ({
+                loadExecutionState: async () => ({
                   status: state.workStatus,
                   policy: {
                     version: "research-v1", promptVersion: "research-extract-v2",

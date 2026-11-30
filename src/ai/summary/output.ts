@@ -2,6 +2,7 @@ import type { z } from "zod";
 
 import { type SummaryAnalysis, summaryAnalysisV1Schema } from "../../contracts/analysis";
 import type { SummaryResearchTargets } from "../../contracts/analysis/research-targets";
+import { summaryUsesMentionProfiles } from "../../contracts/analysis/summaries";
 import type { SummaryContext } from "../context";
 import { validateSummaryAnalysis } from "../context";
 import {
@@ -12,8 +13,10 @@ import {
   summaryDraftV7Schema,
   summaryDraftV9Schema,
   summaryDraftV10Schema,
+  summaryDraftV11Schema,
 } from "./draft";
 import type { SummaryPromptVersion } from "./instructions";
+import { projectSummaryEvidence } from "./projection";
 import { collectSummaryResearchTargets } from "./research-targets";
 import { SummaryDraftValidationError, SummaryOutputValidationError } from "./validation-error";
 
@@ -23,11 +26,12 @@ type Publication = { analysis: SummaryAnalysis; researchTargets: SummaryResearch
 
 function contract<S extends z.ZodObject>(
   schema: S,
-  project: (draft: z.output<S>, context: SummaryContext) => Publication,
+  project: (draft: z.output<S>, context: SummaryContext, maxBytes: number) => Publication,
 ) {
   return {
     schema,
-    interpret: (input: unknown, context: SummaryContext) => project(schema.parse(input), context),
+    interpret: (input: unknown, context: SummaryContext, maxBytes: number) =>
+      project(schema.parse(input), context, maxBytes),
   };
 }
 
@@ -60,6 +64,51 @@ const contracts = {
     analysis: projectParsedSummaryDraft(draft, context, "pinned-mention"),
     researchTargets: collectSummaryResearchTargets(draft.researchTargets, context),
   })),
+  "summary-v11": contract(summaryDraftV11Schema, (draft, context, maxBytes) => {
+    const evidence = projectSummaryEvidence(context);
+
+    function witnesses(ids: number[], reason: "action" | "citation") {
+      return ids.map((id) => {
+        const citation = evidence.citations.get(id);
+        if (!citation) {
+          throw new SummaryDraftValidationError(reason, "Unknown excerpt ID.");
+        }
+
+        return citation;
+      });
+    }
+
+    const claims = draft.claims.map((claim) => ({
+      ...claim,
+      support: witnesses(claim.support, "citation"),
+    }));
+    const actionCandidates = draft.actionCandidates.map((candidate) => {
+      const ownerPersonId = evidence.profileIds.get(candidate.ownerPersonId ?? "") ?? null;
+      if (candidate.ownerPersonId !== null && ownerPersonId === null) {
+        throw new SummaryDraftValidationError("action", "Unknown owner profile.");
+      }
+
+      return {
+        ...candidate,
+        ownerPersonId,
+        commitmentEvidence: witnesses(candidate.commitmentEvidence, "action"),
+        ownerEvidence: witnesses(candidate.ownerEvidence, "action"),
+        dueDateEvidence: witnesses(candidate.dueDateEvidence, "action"),
+      };
+    });
+
+    return {
+      analysis: projectParsedSummaryDraft(
+        { ...draft, claims, actionCandidates },
+        context,
+        "pinned-mention",
+      ),
+      researchTargets: collectSummaryResearchTargets(draft.researchTargets, context, {
+        ...evidence,
+        maxBytes,
+      }),
+    };
+  }),
 } satisfies Record<SummaryPromptVersion, unknown>;
 
 function pinnedContract(version: string) {
@@ -88,10 +137,10 @@ export function interpretSummaryPublication(
 
   let publication: Publication;
   try {
-    publication = selected.interpret(input, context);
+    publication = selected.interpret(input, context, maxOutputBytes);
   } catch (error) {
     // Validation diagnostics may contain private source or model text.
-    if (version === "summary-v10") {
+    if (summaryUsesMentionProfiles(version)) {
       throw new SummaryOutputValidationError(
         error instanceof SummaryDraftValidationError ? error.reason : "shape",
       );

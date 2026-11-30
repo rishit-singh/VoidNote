@@ -25,6 +25,7 @@ import {
   summaryFailureMessage,
 } from "./failure";
 import { resolveSummaryPrompt } from "./instructions";
+import { StaleSummarySourceError } from "./preparation";
 import {
   failSummary,
   getSummaryExecution,
@@ -55,6 +56,9 @@ type SummaryState = {
   pendingUsage?: SummaryUsage | null;
   // Retained after settlement so terminal diagnosis survives usage receipt cleanup.
   failureEvidence?: ReturnType<typeof classifySummaryFailure> | null;
+  // Saved before throwing across the Think submission boundary. Only the DB
+  // terminal write may be retried once an admission attempt has failed.
+  admissionRejection?: { status: "superseded" | "blocked"; message: string };
 };
 
 const interruptedMessage =
@@ -149,6 +153,10 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       throw new Error("Summary execution is no longer active.");
     }
 
+    if (this.state.admissionRejection) {
+      throw new Error(this.state.admissionRejection.message);
+    }
+
     if (this.state.inferenceStarted) {
       throw new Error(interruptedMessage);
     }
@@ -173,7 +181,7 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
           transformParams: async ({ params }) => {
             // Runs after Think adds the final-answer instruction/schema and the
             // SDK filters tools. Count the actual request, not just the transcript.
-            await this.#reserveInference(summaryInputTokenBound(params));
+            await this.#reserveInference(params);
 
             return params;
           },
@@ -192,10 +200,11 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     };
   }
 
-  async #reserveInference(inputTokenBound: number): Promise<void> {
+  async #reserveInference(request: { prompt: unknown; tools?: unknown }): Promise<void> {
     const scope = this.#scope();
     if (
       this.state.inferenceStarted ||
+      this.state.admissionRejection ||
       this.state.cancelled ||
       this.env.SUMMARY_ENABLED !== "true"
     ) {
@@ -203,6 +212,7 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     }
 
     try {
+      const inputTokenBound = summaryInputTokenBound(request, scope.policy);
       await summaryTrace(this.env, scope, "agent.reserve", () =>
         reserveSummaryInference(
           this.env,
@@ -213,15 +223,16 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
         ),
       );
     } catch (error) {
-      await failSummary(
-        this.env,
-        scope.workspaceId,
-        scope.jobId,
-        "blocked",
-        error instanceof WorkspaceError
-          ? error.message
-          : "Summary inference could not be claimed. No new model request was sent.",
-      );
+      this.setState({
+        ...this.state,
+        admissionRejection: {
+          status: error instanceof StaleSummarySourceError ? "superseded" : "blocked",
+          message:
+            error instanceof WorkspaceError
+              ? `Summary stopped at inference admission: ${error.message}`
+              : "Summary inference could not be claimed. No new model request was sent.",
+        },
+      });
       throw error;
     }
 
@@ -298,7 +309,11 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
   }
 
   /** Internal Workflow RPC: return only a user-safe diagnosis from durable evidence. */
-  diagnoseSummaryFailure(error: unknown): string {
+  summaryFailureOutcome(error: unknown) {
+    if (this.state.admissionRejection) {
+      return this.state.admissionRejection;
+    }
+
     const scope = this.#scope();
     const evidence = this.state.failureEvidence;
     const errorKind = classifyThinkSubmissionError(error);
@@ -313,7 +328,7 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
 
     this.setState({ ...this.state, failureEvidence: diagnosis });
 
-    return summaryFailureMessage(diagnosis);
+    return { status: "failed" as const, message: summaryFailureMessage(diagnosis) };
   }
 
   async #settleUsage(): Promise<boolean> {
@@ -403,6 +418,13 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     }
 
     if (this.state.cancelled || (execution.status !== "queued" && execution.status !== "running")) {
+      return null;
+    }
+
+    if (this.state.admissionRejection) {
+      const { status, message } = this.state.admissionRejection;
+      await failSummary(this.env, params.workspaceId, params.jobId, status, message);
+
       return null;
     }
 
@@ -516,6 +538,10 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       submission.status === "aborted" ||
       submission.status === "skipped"
     ) {
+      if (this.state.admissionRejection) {
+        return;
+      }
+
       const evidence = this.state.failureEvidence;
       const errorKind = classifyThinkSubmissionError(submission.error);
       const finalAnswerAbsent =
@@ -550,6 +576,10 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
   }
 
   protected override async onChatRecovery(): Promise<ChatRecoveryOptions> {
+    if (this.state.admissionRejection) {
+      return { continue: false };
+    }
+
     this.setState({ ...this.state, inferenceUncertain: true });
     const scope = this.#scope();
     try {

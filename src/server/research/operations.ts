@@ -25,8 +25,11 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
     work: (repo: ReturnType<typeof createResearchRunsRepository>) => Promise<T>,
   ) => withResearchRunDatabase(env, (db) => work(createResearchRunsRepository(db)));
 
-  async function execution(key: ResearchAgentRunKey) {
-    const work = await repository((repo) => repo.loadWork(key));
+  async function execution(
+    key: ResearchAgentRunKey,
+    view: "assignment" | "operation" = "assignment",
+  ) {
+    const work = await repository((repo) => repo.loadAssignment(key));
 
     if (!work) {
       throw new WorkspaceError("not_found", "Research run is unavailable.");
@@ -36,7 +39,7 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
     const origin = work.input.summaryOrigin;
     let summaryContext;
 
-    if (origin) {
+    if (origin && view === "assignment") {
       if (!env.RECORDING_ARTIFACTS || !env.HYPERDRIVE) {
         throw new WorkspaceError("service_unavailable", "Summary evidence storage is unavailable.");
       }
@@ -64,12 +67,7 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       actorId: work.actorId,
       operationId: key.runId,
       question: work.input.question,
-      questions: work.questions.map(({ id, question, key, maxAgeDays }) => ({
-        id,
-        question,
-        ...(key ? { key } : {}),
-        ...(maxAgeDays === undefined ? {} : { maxAgeDays }),
-      })),
+      questions: work.questions,
       noteId: work.input.noteId ?? null,
       personId: work.input.personId ?? null,
       ...(summaryContext ? { summaryContext } : {}),
@@ -80,6 +78,15 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
     });
 
     return { status: work.status, scope, policy, traceContext: work.traceContext };
+  }
+
+  async function executionState(key: ResearchAgentRunKey) {
+    const state = await repository((repo) => repo.loadExecutionState(key));
+    if (!state) {
+      throw new WorkspaceError("not_found", "Research run is unavailable.");
+    }
+
+    return { ...state, policy: researchRunPolicySchema.parse(state.policy) };
   }
 
   async function assertActive(key: ResearchAgentRunKey) {
@@ -94,6 +101,7 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
 
   return {
     execution,
+    executionState,
     async beginRun(key) {
       if (env.RESEARCH_ENABLED !== "true" || env.RESEARCH_AGENT_ENABLED !== "true") {
         return false;
@@ -106,15 +114,14 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
     },
     async executeTool(name, input, context) {
       await assertActive(context);
-      const current = await execution(context);
 
       if (name === "memory_recall") {
         const request = researchMemoryRecallInputSchema.parse(input);
 
         const memories = await withResearchRunDatabase(env, (db) =>
           createResearchMemoryOperations(db).recall({
-            workspaceId: current.scope.workspaceId,
-            runId: current.scope.runId,
+            workspaceId: context.workspaceId,
+            runId: context.runId,
             ...request,
           }),
         );
@@ -122,6 +129,7 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
         return { ok: true, memories };
       }
 
+      const current = await execution(context, "operation");
       const handlers = await createResearchAgentEvidenceTools(
         env,
         current.scope,
@@ -137,7 +145,7 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       if (replay) {
         return replay;
       }
-      const current = await execution(scope);
+      const current = await execution(scope, "operation");
 
       // Lost publication acknowledgements are reconciled by the adapter's exact
       // operation receipt, including after the run became terminal.
@@ -160,7 +168,7 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
     },
     async admitModelRequest(scope) {
       await assertActive(scope);
-      const current = await execution(scope);
+      const current = await executionState(scope);
       // The accepted run owns its immutable policy. Never authorize inference
       // from a caller's copy or compare entire serialized policy objects.
       const policy = current.policy;

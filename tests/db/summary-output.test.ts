@@ -10,6 +10,7 @@ import {
   SummaryOutputValidationError,
 } from "../../src/ai/summary/output";
 import { summaryQualityFixtures } from "./fixtures/summary-quality";
+import { projectSummaryEvidence } from "../../src/ai/summary/projection";
 
 function interpretSummaryOutput(
   version: string,
@@ -195,4 +196,193 @@ void test("publication errors do not expose source or model content", () => {
         !error.message.includes("private-content-marker"),
     );
   }
+});
+
+void test("v11 resolves every core witness and quarantines only invalid research rows", () => {
+  const snapshot = structuredClone(summaryQualityFixtures[0]!.context);
+  const ada = snapshot.people.find((person) => person.displayName === "Ada")!;
+  const profile = `p${snapshot.people.indexOf(ada) + 1}`;
+  const passage = snapshot.passages[0]!;
+  const sentences = [
+    "Ada will send it.",
+    "It is due on Tuesday.",
+    "Ada founded Example.",
+    "Bryn founded Other.",
+  ];
+  passage.text = sentences.join(" ");
+  snapshot.passages = [
+    passage,
+    { ...passage, evidenceId: crypto.randomUUID(), text: sentences[0]! },
+  ];
+  snapshot.coverage.passageCount = 2;
+  const action = {
+    claimId: "c1",
+    disposition: "commitment",
+    ownerPersonId: profile,
+    dueDate: "Tuesday",
+    commitmentEvidence: [1],
+    ownerEvidence: [5],
+    dueDateEvidence: [2],
+  };
+  const draft = {
+    claims: [{ id: "c1", text: "Ada will send it.", support: [5] }],
+    quickSummary: ["c1"],
+    detailedSummary: [],
+    decisions: ["c1"],
+    actionCandidates: [action],
+    keywords: [],
+    uncertainties: [],
+    keyMoments: [{ title: "Commitment", claimId: "c1" }],
+    researchTargets: {
+      version: "summary-research-v1",
+      coverage: "complete",
+      gaps: [],
+      people: [
+        { key: "ada", name: "Ada", personId: profile, support: [3] },
+        { key: "missing", name: "Missing", personId: null, support: [999] },
+        { key: "bryn", name: "Bryn", personId: null, support: [4] },
+      ],
+      claims: [
+        { key: "ok", statement: sentences[2], personKeys: ["ada"], support: [3] },
+        { key: "wrong_subject", statement: sentences[2], personKeys: ["ada"], support: [4] },
+        {
+          key: "invalid",
+          statement: "Missing was present.",
+          personKeys: ["missing"],
+          support: [99],
+        },
+      ],
+    },
+  };
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    "summary-v11",
+    draft,
+    snapshot,
+    128_000,
+  );
+  const repeated = { evidenceId: snapshot.passages[1]!.evidenceId, quote: sentences[0] };
+  for (const statement of [
+    analysis.quickSummary[0],
+    analysis.decisions[0],
+    analysis.keyMoments[0]?.significance,
+  ]) {
+    assert.deepEqual(statement?.citations, [repeated]);
+  }
+  assert.deepEqual(analysis.nextSteps[0]?.action.citations, [
+    repeated,
+    ...sentences.slice(0, 2).map((quote) => ({ evidenceId: passage.evidenceId, quote })),
+  ]);
+  assert.equal(analysis.nextSteps[0]?.ownerPersonId, ada.personId);
+  assert.equal(researchTargets?.coverage, "incomplete");
+  assert.deepEqual(
+    researchTargets?.people.map((person) => person.personId),
+    [ada.personId, null],
+  );
+  assert.deepEqual(
+    researchTargets?.claims.map((claim) => claim.key),
+    ["ok"],
+  );
+  assert.deepEqual(researchTargets?.claims[0]?.citations, [
+    { evidenceId: passage.evidenceId, quote: sentences[2] },
+  ]);
+  for (const field of ["commitmentEvidence", "ownerEvidence", "dueDateEvidence"]) {
+    assert.throws(
+      () =>
+        interpretSummaryOutput(
+          "summary-v11",
+          { ...draft, actionCandidates: [{ ...action, [field]: [999] }] },
+          snapshot,
+        ),
+      /action candidate/,
+    );
+  }
+  assert.throws(
+    () =>
+      interpretSummaryOutput(
+        "summary-v11",
+        { ...draft, claims: [{ ...draft.claims[0], support: [999] }] },
+        snapshot,
+      ),
+    /did not cite/,
+  );
+});
+
+void test("v11 bounds expanded optional output and preserves exact Unicode across long runs", () => {
+  const context = structuredClone(summaryQualityFixtures[0]!.context);
+  const passage = context.passages[0]!;
+  const long = "a" + "😀".repeat(26_000);
+  passage.text = `${long} other short words.`;
+  const draft = {
+    claims: [{ id: "c1", text: "Discussed.", support: [1, 2] }],
+    quickSummary: ["c1"],
+    detailedSummary: [],
+    decisions: [],
+    actionCandidates: [],
+    keywords: [],
+    uncertainties: [],
+    keyMoments: [],
+    researchTargets: {
+      version: "summary-research-v1",
+      coverage: "complete",
+      gaps: [],
+      people: [],
+      claims: Array.from({ length: 8 }, (_, index) => ({
+        key: `r${index}`,
+        statement: `External claim ${index}.`,
+        personKeys: [],
+        support: [1, 2, 3, 4],
+      })),
+    },
+  };
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    "summary-v11",
+    draft,
+    context,
+    4096,
+  );
+  const quotes = analysis.quickSummary[0]!.citations.map((c) => c.quote);
+  assert.ok(long.startsWith(quotes.join("")));
+  assert.ok(quotes.every((quote) => !/[\uD800-\uDFFF]/u.test(quote) && quote.length <= 4000));
+  assert.equal(researchTargets?.coverage, "incomplete");
+  assert.equal(researchTargets?.claims.length, 1);
+  assert.ok(new TextEncoder().encode(JSON.stringify(researchTargets)).byteLength <= 4096);
+});
+
+void test("v11 keeps a pinned full name citable across initial and length boundaries", () => {
+  const context = structuredClone(summaryQualityFixtures[0]!.context);
+  const name = "J. Robert Oppenheimer";
+  context.people[0]!.displayName = name;
+  const text = `${"word ".repeat(62)}${name} spoke. Bryn replied.`;
+  context.passages = [{ ...context.passages[0]!, text }];
+  context.coverage.passageCount = 1;
+  const projection = projectSummaryEvidence(context);
+  const mentions = projection.view.excerpts.filter(([, , quote]) => quote.includes(name));
+  assert.equal(mentions.length, 1);
+  const [handle, , quote] = mentions[0]!;
+  assert.equal(quote, `${name} spoke.`);
+  const support = [handle];
+  const draft = {
+    claims: [{ id: "c1", text: `${name} spoke.`, support }],
+    quickSummary: ["c1"],
+    detailedSummary: [],
+    decisions: [],
+    actionCandidates: [],
+    keywords: [],
+    uncertainties: [],
+    keyMoments: [{ title: "Statement", claimId: "c1" }],
+    researchTargets: {
+      version: "summary-research-v1",
+      coverage: "complete",
+      gaps: [],
+      claims: [],
+      people: [{ key: "subject", name, personId: "p1", support }],
+    },
+  };
+  const result = interpretSummaryPublication("summary-v11", draft, context, 128_000);
+  const citations = [{ evidenceId: context.passages[0]!.evidenceId, quote }];
+  assert.deepEqual(result.analysis.keyMoments[0]?.significance.citations, citations);
+  assert.equal(result.researchTargets?.coverage, "complete");
+  assert.deepEqual(result.researchTargets?.people, [
+    { key: "subject", name, personId: context.people[0]!.personId, citations },
+  ]);
 });

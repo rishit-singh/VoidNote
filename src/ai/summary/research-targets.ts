@@ -15,6 +15,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function collectSummaryResearchTargets(
   input: unknown,
   context: SummaryContext,
+  projection?: {
+    citations: Map<number, Citation>;
+    profileIds: Map<string, string>;
+    maxBytes: number;
+  },
 ): SummaryResearchTargets {
   const result: SummaryResearchTargets = {
     version: "summary-research-v1",
@@ -31,6 +36,52 @@ export function collectSummaryResearchTargets(
 
   const fields = summaryResearchTargetsSchema.shape;
   const reasons = new Set<string>();
+  const capacityGap = "Some research inventory details exceeded the publication byte limit.";
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+  // Reserve a truthful incomplete envelope, then charge each accepted row/gap
+  // including its possible array separator. Oversized rows don't block siblings.
+  let remaining = projection
+    ? projection.maxBytes - bytes({ ...result, gaps: [capacityGap] })
+    : Infinity;
+
+  function fits(value: unknown) {
+    if (!projection) {
+      return true;
+    }
+
+    const cost = bytes(value) + 1;
+    if (cost > remaining) {
+      reasons.add(capacityGap);
+
+      return false;
+    }
+
+    remaining -= cost;
+
+    return true;
+  }
+
+  function resolveRow(value: unknown): unknown {
+    if (!projection || !isRecord(value)) {
+      return value;
+    }
+
+    const { support, ...row } = value;
+    if ("citations" in row || !Array.isArray(support) || support.length > 10) {
+      return null;
+    }
+
+    // Keep invalid handles invalid; never drop a witness or repair its quote.
+    row.citations = support.map((id: unknown) =>
+      typeof id === "number" ? projection.citations.get(id) : undefined,
+    );
+    if (typeof row.personId === "string") {
+      row.personId = projection.profileIds.get(row.personId);
+    }
+
+    return row;
+  }
+
   const gaps = fields.gaps.safeParse(input.gaps);
   if (
     !gaps.success ||
@@ -85,7 +136,9 @@ export function collectSummaryResearchTargets(
   }
 
   const namesByKey = new Map<string, string>();
-  for (const row of people) {
+  const knownNames = new Set(context.people.map((profile) => profile.displayName));
+  for (const entry of people) {
+    const row = resolveRow(entry);
     // Validate the mention independently of the proposed link. Even a malformed
     // ID must not erase an otherwise well-supported mention or turn it into a fact.
     const parsed = fields.people.element.safeParse(
@@ -124,14 +177,14 @@ export function collectSummaryResearchTargets(
       }
     }
 
+    knownNames.add(person.name);
+    if (!fits(person)) {
+      continue;
+    }
+
     namesByKey.set(person.key, person.name);
     result.people.push(person);
   }
-
-  const knownNames = new Set([
-    ...context.people.map((profile) => profile.displayName),
-    ...namesByKey.values(),
-  ]);
 
   // This is a veto for explicit identity conflicts, not a pronoun resolver or
   // an entailment check. A statement or quotation with no known literal name
@@ -152,7 +205,8 @@ export function collectSummaryResearchTargets(
     return count === 0 || count === subjects.size;
   }
 
-  for (const row of claims) {
+  for (const entry of claims) {
+    const row = resolveRow(entry);
     const parsed = fields.claims.element.safeParse(row);
     if (!parsed.success || parsed.data.statement.trim().length < 3) {
       reasons.add("Claims with an invalid format or empty statement were omitted.");
@@ -193,7 +247,9 @@ export function collectSummaryResearchTargets(
     }
 
     // Never remove a subject from this list: [] requests independent research.
-    result.claims.push(claim);
+    if (fits(claim)) {
+      result.claims.push(claim);
+    }
   }
 
   // Generated reasons take priority so a full model-supplied gap list cannot
@@ -202,6 +258,15 @@ export function collectSummaryResearchTargets(
     0,
     summaryResearchLimits.gaps,
   );
+  if (projection) {
+    result.gaps = result.gaps.filter(
+      (gap) => !(gap === capacityGap && reasons.has(gap)) && fits(gap),
+    );
+    if (reasons.has(capacityGap)) {
+      result.gaps = [capacityGap, ...result.gaps].slice(0, summaryResearchLimits.gaps);
+    }
+  }
+
   result.coverage =
     input.coverage === "complete" && !result.gaps.length ? "complete" : "incomplete";
 

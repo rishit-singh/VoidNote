@@ -48,7 +48,7 @@ export class ResearchWorkflowAgent extends NativeAgent {
       return key.runId;
     }
 
-    const execution = await createOperations(this.env).execution(key);
+    const execution = await createOperations(this.env).executionState(key);
 
     if (execution.policy.executionVersion !== "research-workflow-v3") {
       throw new Error("Research execution belongs to another runtime.");

@@ -87,6 +87,31 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
   memory lifecycle. It does not authorize overwriting authored profile fields.
   Overlap auto-application and unrelated Ask/tool policies still need agreement.
 
+## Model workflows
+
+- Present source content once. Have models select existing people, questions,
+  evidence and results by scoped IDs. Resolve IDs to exact quotes, revisions and
+  playback links against the authorized snapshot. An ID establishes provenance,
+  not semantic support; allow unresolved identities.
+- Prefer one keyed operation accepting one or many items. Define per-item
+  results, bounds, duplicate handling and the atomic commit boundary. Preserve
+  independent successes, external operation receipts and uncertain charges.
+- Name the bootstrap key, immutable evidence owner, working context owner and
+  live authority checks. Reuse verified immutable projections within their run;
+  recheck authorization, cancellation and revisions at effect boundaries.
+- Bound stored evidence separately from the model request, including reserved
+  output. For multi-call work, checkpoint coverage and receipt identity per
+  call. Never claim complete coverage for skipped pages.
+- Classify permanent capacity blocks and stale sources inside the owning step
+  before retry backoff; reserve retries for recoverable failures. Measure first
+  dispatch, preparation, retry sleep, model wait and publication separately.
+- Use one current writer. Retain historical readers independently of executors;
+  check live jobs, checkpoints, offline evaluation and supported replay before
+  retiring an old prompt or tool contract.
+
+See [workflow evidence and recovery](docs/2026-11-30-workflow-evidence-and-recovery.md)
+for the staging failures and regression criteria behind these rules.
+
 ## State architecture
 
 The target is tRPC + TanStack Query for application server state. Migration is

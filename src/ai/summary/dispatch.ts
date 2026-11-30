@@ -3,6 +3,7 @@ import { z } from "zod";
 import { idSchema } from "../../contracts/workspace";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
 import type { SummaryEnvironment } from "./agent";
+import { summaryAgentName } from "./notification";
 
 export const summaryWorkflowParamsSchema = z
   .object({
@@ -29,11 +30,7 @@ export function summaryExecutionName(params: SummaryWorkflowParams): string {
   return `summary-${workspaceId}-${jobId}`;
 }
 
-export function summaryAgentName(params: SummaryWorkflowParams): string {
-  const { workspaceId, jobId } = params;
-
-  return `summary:${workspaceId}:${jobId}`;
-}
+export { summaryAgentName };
 
 type DispatchOperations = {
   start(params: SummaryWorkflowParams): Promise<string | null>;

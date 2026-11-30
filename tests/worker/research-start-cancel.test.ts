@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 
@@ -71,7 +72,7 @@ before(async () => {
                 listSubmissions() { return this.env.listSubmissions(); }
                 cancelSubmission(id) { return this.env.cancelSubmission(id); }
               }
-              export const createOperations = (env) => ({ execution: () => env.execution() });
+              export const createOperations = (env) => ({ executionState: () => env.execution() });
               export const createResearchAgentOperationsRepository = () => {};
               export const createUsageRepository = () => {};
               export const withResearchRunDatabase = () => {};

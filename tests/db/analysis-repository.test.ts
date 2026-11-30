@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { after, describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +12,12 @@ import { platformTables } from "./platform-tables";
 
 import type { ContextReference, SummaryContext } from "../../src/ai/context";
 import { summaryPolicy, type SummaryPolicy } from "../../src/ai/runtime";
+import {
+  loadSummaryPrompt,
+  prepareSummaryContext,
+  publishSummary,
+} from "../../src/ai/summary/service";
+import { createSummaryBudgetRepository } from "../../src/db/summary-budget";
 import type { SummaryAnalysis } from "../../src/contracts/analysis";
 import { WorkspaceError } from "../../src/contracts/workspace";
 import { createAnalysisRepository } from "../../src/db/analysis";
@@ -21,7 +28,9 @@ import {
   readSummaryResearchStatus,
 } from "../../src/db/research/summary-admission";
 import { researchRunCommands, researchRuns } from "../../src/db/research-runs-schema";
-import { applicationEvents } from "../../src/db/activity-schema";
+import { appendApplicationEvent } from "../../src/db/activity";
+import { applicationEvents, eventDeliveries } from "../../src/db/activity-schema";
+import { consumeEventDelivery } from "../../src/events/runtime";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { createRecordingRepository } from "../../src/db/recording-repository";
 import { createWorkspaceRepository } from "../../src/db/repository";
@@ -200,6 +209,23 @@ function referenceFor(context: SummaryContext): ContextReference {
   };
 }
 
+function snapshotEnvironment() {
+  const objects = new Map<string, string>();
+  const env = {
+    HYPERDRIVE: { connectionString: url },
+    RECORDING_ARTIFACTS: {
+      put(key: string, body: string) {
+        objects.set(key, body);
+      },
+      get(key: string) {
+        const body = objects.get(key);
+        return body ? { size: Buffer.byteLength(body), text: () => Promise.resolve(body) } : null;
+      },
+    },
+  } as unknown as Parameters<typeof prepareSummaryContext>[0];
+  return { objects, env };
+}
+
 function analysisFor(context: SummaryContext): SummaryAnalysis {
   const passage = context.passages[0]!;
   const statement = {
@@ -374,17 +400,78 @@ void describe("summary job repository", () => {
     assert.equal(next.source.generation, 2);
   });
 
-  void it("automatic delivery after a manual request does not create another paid intent", async () => {
+  void it("automatic delivery completes before its hint starts; a hanging or lost response leaves recovery intact", async () => {
     const f = await fixture();
     const manual = await f.request();
-    const automatic = await repo.request(
-      f.principal,
-      f.workspaceId,
-      { commandId: randomUUID(), noteId: f.noteId },
-      policy,
-      { runId: f.runId, generation: 1 },
+    const eventId = randomUUID();
+    await db.transaction((tx) =>
+      appendApplicationEvent(tx, {
+        id: eventId,
+        workspaceId: f.workspaceId,
+        actorId: f.principal.id,
+        operationId: f.runId,
+        executor: "workflow",
+        type: "transcript.ready",
+        noteId: f.noteId,
+        runId: f.runId,
+        generation: 1,
+      }),
     );
-    assert.equal(automatic.id, manual.id);
+    const [delivery] = await db
+      .select()
+      .from(eventDeliveries)
+      .where(
+        and(
+          eq(eventDeliveries.eventId, eventId),
+          eq(eventDeliveries.subscriber, "automatic-summary-v1"),
+        ),
+      );
+    assert.ok(delivery);
+    const hints: unknown[] = [];
+    const response = Promise.withResolvers<never>();
+    const env = {
+      HYPERDRIVE: { connectionString: url } as Hyperdrive,
+      SUMMARY_AUTO_ENABLED: "true",
+      SUMMARY_ENABLED: "true",
+      SUMMARY_MODEL: policy.model,
+      SUMMARY_AGENT: {
+        getByName(name: string) {
+          return {
+            startSummary(params: { workspaceId: string; jobId: string }): Promise<never> {
+              hints.push({ name, ...params });
+              return response.promise;
+            },
+            cancelSummary() {
+              return Promise.reject(new Error("Unexpected cancellation."));
+            },
+          };
+        },
+      },
+    };
+    const hint = await consumeEventDelivery(env, { deliveryId: delivery.id });
+    assert.ok(hint);
+    assert.deepEqual(hints, []);
+    const background = hint();
+    assert.deepEqual(hints, [
+      {
+        name: `summary:${f.workspaceId}:${manual.id}`,
+        workspaceId: f.workspaceId,
+        jobId: manual.id,
+      },
+    ]);
+    const [completed] = await db
+      .select()
+      .from(eventDeliveries)
+      .where(eq(eventDeliveries.id, delivery.id));
+    assert.equal(completed?.status, "completed");
+    assert.equal(completed.leaseUntil, null);
+    assert.equal(await consumeEventDelivery(env, { deliveryId: delivery.id }), undefined);
+    response.reject(new Error("Start response was lost."));
+    await background;
+    const recoverable = (await repo.pendingDispatch(100)).filter(
+      (job) => job.workspaceId === f.workspaceId,
+    );
+    assert.deepEqual(recoverable, [{ workspaceId: f.workspaceId, jobId: manual.id }]);
   });
 
   void it("deduplicates concurrent exact requests, pins policy, and rejects changed note/actor", async () => {
@@ -1040,7 +1127,10 @@ void describe("summary job repository", () => {
           eq(schema.transcriptUtterances.id, f.utterances[0]!.id),
         ),
       );
-    const oversizedTranscript = await f.request();
+    const oversizedTranscript = await f.request(randomUUID(), {
+      ...policy,
+      maxContextBytes: 64_000,
+    });
     queryCount = 0;
     await assert.rejects(
       repo.prepareContext(f.workspaceId, oversizedTranscript.id),
@@ -1068,6 +1158,125 @@ void describe("summary job repository", () => {
     assert.ok(
       queryCount <= 11,
       "oversize descriptions should fail after metadata-only profile read",
+    );
+  });
+
+  void it("stores all 178 corrected passages and publishes compact evidence from the pinned snapshot", async () => {
+    const f = await fixture();
+    const repeated =
+      "Vera Wang presented her latest collection and discussed the schedule for the next event.";
+    await db.insert(schema.transcriptUtterances).values(
+      Array.from({ length: 176 }, (_, i) => ({
+        workspaceId: f.workspaceId,
+        runId: f.runId,
+        id: randomUUID(),
+        sequence: i + 2,
+        text: repeated,
+        speakerLabel: "SPEAKER_00",
+        startSeconds: i + 10,
+        endSeconds: i + 11,
+      })),
+    );
+    await assigned(f);
+    const mentioned = randomUUID();
+    await db.insert(schema.people).values({
+      workspaceId: f.workspaceId,
+      id: mentioned,
+      revision: 1,
+      displayName: "Vera Wang",
+    });
+    const job = await f.request();
+    const { env, objects } = snapshotEnvironment();
+    const reference = await prepareSummaryContext(env, f.workspaceId, job.id);
+    const body = objects.get(reference.objectKey)!;
+    const context = JSON.parse(body) as SummaryContext;
+    assert.ok(Buffer.byteLength(body) > 64_000);
+    assert.equal(context.passages.length, 178);
+    assert.ok(reference.profiles.some((profile) => profile.personId === mentioned));
+    const prompt = await loadSummaryPrompt(env, f.workspaceId, job.id, reference);
+    assert.ok(Buffer.byteLength(prompt) < 64_000);
+    assert.ok(prompt.includes(repeated));
+    const summary = await publishSummary(env, f.workspaceId, job.id, reference, {
+      claims: [{ id: "c1", text: "Vera Wang presented her collection.", support: [3] }],
+      quickSummary: ["c1"],
+      detailedSummary: [],
+      decisions: [],
+      actionCandidates: [],
+      keywords: [],
+      uncertainties: [],
+      keyMoments: [{ title: "Collection", claimId: "c1" }],
+      researchTargets: {
+        version: "summary-research-v1",
+        coverage: "complete",
+        people: [],
+        claims: [],
+        gaps: [],
+      },
+    });
+    assert.deepEqual(summary?.analysis.keyMoments[0]?.significance.citations, [
+      {
+        evidenceId: context.passages[2]!.evidenceId,
+        quote: repeated,
+      },
+    ]);
+    assert.deepEqual(await repo.evidence(f.principal, f.workspaceId, job.id), {
+      reference,
+      maxContextBytes: policy.maxContextBytes,
+    });
+  });
+
+  void it("blocks excerpt expansion exceeding the Workflow checkpoint after the snapshot fits", async () => {
+    const f = await fixture();
+    await db.insert(schema.transcriptUtterances).values(
+      Array.from({ length: 4 }, (_, i) => ({
+        workspaceId: f.workspaceId,
+        runId: f.runId,
+        id: randomUUID(),
+        sequence: i + 2,
+        text: "a. ".repeat(30_000),
+        speakerLabel: "SPEAKER_00",
+        startSeconds: i + 10,
+        endSeconds: i + 11,
+      })),
+    );
+    const job = await f.request();
+    const { env } = snapshotEnvironment();
+    const reference = await prepareSummaryContext(env, f.workspaceId, job.id);
+    await assert.rejects(
+      loadSummaryPrompt(env, f.workspaceId, job.id, reference),
+      /prompt checkpoint bytes exceeds capacity/,
+    );
+  });
+
+  void it("checks the pin at paid admission and preserves an already-issued uncertain receipt", async () => {
+    const f = await fixture();
+    const first = await prepared(f);
+    const second = await prepared(f);
+    const claim = (jobId: string) =>
+      createSummaryBudgetRepository(db).claimInference({
+        workspaceId: f.workspaceId,
+        jobId,
+        model: policy.model,
+        inputTokenBound: 3000,
+        maxOutputTokens: policy.maxOutputTokens,
+      });
+    await claim(first.job.id);
+    await corrections.command(f.principal, f.workspaceId, f.noteId, f.runId, {
+      kind: "edit",
+      commandId: randomUUID(),
+      utteranceId: f.utterances[0]!.id,
+      expectedRevision: 0,
+      text: "The date changed.",
+      startSeconds: 0,
+      endSeconds: 5,
+    });
+    await assert.rejects(claim(first.job.id), /already admitted/);
+    await assert.rejects(claim(second.job.id), /source changed before inference/);
+    assert.deepEqual(
+      [
+        ...(await sql`select request_id, settled_at from inference_usage where workspace_id=${f.workspaceId}`),
+      ],
+      [{ request_id: first.job.id, settled_at: null }],
     );
   });
 

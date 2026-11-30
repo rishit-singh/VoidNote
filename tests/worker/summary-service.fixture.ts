@@ -1,6 +1,8 @@
 import type * as SummaryService from "../../src/ai/summary/service";
 import { validateSummaryContext } from "../../src/ai/context";
 import { interpretSummaryPublication } from "../../src/ai/summary/output";
+import { StaleSummarySourceError, SummaryCapacityError } from "../../src/ai/summary/preparation";
+import { WorkspaceError } from "../../src/contracts/workspace";
 
 // Only the persistence/context boundary is replaced. Requests are intercepted
 // in-process by Miniflare; no database, R2, or external service is contacted.
@@ -10,6 +12,16 @@ async function call<T>(operation: string, args: unknown[]): Promise<T> {
     body: JSON.stringify(args),
   });
   if (!response.ok) {
+    const claimRejection = response.headers.get("x-fixture-claim-rejection");
+    if (claimRejection === "stale") throw new StaleSummarySourceError();
+    if (claimRejection === "capacity")
+      throw new SummaryCapacityError("model input token bound", 1042000, 1040384);
+    const rejection = response.headers.get("x-fixture-prepare-rejection");
+    if (rejection === "stale")
+      throw new WorkspaceError("conflict", "Transcript changed before context preparation.");
+    if (rejection === "unavailable")
+      throw new WorkspaceError("forbidden", "Submitting account is no longer authorized.");
+    if (rejection === "capacity") throw new SummaryCapacityError("snapshot bytes", 82540, 64000);
     if (response.headers.get("x-fixture-terminal-outage") === "true") {
       // Reach the real Workflow's terminal failure path without its production
       // multi-minute retry policy. Only the service failure is simulated.

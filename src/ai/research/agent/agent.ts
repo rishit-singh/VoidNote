@@ -222,18 +222,16 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
   async prepareResearchRun(input: ResearchAgentRunKey): Promise<ResearchAgentExecution> {
     const key = researchRunExecutionKeySchema.parse(input);
 
-    let execution = await this.#operations().execution(key);
+    const operations = this.#operations();
+
+    const execution = await operations.execution(key);
 
     if (execution.policy.executionVersion !== "research-workflow-v3") {
       throw new Error("This research run is not pinned to research-workflow-v3.");
     }
 
-    if (execution.status === "queued") {
-      await this.#operations().beginRun(key);
-      execution = await this.#operations().execution(key);
-    }
-
-    if (execution.status !== "running") {
+    // claim checks live authority and acknowledges an already-running run on restart.
+    if (!(await operations.beginRun(key))) {
       throw new Error("Research run is no longer active.");
     }
 
@@ -256,7 +254,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
       traceContext: execution.traceContext ?? null,
     });
 
-    return execution;
+    return { ...execution, status: "running" };
   }
 
   /** Publication uses the app operation, never a model-visible publish tool. */
@@ -312,7 +310,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
   ): Promise<void> {
     const key = researchRunExecutionKeySchema.parse(input);
 
-    const scope = this.state.scope ?? (await this.#operations().execution(key)).scope;
+    const scope = this.state.scope ?? key;
 
     if (scope.workspaceId !== key.workspaceId || scope.runId !== key.runId) {
       throw new Error("Research failure acknowledgement does not match the authorized run.");
@@ -351,10 +349,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
 
     const policy = this.#policy();
 
-    const execution = await this.#operations().execution({
-      workspaceId: scope.workspaceId,
-      runId: scope.runId,
-    });
+    const execution = await this.#operations().executionState(scope);
 
     if (
       execution.status !== "running" ||

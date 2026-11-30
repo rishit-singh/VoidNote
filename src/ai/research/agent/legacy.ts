@@ -306,13 +306,9 @@ export class ResearchAgent extends Think<ResearchAgentEnvironment, ResearchAgent
 
     const runKey = { workspaceId: scope.workspaceId, runId: scope.runId };
 
-    const execution = await this.createServices().execution(runKey);
+    const execution = await this.createServices().executionState(runKey);
 
-    if (
-      execution.scope.workspaceId !== scope.workspaceId ||
-      execution.scope.runId !== scope.runId ||
-      JSON.stringify(execution.policy) !== JSON.stringify(this.state.policy)
-    ) {
+    if (JSON.stringify(execution.policy) !== JSON.stringify(this.state.policy)) {
       throw new Error("Research authorization or pinned policy changed during execution.");
     }
 

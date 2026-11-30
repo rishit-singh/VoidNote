@@ -106,6 +106,27 @@ export const summaryDraftV10Schema = summaryDraftV7Schema.extend({
     .describe("Separate cited research inventory as specified in the instructions."),
 });
 
+const excerptIds = z.array(z.number().int().positive()).max(10);
+export const summaryDraftV11Schema = summaryDraftV10Schema.extend({
+  claims: z
+    .array(summaryDraftSchema.shape.claims.element.extend({ support: excerptIds.min(1) }))
+    .min(1)
+    .max(6),
+  actionCandidates: z
+    .array(
+      summaryDraftSchema.shape.actionCandidates.element.extend({
+        commitmentEvidence: excerptIds,
+        ownerPersonId: z
+          .string()
+          .regex(/^p[1-9]\d*$/u)
+          .nullable(),
+        ownerEvidence: excerptIds,
+        dueDateEvidence: excerptIds,
+      }),
+    )
+    .max(2),
+});
+
 export function projectSummaryResearchTargets(
   targets: SummaryResearchTargets,
   context: SummaryContext,

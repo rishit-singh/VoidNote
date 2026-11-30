@@ -273,6 +273,10 @@ function startWorker(
   output: unknown,
   options: {
     holdModel?: boolean;
+    prepareRejection?: "stale" | "capacity" | "unavailable";
+    claimRejection?: "stale" | "capacity";
+    transientFailureWrite?: boolean;
+    transientPrepareOutage?: boolean;
     holdReservation?: boolean;
     usageAccounting?: boolean;
     missingUsage?: boolean;
@@ -307,6 +311,7 @@ function startWorker(
   const reservationStarted = Promise.withResolvers<void>();
   const releaseReservation = Promise.withResolvers<void>();
   let status = "running";
+  let prepareAttempts = 0;
   let persistenceUnavailable = false;
   let reservationRejected = false;
   let settlementUnavailable = false;
@@ -342,6 +347,12 @@ function startWorker(
         inferenceEvents.push("reservation-started");
         reservationStarted.resolve();
         await releaseReservation.promise;
+        if (options.claimRejection) {
+          return new Response(null, {
+            status: 409,
+            headers: { "x-fixture-claim-rejection": options.claimRejection },
+          });
+        }
         if (reservationRejected) {
           inferenceEvents.push("reservation-rejected");
           return new Response("Summary inference allowance unavailable", { status: 503 });
@@ -353,6 +364,16 @@ function startWorker(
         if (settlementUnavailable) return new Response("Unavailable", { status: 503 });
         return Response.json(null);
       case "/prepare":
+        prepareAttempts++;
+        if (options.prepareRejection) {
+          return new Response(null, {
+            status: 409,
+            headers: { "x-fixture-prepare-rejection": options.prepareRejection },
+          });
+        }
+        if (options.transientPrepareOutage && prepareAttempts === 1) {
+          return new Response(null, { status: 503 });
+        }
         return Response.json(reference);
       case "/context":
         return Response.json(snapshot);
@@ -368,6 +389,9 @@ function startWorker(
         return Response.json({ id: summaryId });
       case "/fail":
         failures.push(args);
+        if (options.transientFailureWrite && failures.length === 1) {
+          return new Response(null, { status: 503 });
+        }
         if (persistenceUnavailable) {
           return new Response("Persistence unavailable", {
             status: 503,
@@ -461,6 +485,7 @@ function startWorker(
     modelStarted: modelStarted.promise,
     releaseModel: () => releaseModel.resolve(),
     jobStatus: () => status,
+    prepareAttempts: () => prepareAttempts,
     setPersistenceUnavailable(value: boolean) {
       persistenceUnavailable = value;
     },
@@ -471,6 +496,73 @@ function startWorker(
       settlementUnavailable = value;
     },
   };
+}
+
+for (const [prepareRejection, status, reason] of [
+  ["stale", "superseded", /Transcript changed/],
+  ["capacity", "blocked", /82540; limit 64000/],
+  ["unavailable", "blocked", /no longer authorized/],
+] as const) {
+  void test(
+    `Workflow persists ${prepareRejection} prepare rejection without retry or admission`,
+    { timeout: 30_000 },
+    async (t) => {
+      const worker = startWorker(t, analysis, { prepareRejection, transientFailureWrite: true });
+      await worker.dispatch("/start");
+      const result = await worker.settled();
+      assert.equal(result.workflow.status, "errored");
+      assert.equal(worker.prepareAttempts(), 1);
+      assert.equal(worker.jobStatus(), status);
+      assert.equal(worker.failures.length, 2);
+      assert.deepEqual(worker.failures[0], worker.failures[1]);
+      assert.match(String(worker.failures[0]?.[3]), reason);
+      assert.deepEqual(worker.reservations, []);
+      assert.deepEqual(worker.modelCalls, []);
+      assert.deepEqual(worker.publications, []);
+    },
+  );
+}
+
+void test(
+  "Workflow retries transient preparation and admits the successful attempt once",
+  { timeout: 40_000 },
+  async (t) => {
+    const worker = startWorker(t, analysis, { transientPrepareOutage: true });
+    await worker.dispatch("/start");
+    assert.equal((await worker.settled()).workflow.status, "complete");
+    assert.equal(worker.prepareAttempts(), 2);
+    assert.equal(worker.reservations.length, 1);
+    assert.equal(worker.modelCalls.length, 1);
+  },
+);
+
+for (const [claimRejection, status, reason] of [
+  ["stale", "superseded", /source changed before inference/],
+  ["capacity", "blocked", /1042000; limit 1040384/],
+] as const) {
+  void test(
+    `Recovers the exact ${claimRejection} claim rejection after terminal persistence outage`,
+    { timeout: 30_000 },
+    async (t) => {
+      const worker = startWorker(t, analysis, { claimRejection });
+      worker.setPersistenceUnavailable(true);
+      await worker.dispatch("/start");
+      const result = await worker.settled();
+      assert.equal(result.workflow.status, "errored");
+      assert.equal(worker.jobStatus(), "running");
+      assert.equal(result.agent.state.inferenceStarted, false);
+      assert.ok(!result.agent.state.failureEvidence);
+      assert.deepEqual(await worker.dispatch("/recover"), { continue: false });
+      worker.setPersistenceUnavailable(false);
+      await worker.dispatch("/start");
+      assert.equal(worker.jobStatus(), status);
+      assert.equal(worker.failures.length, 2);
+      assert.deepEqual(worker.failures[0], worker.failures[1]);
+      assert.match(String(worker.failures[1]?.[3]), reason);
+      assert.deepEqual(worker.modelCalls, []);
+      assert.equal(worker.reservations.length, 1);
+    },
+  );
 }
 
 void test(

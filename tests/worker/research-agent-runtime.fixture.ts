@@ -32,6 +32,7 @@ export class ResearchAgent extends ApplicationResearchAgent {
     return {
       execution: async (key: ResearchAgentRunKey) =>
         invoke<ResearchAgentExecution>("execution", [key]),
+      executionState: (key) => invoke("execution", [key]),
       beginRun: (key) => invoke("beginRun", [key]),
       isCancelled: (key) => invoke("isCancelled", [key]),
       executeTool: (name, input, context) => invoke("executeTool", [name, input, context]),

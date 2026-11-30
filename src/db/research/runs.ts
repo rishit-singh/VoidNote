@@ -1181,6 +1181,66 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     return result !== undefined && result.status !== "capacity";
   }
 
+  const executionFields = {
+    status: researchRuns.status,
+    policy: researchRuns.policy,
+    traceContext: researchRuns.traceContext,
+  };
+
+  async function loadExecutionState(key: ResearchRunExecutionKey) {
+    const [state] = await db
+      .select(executionFields)
+      .from(researchRuns)
+      .where(and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)))
+      .limit(1);
+
+    return state ?? null;
+  }
+
+  async function loadAssignment(key: ResearchRunExecutionKey) {
+    const [run] = await db
+      .select({ ...executionFields, actorId: researchRuns.actorId, payload: researchRuns.payload })
+      .from(researchRuns)
+      .where(and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)))
+      .limit(1);
+
+    if (!run) {
+      return null;
+    }
+
+    const questions = await db
+      .select({ id: researchRunQuestions.id, question: researchRunQuestions.question })
+      .from(researchRunQuestions)
+      .where(
+        and(
+          eq(researchRunQuestions.workspaceId, key.workspaceId),
+          eq(researchRunQuestions.runId, key.runId),
+        ),
+      )
+      .orderBy(asc(researchRunQuestions.ordinal));
+
+    const input = run.payload as RequestResearchRun & {
+      factQuestions?: ResearchRunDetail["factRequests"];
+    };
+
+    return {
+      status: run.status,
+      actorId: run.actorId,
+      input,
+      policy: run.policy,
+      traceContext: run.traceContext,
+      questions: questions.map((question) => {
+        const factRequest = input.factQuestions?.find((fact) => fact.questionId === question.id);
+
+        return {
+          ...question,
+          ...(factRequest ? { key: factRequest.key } : {}),
+          ...(factRequest?.maxAgeDays !== undefined ? { maxAgeDays: factRequest.maxAgeDays } : {}),
+        };
+      }),
+    };
+  }
+
   async function loadWork(key: ResearchRunExecutionKey) {
     const [run] = await db
       .select()
@@ -1835,6 +1895,8 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     saveSource,
     finish,
     reusableSources,
+    loadAssignment,
+    loadExecutionState,
     loadWork,
     claimDiscovery,
     markDiscoveryCompleted,

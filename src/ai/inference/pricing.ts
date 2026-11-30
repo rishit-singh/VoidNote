@@ -85,6 +85,22 @@ export function inferenceInputTokenBound(
     throw new Error("Inference request policy is invalid.");
   }
 
+  const bound = estimateInferenceInputTokens(request);
+
+  if (
+    bound > policy.maxInputTokens ||
+    bound + policy.maxOutputTokens > policy.contextWindowTokens
+  ) {
+    throw new Error("Inference request exceeds the pinned token policy.");
+  }
+
+  return bound;
+}
+
+export function estimateInferenceInputTokens(request: {
+  prompt: unknown;
+  tools?: unknown;
+}): number {
   const serialized = JSON.stringify(
     { prompt: request.prompt, tools: request.tools },
     (_key, value: unknown) => {
@@ -105,14 +121,5 @@ export function inferenceInputTokenBound(
     },
   );
 
-  const bound = new TextEncoder().encode(serialized).byteLength + REQUEST_FRAMING_TOKENS;
-
-  if (
-    bound > policy.maxInputTokens ||
-    bound + policy.maxOutputTokens > policy.contextWindowTokens
-  ) {
-    throw new Error("Inference request exceeds the pinned token policy.");
-  }
-
-  return bound;
+  return new TextEncoder().encode(serialized).byteLength + REQUEST_FRAMING_TOKENS;
 }

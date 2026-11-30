@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 
 import { summaryUsageMicroUsd } from "../ai/runtime/budget";
 import { idSchema, WorkspaceError } from "../contracts/workspace";
+import { claimCurrentSummary } from "./analysis/repository";
 import type { Database } from "./repository";
 import { analysisJobs, summaryInferenceBudgets, summaryInferenceReservations } from "./schema";
 import { createUsageRepository } from "./usage";
@@ -40,47 +41,23 @@ export function createSummaryBudgetRepository(db: Database) {
       inputTokenBound: number;
       maxOutputTokens: number;
     }): Promise<void> {
-      await db.transaction(async (tx) => {
-        // Keep the historical job lock order and reject legacy receipts too:
-        // an old hold can represent an unknown provider submission.
-        const [job] = await tx
-          .select({ status: analysisJobs.status, policy: analysisJobs.policy })
-          .from(analysisJobs)
-          .where(
-            and(eq(analysisJobs.workspaceId, input.workspaceId), eq(analysisJobs.id, input.jobId)),
-          )
-          .for("update");
-        if (
-          !job ||
-          !["queued", "running"].includes(job.status) ||
-          job.policy.model !== input.model ||
-          job.policy.maxOutputTokens !== input.maxOutputTokens
-        ) {
-          throw new WorkspaceError("conflict", "Summary execution is no longer active.");
-        }
-        const [legacy] = await tx
-          .select({ jobId: summaryInferenceReservations.jobId })
-          .from(summaryInferenceReservations)
-          .where(
-            and(
-              eq(summaryInferenceReservations.workspaceId, input.workspaceId),
-              eq(summaryInferenceReservations.jobId, input.jobId),
-            ),
-          );
-        if (legacy) {
-          throw new WorkspaceError(
-            "conflict",
-            "Summary inference was already claimed for this job.",
-          );
-        }
-        await createUsageRepository(tx).claimInference({
-          workspaceId: input.workspaceId,
-          requestId: input.jobId,
-          model: input.model,
-          inputTokenBound: input.inputTokenBound,
-          maxOutputTokens: input.maxOutputTokens,
-        });
-      });
+      await db.transaction((tx) =>
+        claimCurrentSummary(tx, input.workspaceId, input.jobId, async (policy) => {
+          if (policy.model !== input.model || policy.maxOutputTokens !== input.maxOutputTokens) {
+            throw new WorkspaceError(
+              "conflict",
+              "Inference policy does not match the accepted job.",
+            );
+          }
+          await createUsageRepository(tx).claimInference({
+            workspaceId: input.workspaceId,
+            requestId: input.jobId,
+            model: input.model,
+            inputTokenBound: input.inputTokenBound,
+            maxOutputTokens: input.maxOutputTokens,
+          });
+        }),
+      );
     },
 
     async reserve(input: ReserveSummaryBudget): Promise<void> {

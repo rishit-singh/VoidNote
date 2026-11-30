@@ -18,7 +18,9 @@ export type DiagnosticInput = {
   >;
   details?: {
     stage?: string;
-    reason?: string;
+    reason?: string | undefined;
+    measured?: number | undefined;
+    limit?: number | undefined;
     provider?: string;
     httpStatus?: number;
     providerRequestId?: string;
@@ -107,6 +109,12 @@ export function reportDiagnostic(input: DiagnosticInput): void {
       ...(Object.keys(scope).length ? { scope } : {}),
       ...(category(details.stage) ? { stage: details.stage } : {}),
       ...(category(details.reason) ? { reason: details.reason } : {}),
+      ...(Number.isSafeInteger(details.measured) && details.measured! >= 0
+        ? { measured: details.measured }
+        : {}),
+      ...(Number.isSafeInteger(details.limit) && details.limit! >= 0
+        ? { limit: details.limit }
+        : {}),
       ...(category(details.provider) ? { provider: details.provider } : {}),
       ...(typeof details.providerRequestId === "string" && SAFE_ID.test(details.providerRequestId)
         ? { providerRequestId: details.providerRequestId }

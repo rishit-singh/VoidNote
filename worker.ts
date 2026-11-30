@@ -106,13 +106,13 @@ export default instrumentWorker<CloudflareEnv>({
       ),
     );
   },
-  async queue(batch, env) {
+  async queue(batch, env, ctx) {
     for (const message of batch.messages) {
+      let hint: (() => Promise<void>) | undefined;
       try {
-        await traceOperation("worker.queue.delivery", () =>
+        hint = await traceOperation("worker.queue.delivery", () =>
           consumeEventDelivery(env, message.body),
         );
-        message.ack();
       } catch (error) {
         reportDiagnostic({
           operation: "worker.queue.delivery",
@@ -121,6 +121,12 @@ export default instrumentWorker<CloudflareEnv>({
           details: { stage: "consume", attempt: message.attempts },
         });
         message.retry();
+        continue;
+      }
+
+      message.ack();
+      if (hint) {
+        ctx.waitUntil(hint());
       }
     }
   },

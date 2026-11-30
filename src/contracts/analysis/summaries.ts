@@ -16,8 +16,13 @@ export const SUMMARY_PROMPT_VERSIONS = [
   "summary-v8",
   "summary-v9",
   "summary-v10",
+  "summary-v11",
 ] as const;
-export const SUMMARY_PROMPT_VERSION = "summary-v10";
+export const SUMMARY_PROMPT_VERSION = "summary-v11";
+
+export function summaryUsesMentionProfiles(version: string) {
+  return version === "summary-v10" || version === "summary-v11";
+}
 
 const statementSchema = z
   .object({

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { withJobDatabase } from "../ai/jobs";
+import { notifySummaryRuntime, type SummaryNotificationBinding } from "../ai/summary/notification";
 import { readSummaryPolicy } from "../config/summary";
 import { readResearchRunPolicy } from "../config/research-runs";
 import type { ResearchPolicyEnvironment } from "../config/research";
@@ -28,6 +29,7 @@ type EventEnvironment = Pick<Cloudflare.Env, "HYPERDRIVE"> &
     EVENT_QUEUE?: Queue<{ deliveryId: string }>;
     ACTIVITY_HUB?: Cloudflare.Env["ACTIVITY_HUB"];
     SUMMARY_AUTO_ENABLED?: string;
+    SUMMARY_AGENT?: SummaryNotificationBinding;
     SUMMARY_ENABLED?: string;
     SUMMARY_MODEL?: string;
     SUMMARY_BUDGET_ID?: string;
@@ -46,6 +48,7 @@ export async function consumeEventDelivery(env: EventEnvironment, value: unknown
       { workspaceId: claim.event.workspaceId },
       `event.${claim.subscriber}`,
       async () => {
+        let queuedSummaryId: string | undefined;
         try {
           if (claim.subscriber === "activity-v1") {
             await withJobDatabase(env, (db) => createActivityRepository(db).notify(claim.event));
@@ -137,9 +140,7 @@ export async function consumeEventDelivery(env: EventEnvironment, value: unknown
               const { noteId, runId, generation } = event;
               if (policy && noteId && runId && generation !== undefined) {
                 try {
-                  // Admission creates the existing durable Summary dispatch intent.
-                  // Its scheduled reconciler owns execution, not the queue delivery.
-                  await withJobDatabase(env, (db) =>
+                  const job = await withJobDatabase(env, (db) =>
                     createAnalysisRepository(db).request(
                       { id: event.actorId, email: null },
                       event.workspaceId,
@@ -148,6 +149,9 @@ export async function consumeEventDelivery(env: EventEnvironment, value: unknown
                       { runId, generation },
                     ),
                   );
+                  if (job.status === "queued") {
+                    queuedSummaryId = job.id;
+                  }
                 } catch (error) {
                   // Deleted/stale sources are obsolete events, not jobs to keep retrying.
                   if (
@@ -188,6 +192,10 @@ export async function consumeEventDelivery(env: EventEnvironment, value: unknown
           await withJobDatabase(env, (db) =>
             createActivityRepository(db).complete(claim.id, claim.leaseId),
           );
+          if (queuedSummaryId) {
+            const key = { workspaceId: claim.event.workspaceId, jobId: queuedSummaryId };
+            return () => notifySummaryRuntime(env.SUMMARY_AGENT, key);
+          }
         } catch (error) {
           reportDiagnostic({
             operation: "events.delivery",
@@ -210,11 +218,15 @@ export async function dispatchApplicationEvents(env: EventEnvironment) {
   const pending = await withJobDatabase(env, (db) =>
     createActivityRepository(db).reserveDispatch(),
   );
+  const hints: Promise<void>[] = [];
   for (const delivery of pending) {
     if (!env.EVENT_QUEUE) {
       // Local/incremental deployment fallback uses the exact same receipt path.
       // Let a retry-persistence failure reach the scheduled invocation owner.
-      await consumeEventDelivery(env, { deliveryId: delivery.id });
+      const hint = await consumeEventDelivery(env, { deliveryId: delivery.id });
+      if (hint) {
+        hints.push(hint());
+      }
       continue;
     }
 
@@ -230,4 +242,5 @@ export async function dispatchApplicationEvents(env: EventEnvironment) {
       });
     }
   }
+  await Promise.all(hints);
 }

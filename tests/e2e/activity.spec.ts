@@ -158,6 +158,7 @@ test("activity inbox catches up on live wakeups without replaying history and pe
   await expect(page.getByText("Summary ready", { exact: true })).toBeVisible();
   await expect(page.getByText("Summary ready", { exact: true })).toHaveCount(1);
 
+  await page.getByRole("button", { name: "Dismiss notification", exact: true }).click();
   await activityButton.click();
   const dialog = page.getByRole("dialog", { name: "Activity" });
   const completionRow = dialog

@@ -231,7 +231,7 @@
         "ASSISTANT_ENABLED": "true",
         "ASSISTANT_MODEL": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
         "RESEARCH_ENABLED": "true",
-        "RESEARCH_AUTO_ENABLED": "false",
+        "RESEARCH_AUTO_ENABLED": "true",
         "RESEARCH_AGENT_ENABLED": "true",
         "RESEARCH_DISCOVERY_ENABLED": "true",
         "COMPOSIO_ENABLED": "false",

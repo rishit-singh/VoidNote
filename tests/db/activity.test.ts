@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 import type { ApplicationEventInput } from "../../src/contracts/activity";
 import { appendApplicationEvent, createActivityRepository } from "../../src/db/activity";
@@ -11,6 +11,7 @@ import {
   applicationEvents,
   eventDeliveries,
 } from "../../src/db/activity-schema";
+import { consumeEventDelivery } from "../../src/events/runtime";
 import { db, setupDatabase, teardownDatabase, workspace } from "./fixture";
 
 before(setupDatabase);
@@ -102,6 +103,39 @@ void test("notification publication replay and read acknowledgement are idempote
   await repo.markRead(principal, workspaceId, event.id);
   await repo.markRead(principal, workspaceId, event.id);
   assert.equal((await repo.list(principal, workspaceId)).unreadCount, 0);
+});
+
+void test("an unknown subscriber retries without suppressing its notification sibling", async () => {
+  const { event, principal, workspaceId } = await eventFixture("transcript.ready");
+  await db.transaction((tx) => appendApplicationEvent(tx, event));
+  const [unknown] = await db
+    .update(eventDeliveries)
+    .set({ subscriber: sql`'future-subscriber'` })
+    .where(
+      and(
+        eq(eventDeliveries.eventId, event.id),
+        eq(eventDeliveries.subscriber, "automatic-summary-v1"),
+      ),
+    )
+    .returning();
+  const [notification] = await db
+    .select()
+    .from(eventDeliveries)
+    .where(
+      and(eq(eventDeliveries.eventId, event.id), eq(eventDeliveries.subscriber, "activity-v1")),
+    );
+  assert.ok(unknown && notification);
+  const env = { HYPERDRIVE: { connectionString: process.env.TEST_DATABASE_URL! } as Hyperdrive };
+  await consumeEventDelivery(env, { deliveryId: unknown.id });
+  await consumeEventDelivery(env, { deliveryId: notification.id });
+  const [pending] = await db
+    .select()
+    .from(eventDeliveries)
+    .where(eq(eventDeliveries.id, unknown.id));
+  assert.equal(pending?.status, "pending");
+  assert.equal(pending?.completedAt, null);
+  assert.equal(await repo.claim(unknown.id), null);
+  assert.equal((await repo.list(principal, workspaceId)).items.length, 1);
 });
 
 void test("change feed includes quiet mutations while inbox contains only useful outcomes", async () => {

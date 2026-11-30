@@ -171,6 +171,10 @@ export async function consumeEventDelivery(env: EventEnvironment, value: unknown
           });
         }
       }
+    } else {
+      throw Object.assign(new Error("No handler for this event subscriber."), {
+        code: "unsupported_subscriber",
+      });
     }
     await withJobDatabase(env, (db) =>
       createActivityRepository(db).complete(claim.id, claim.leaseId),

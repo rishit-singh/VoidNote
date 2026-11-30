@@ -214,4 +214,16 @@ Commit `30759eccd8cdbeb3082ba5b3dfc072169f1e0d47` was pushed to PR #18.
 Staging run `46300475918` stopped at lint with Node's 4 GiB heap exhausted;
 migration and deployment did not run. The lint command now explicitly allows a
 6 GiB heap for its seven TypeScript programs, retaining all existing lint rules.
-The corrected command and a new staging run must pass before delivery is claimed.
+Staging run [46305258217](https://github.com/rishit-singh/VoidNote/actions/runs/46305258217)
+subsequently deployed `293249f` and passed health checks. Connected tracing
+followed at `27caac3`. Automatic research was disabled in that deployment.
+
+### Failed publication replay — November 30 UTC
+
+For staging job `898b5a71-c602-4824-9ab3-67ae2492fb03`, the final-answer tool
+returned a six-claim draft. Offline replay used the original R2 context, checked
+against the SHA-256 in the workflow's pinned reference, and the original
+128,000-byte output limit. The core summary passed. V9 rejected profile links
+without a cited name anchor; V10 produced the summary with incomplete research
+and no admissible research groups. No inference was repeated or hosted job
+modified. This diagnoses this job, not every failed publication.

@@ -159,7 +159,8 @@ export function People({
           <div className="flex items-center gap-4">
             <Link
               href={profileId ? "/profiles" : "/"}
-              className="text-[12px] text-vn-muted min-[1101px]:hidden"
+              aria-label={profileId ? "Back to profiles" : "Back to home"}
+              className="text-[12px] text-vn-muted min-[761px]:hidden"
             >
               {profileId ? "← Profiles" : "← Home"}
             </Link>
@@ -401,7 +402,7 @@ export function People({
                 </EmptyHeader>
                 <div className="flex flex-wrap gap-2">
                   <Button asChild variant="outline">
-                    <Link href="/profiles" className={cn(!editorOnly && "min-[1101px]:hidden")}>
+                    <Link href="/profiles" className={cn(!editorOnly && "min-[761px]:hidden")}>
                       Back to profiles
                     </Link>
                   </Button>
@@ -416,7 +417,7 @@ export function People({
                   <span>{recordError}</span>
                   <div className="flex gap-2">
                     <Button asChild variant="outline">
-                      <Link href="/profiles" className={cn(!editorOnly && "min-[1101px]:hidden")}>
+                      <Link href="/profiles" className={cn(!editorOnly && "min-[761px]:hidden")}>
                         Back to profiles
                       </Link>
                     </Button>
@@ -433,7 +434,7 @@ export function People({
                 </p>
                 <Skeleton className="h-16 w-full" aria-hidden="true" />
                 <Button asChild variant="ghost">
-                  <Link href="/profiles" className={cn(!editorOnly && "min-[1101px]:hidden")}>
+                  <Link href="/profiles" className={cn(!editorOnly && "min-[761px]:hidden")}>
                     Back to profiles
                   </Link>
                 </Button>

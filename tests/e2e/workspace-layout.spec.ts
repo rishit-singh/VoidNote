@@ -58,8 +58,12 @@ async function wheelOverflow(page: Page, region: Locator) {
   );
   await region.scrollIntoViewIfNeeded();
   await region.hover();
+  await region.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  const before = await region.evaluate((element) => element.scrollTop);
   await page.mouse.wheel(0, 420);
-  await expect.poll(() => region.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await expect.poll(() => region.evaluate((element) => element.scrollTop)).toBeGreaterThan(before);
 }
 
 async function scrollToEnd(region: Locator) {
@@ -84,15 +88,29 @@ async function expectReadableLandscapeEditor(page: Page, title: string) {
   for (const tab of await tabs.getByRole("tab").all()) {
     await expect(tab).toBeInViewport({ ratio: 1 });
   }
-  const transcript = page.getByRole("tabpanel", { name: "Transcript", exact: true });
+  const contentRegion = page.getByRole("region", { name: "Note content", exact: true });
   // Two readable lines: a merely positive 1px pane still leaves the editor unusable.
-  expect(await transcript.evaluate((element) => element.clientHeight)).toBeGreaterThanOrEqual(48);
-  const content = await box(transcript);
+  expect(await contentRegion.evaluate((element) => element.clientHeight)).toBeGreaterThanOrEqual(
+    48,
+  );
+  const content = await box(contentRegion);
   expect(content.y).toBeGreaterThanOrEqual(tabsBox.y + tabsBox.height - 1);
   expect(content.y + content.height).toBeLessThanOrEqual(editor.y + editor.height + 1);
   const recorder = page.getByRole("region", { name: "Audio recorder", exact: true });
   const recorderBox = await box(recorder);
   expect(content.y + content.height).toBeLessThanOrEqual(recorderBox.y + 1);
+  const transcript = page.getByRole("tabpanel", { name: "Transcript", exact: true });
+  await contentRegion.evaluate((element) => {
+    const panel = element.querySelector('[role="tabpanel"]');
+    if (panel) {
+      element.scrollTop += panel.getBoundingClientRect().top - element.getBoundingClientRect().top;
+    }
+  });
+  const transcriptBox = await box(transcript);
+  const visibleTranscriptHeight =
+    Math.min(content.y + content.height, transcriptBox.y + transcriptBox.height) -
+    Math.max(content.y, transcriptBox.y);
+  expect(visibleTranscriptHeight).toBeGreaterThanOrEqual(48);
   await expect(recorder).toBeInViewport({ ratio: 1 });
   for (const control of await recorder.getByRole("button").all()) {
     await expect(control).toBeInViewport({ ratio: 1 });
@@ -269,8 +287,9 @@ for (const viewport of [
     await page.goto(`/notes/${note.id}`);
     const title = page.getByLabel("Title", { exact: true });
     await expect(title).toHaveValue(note.title);
-    const region = page.getByRole("tabpanel", { name: "Transcript", exact: true });
-    await expect(region.getByText(/^Passage 32\./)).toBeVisible();
+    const region = page.getByRole("region", { name: "Note content", exact: true });
+    const transcript = page.getByRole("tabpanel", { name: "Transcript", exact: true });
+    await expect(transcript.getByText(/^Passage 32\./)).toBeVisible();
     const titleBox = await box(title);
     const actions = page.getByRole("button", { name: "Note actions", exact: true });
     const actionsBox = await box(actions);
@@ -282,12 +301,12 @@ for (const viewport of [
     const recorderBox = await box(recorder);
     await wheelOverflow(page, region);
     await scrollToEnd(region);
-    const more = region.getByRole("button", { name: "Load more", exact: true });
+    const more = transcript.getByRole("button", { name: "Load more", exact: true });
     await expect(more).toBeInViewport({ ratio: 1 });
     await more.click();
-    await expect(region.getByText(/^Passage 33\./)).toBeVisible();
+    await expect(transcript.getByText(/^Passage 33\./)).toBeVisible();
     await scrollToEnd(region);
-    await expect(region.getByText(/^Passage 33\./)).toBeInViewport({ ratio: 1 });
+    await expect(transcript.getByText(/^Passage 33\./)).toBeInViewport({ ratio: 1 });
     await expectStationary(title, titleBox);
     await expectStationary(actions, actionsBox);
     await expectStationary(recorder, recorderBox);
@@ -327,7 +346,7 @@ for (const width of [390, 761]) {
       ratio: 1,
     });
     const recorder = await box(page.getByRole("region", { name: "Audio recorder", exact: true }));
-    const content = await box(page.getByRole("tabpanel", { name: "Transcript", exact: true }));
+    const content = await box(page.getByRole("region", { name: "Note content", exact: true }));
     expect(content.height).toBeGreaterThan(0);
     expect(content.y + content.height).toBeLessThanOrEqual(recorder.y + 1);
     if (width <= 760) {
@@ -349,17 +368,18 @@ test("760×320 landscape retains a readable, scrollable transcript below contain
   await page.goto(`/notes/${note.id}`);
   await expect(page.getByRole("button", { name: "Play audio", exact: true })).toBeEnabled();
   const transcript = page.getByRole("tabpanel", { name: "Transcript", exact: true });
+  const content = page.getByRole("region", { name: "Note content", exact: true });
   await expect(transcript.getByText(/^Passage 32\./)).toBeVisible();
   await expectReadableLandscapeEditor(page, note.title);
   const title = page.getByLabel("Title", { exact: true });
   const titleBox = await box(title);
-  await wheelOverflow(page, transcript);
-  await scrollToEnd(transcript);
+  await wheelOverflow(page, content);
+  await scrollToEnd(content);
   const more = transcript.getByRole("button", { name: "Load more", exact: true });
   await expect(more).toBeInViewport({ ratio: 1 });
   await more.click();
   await expect(transcript.getByText(/^Passage 33\./)).toBeVisible();
-  await scrollToEnd(transcript);
+  await scrollToEnd(content);
   await expect(transcript.getByText(/^Passage 33\./)).toBeInViewport({ ratio: 1 });
   await expectStationary(title, titleBox);
   await expectReadableLandscapeEditor(page, note.title);
@@ -398,10 +418,11 @@ test.describe("landscape with active microphone capture", () => {
       page.getByRole("link", { name: "Open recording note", exact: true }),
     ).toHaveAttribute("href", `/notes/${owner.id}`);
     const transcript = page.getByRole("tabpanel", { name: "Transcript", exact: true });
+    const content = page.getByRole("region", { name: "Note content", exact: true });
     await expect(transcript.getByText(/^Passage 32\./)).toBeVisible();
     await expectReadableLandscapeEditor(page, transcriptNote.title);
-    await wheelOverflow(page, transcript);
-    await scrollToEnd(transcript);
+    await wheelOverflow(page, content);
+    await scrollToEnd(content);
     await expect(transcript.getByRole("button", { name: "Load more", exact: true })).toBeInViewport(
       { ratio: 1 },
     );
@@ -457,7 +478,10 @@ for (const width of [390, 1100, 1101]) {
     await expect(page.getByLabel("Display name", { exact: true })).toHaveValue(
       people[35]!.displayName,
     );
-    const details = page.getByRole("region", { name: "Profile details", exact: true });
+    const details = page.getByRole("region", { name: "Profile pane", exact: true });
+    await details.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished));
+    });
     const detailHeading = page.getByRole("heading", { name: people[35]!.displayName, exact: true });
     const detailHeadingBox = await box(detailHeading);
     if (width <= 1100) {

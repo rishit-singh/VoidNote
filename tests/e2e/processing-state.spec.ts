@@ -149,7 +149,7 @@ async function processingFixture(page: Page, workspace: WorkspaceFixture) {
     }
     return route.fallback();
   });
-  const panel = page.getByRole("region", { name: "Transcript content", exact: true });
+  const panel = page.getByRole("region", { name: "Transcript", exact: true });
   const open = async () => {
     await page.goto(`/notes/${note.id}`);
     await expect(

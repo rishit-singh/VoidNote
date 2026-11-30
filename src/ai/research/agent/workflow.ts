@@ -16,7 +16,10 @@ import { type TraceCarrier, withTraceContext } from "../../../telemetry/context"
 import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { executionTrace } from "../../../telemetry/execution";
 import type { ResearchWorkflowAgent, ResearchWorkflowAgentEnvironment } from "./agent";
-import { researchWorkflowCorrectionInstructions } from "./instructions";
+import {
+  researchWorkflowAssignmentPrompt,
+  researchWorkflowCorrectionInstructions,
+} from "./instructions";
 
 const MAX_FEEDBACK_CHARACTERS = 1000;
 
@@ -104,13 +107,6 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
       };
     });
 
-    const initialPrompt = [
-      "Investigate the authorized assignment and return a complete structured report candidate.",
-      `Assignment: ${execution.scope.question}`,
-      `Admitted questions: ${JSON.stringify(execution.scope.questions)}`,
-      `Timeframe: ${JSON.stringify(execution.scope.timeframe)}`,
-    ].join("\n");
-
     let candidate: ResearchWorkflowCandidate | undefined;
 
     let feedback = "";
@@ -118,13 +114,17 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
     try {
       candidate = researchWorkflowCandidateSchema.parse(
         await step.prompt("investigate", {
-          prompt: initialPrompt,
+          prompt: researchWorkflowAssignmentPrompt(execution.scope, execution.policy),
           output: researchWorkflowCandidateSchema,
           timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
           cancelOnTimeout: true,
         }),
       );
-      feedback = researchWorkflowCandidateFeedback(execution.scope, candidate).join("\n");
+      feedback = researchWorkflowCandidateFeedback(
+        execution.scope,
+        candidate,
+        execution.policy.investigatorPromptVersion,
+      ).join("\n");
     } catch (error) {
       // Think's final tool uses a JSON Schema without a runtime validator.
       // Its completed submission may therefore contain incomplete arguments;
@@ -162,7 +162,7 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
     try {
       corrected = await step.prompt("correct-candidate", {
         key: "correction-1",
-        prompt: researchWorkflowCorrectionInstructions(initialPrompt, feedback),
+        prompt: researchWorkflowCorrectionInstructions(execution.scope, execution.policy, feedback),
         output: researchWorkflowCandidateSchema,
         timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
         cancelOnTimeout: true,
@@ -178,11 +178,15 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
     }
 
     candidate = researchWorkflowCandidateSchema.parse(corrected);
-    feedback = researchWorkflowCandidateFeedback(execution.scope, candidate).join("\n");
+    feedback = researchWorkflowCandidateFeedback(
+      execution.scope,
+      candidate,
+      execution.policy.investigatorPromptVersion,
+    ).join("\n");
 
     if (feedback) {
       throw new NonRetryableError(
-        `The corrected report still does not cover the admitted questions: ${feedback.slice(0, MAX_FEEDBACK_CHARACTERS)}`,
+        `The corrected report failed validation: ${feedback.slice(0, MAX_FEEDBACK_CHARACTERS)}`,
       );
     }
 

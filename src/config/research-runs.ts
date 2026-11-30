@@ -13,6 +13,7 @@ export const RESEARCH_OPERATION_PAYLOAD_MAX_BYTES = 50_000;
 export const RESEARCH_PUBLICATION_PAYLOAD_MAX_BYTES = 45_000;
 
 export const researchRunPolicySchema = researchPolicySchema.extend({
+  investigatorPromptVersion: z.literal("fact-check-v1").optional(),
   executionVersion: z
     .enum(["workflow-v1", "research-agent-v2", "research-workflow-v3"])
     .default("workflow-v1"),
@@ -57,5 +58,10 @@ export function readResearchRunPolicy(
     return null;
   }
 
-  return pinResearchRunPolicy(configured, agent ? "research-workflow-v3" : "workflow-v1");
+  return agent
+    ? pinResearchRunPolicy(
+        { ...configured, investigatorPromptVersion: "fact-check-v1" },
+        "research-workflow-v3",
+      )
+    : pinResearchRunPolicy(configured, "workflow-v1");
 }

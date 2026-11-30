@@ -18,6 +18,14 @@ import {
   type ResearchAgentToolPorts,
 } from "../../src/server/research/tool-operations";
 import { researchWorkflowReadInputSchema } from "../../src/contracts/research/workflow";
+import {
+  researchWorkflowAssignmentPrompt,
+  researchWorkflowInstructions,
+} from "../../src/ai/research/agent/instructions";
+import {
+  pinResearchRunPolicy,
+  PROFILE_RESEARCH_MAX_QUESTIONS,
+} from "../../src/config/research-runs";
 
 type ModelParams = Parameters<typeof boundResearchModelContext>[0];
 
@@ -117,9 +125,102 @@ void test("an overflowing actual context closes research with the typed final-an
   assert.ok(researchModelInputBound(bounded) <= policy.maxInputTokens);
 });
 
-void test("real tool schemas and six complete evidence pages retain follow-up tools below 64000", async () => {
-  const tools = createResearchWorkflowTools({} as ResearchAgentServices, {} as ResearchAgentScope);
-  const original = request(Array.from({ length: 6 }, () => "e".repeat(4000)));
+void test("both investigator pins retain six complete evidence pages and follow-up tools for a full personal batch", async (t) => {
+  const noteId = crypto.randomUUID();
+  const personId = crypto.randomUUID();
+  const snapshotId = crypto.randomUUID();
+  const questions = Array.from({ length: PROFILE_RESEARCH_MAX_QUESTIONS }, (_, i) => ({
+    id: crypto.randomUUID(),
+    key: `r${i + 1}`,
+    maxAgeDays: 7,
+    question: `Did Morgan conduct inspection ${i + 1} at the north bridge in June?`,
+  }));
+  const claims = questions.map(({ key, question }, i) => ({
+    key,
+    statement: question,
+    personKeys: ["p1"],
+    citations: [
+      {
+        evidenceId: crypto.randomUUID(),
+        quote: `According to the log, Morgan conducted inspection ${i + 1} at the north bridge in June.`,
+      },
+    ],
+  }));
+  const details = claims.map(({ statement, citations }) => ({ text: statement, citations }));
+  const scope: ResearchAgentScope = {
+    noteId,
+    personId,
+    runId: crypto.randomUUID(),
+    workspaceId: crypto.randomUUID(),
+    actorId: crypto.randomUUID(),
+    operationId: "fixture",
+    question: "Check the selected inspection claims for Morgan.",
+    questions,
+    sourceUrls: [],
+    discoverSources: true,
+    timeframe: { mode: "historical" },
+    summaryContext: {
+      snapshotId,
+      claims,
+      summary: {
+        id: crypto.randomUUID(),
+        noteId,
+        jobId: crypto.randomUUID(),
+        version: 1,
+        snapshotId,
+        source: {
+          noteId,
+          recordingId: crypto.randomUUID(),
+          runId: crypto.randomUUID(),
+          generation: 1,
+        },
+        analysis: {
+          quickSummary: [
+            {
+              text: "The interview described Morgan's inspection history.",
+              citations: claims[0]!.citations,
+            },
+          ],
+          detailedSummary: details,
+          keywords: ["inspection"],
+          decisions: [],
+          nextSteps: [],
+          keyMoments: [],
+          participants: [],
+          engagement: { observations: [], limitations: [] },
+          agendaAssessment: [],
+          memoryCandidates: [],
+          overlapFindings: [],
+          uncertainties: [],
+        },
+        provenance: {
+          model: "fixture",
+          promptVersion: "summary-v12",
+          schemaVersion: "summary-v1",
+          policyVersion: "summary-proof-v1",
+        },
+        createdAt: "2026-11-01T12:00:00Z",
+      },
+    },
+  };
+  const legacy = pinResearchRunPolicy(
+    {
+      version: "research-v1",
+      promptVersion: "research-extract-v2",
+      provider: "workers-ai",
+      model: "fixture",
+      maxQuestions: questions.length,
+    },
+    "research-workflow-v3",
+  );
+  const current = pinResearchRunPolicy({ ...legacy, investigatorPromptVersion: "fact-check-v1" });
+  const tools = createResearchWorkflowTools({} as ResearchAgentServices, scope);
+  const original = request(
+    Array.from({ length: 6 }, (_, i) =>
+      `Morgan signed inspection record ${i + 1} on June 2.`.padEnd(4000, "."),
+    ),
+  );
+  original.maxOutputTokens = legacy.maxOutputTokens;
   original.tools = [
     ...(await Promise.all(
       Object.entries(tools).map(async ([name, definition]) => ({
@@ -144,13 +245,29 @@ void test("real tool schemas and six complete evidence pages retain follow-up to
       message.content = message.content.filter((part) => part.type === "tool-call");
     }
   }
-  assert.ok(researchModelInputBound(original) > policy.maxInputTokens / 2);
-  assert.ok(researchModelInputBound(original) < policy.maxInputTokens);
-  const bounded = boundResearchModelContext(original, policy, false);
-
-  assert.deepEqual(bounded.tools, original.tools);
-  assert.deepEqual(bounded.toolChoice, { type: "required" });
-  assert.deepEqual(bounded.prompt, original.prompt);
+  for (const pinned of [legacy, current]) {
+    const assignment = researchWorkflowAssignmentPrompt(scope, pinned);
+    const system = researchWorkflowInstructions(scope, pinned);
+    if (pinned.investigatorPromptVersion) {
+      const data = JSON.parse(assignment.split("\n")[1]!) as Pick<
+        ResearchAgentScope,
+        "summaryContext"
+      > & { assignment: string };
+      assert.deepEqual(data.summaryContext, scope.summaryContext);
+      assert.equal(data.assignment, scope.question);
+      assert.ok(!system.includes(snapshotId));
+      assert.ok(!system.includes(claims[0]!.citations[0]!.quote));
+    }
+    original.prompt[0] = { role: "system", content: system };
+    original.prompt[1] = { role: "user", content: [{ type: "text", text: assignment }] };
+    const bound = researchModelInputBound(original);
+    t.diagnostic(`${pinned.investigatorPromptVersion ?? "legacy"} input bound: ${bound}`);
+    assert.ok(bound > pinned.maxInputTokens / 2 && bound < pinned.maxInputTokens);
+    const bounded = boundResearchModelContext(original, pinned, false);
+    assert.deepEqual(bounded.tools, original.tools);
+    assert.deepEqual(bounded.toolChoice, { type: "required" });
+    assert.deepEqual(bounded.prompt, original.prompt);
+  }
 });
 
 void test("oversized multibyte tool batch fits pinned context with exact prefix offsets", () => {

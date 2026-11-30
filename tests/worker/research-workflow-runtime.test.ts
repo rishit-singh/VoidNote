@@ -299,6 +299,7 @@ function startWorker(t: TestContext, scenario: CandidateScenario = "coverage") {
             budgetId: "10000000-0000-4000-8000-000000000006",
             rateVersionId: "10000000-0000-4000-8000-000000000007",
             executionVersion: "research-workflow-v3",
+            ...(scenario === "shape" ? { investigatorPromptVersion: "fact-check-v1" } : {}),
             maxModelSteps: 6,
             maxSearchCalls: 4,
             maxToolCalls: 12,
@@ -577,8 +578,17 @@ void test(
     assert.equal(worker.admitted.length, 3);
     assert.equal(worker.settledUsage.length, 3);
     const firstRequest = worker.modelCalls[0] as {
+      messages: Array<{ role: string; content: string }>;
       tools: Array<{ function: { name: string; parameters: { required: string[] } } }>;
     };
+    const system = firstRequest.messages.find((message) => message.role === "system");
+    assert.ok(system);
+    assert.ok(!system.content.includes(firstQuestionId));
+    assert.ok(
+      firstRequest.messages.some(
+        (message) => message.role === "user" && message.content.includes(firstQuestionId),
+      ),
+    );
     const finalTool = firstRequest.tools.find(
       (entry) => entry.function.name === "think_final_answer",
     );
@@ -604,6 +614,13 @@ void test(
     );
 
     assert.ok(evidenceMessage, "The correction turn inherits the completed evidence tool result.");
+    const repair = correctionRequest.messages.findLast((message) => message.role === "user");
+    assert.ok(repair);
+    for (const { id, question } of citedQuestions) {
+      assert.ok(repair.content.includes(id));
+      assert.ok(repair.content.includes(question));
+    }
+    assert.ok(!repair.content.includes("Investigate the current status and evidence limits."));
     assert.deepEqual(JSON.parse(evidenceMessage.content), [
       {
         ok: true,

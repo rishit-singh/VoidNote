@@ -96,6 +96,7 @@ const historical = contract(summaryAnalysisV1Schema, (analysis, context) => ({
   researchTargets: null,
 }));
 const concise = contract(summaryDraftV7Schema, conciseDraft);
+const subjectAware = excerptContract("summary-research-v2");
 const contracts = {
   "summary-v1": historical,
   "summary-v2": historical,
@@ -114,7 +115,8 @@ const contracts = {
     researchTargets: collectSummaryResearchTargets(draft.researchTargets, context),
   })),
   "summary-v11": excerptContract("summary-research-v1"),
-  "summary-v12": excerptContract("summary-research-v2"),
+  "summary-v12": subjectAware,
+  "summary-v13": subjectAware,
 } satisfies Record<SummaryPromptVersion, unknown>;
 
 function pinnedContract(version: string) {

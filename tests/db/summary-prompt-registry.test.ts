@@ -5,10 +5,14 @@ import { test } from "node:test";
 import { SUMMARY_PROMPT_VERSION } from "../../src/contracts/analysis";
 import { summaryPolicy, summaryPolicySchema } from "../../src/ai/runtime";
 import {
+  renderSummaryPrompt,
   resolveSummaryPrompt,
   summaryInstructions,
   summaryPromptRegistry,
 } from "../../src/ai/summary/instructions";
+import { summaryModelOutputSchema } from "../../src/ai/summary/output";
+import { summaryUsesExcerptIds } from "../../src/contracts/analysis/summaries";
+import { summaryQualityFixtures } from "./fixtures/summary-quality";
 
 void test("resolves frozen historical and current prompts", () => {
   for (const version of ["summary-unknown", "__proto__", "constructor", "toString"]) {
@@ -41,7 +45,7 @@ void test("resolves frozen historical and current prompts", () => {
     createHash("sha256").update(resolveSummaryPrompt("summary-v2").user).digest("hex"),
     "c885f818ef0e816a59799f6c3f61a888d141bec5244100000c546653f9119abb",
   );
-  assert.equal(SUMMARY_PROMPT_VERSION, "summary-v12");
+  assert.equal(SUMMARY_PROMPT_VERSION, "summary-v13");
   assert.equal(resolveSummaryPrompt("summary-v3"), summaryPromptRegistry["summary-v3"]);
   assert.equal(
     createHash("sha256").update(resolveSummaryPrompt("summary-v3").system).digest("hex"),
@@ -83,7 +87,7 @@ void test("resolves frozen historical and current prompts", () => {
   );
 });
 
-void test("v6 remains frozen and new v12 jobs retain the bounded one-step policy", () => {
+void test("v6 remains frozen and new v13 jobs retain the bounded one-step policy", () => {
   const prompt = resolveSummaryPrompt("summary-v6");
   assert.match(prompt.system, /summary-v6/u);
   assert.match(
@@ -104,7 +108,7 @@ void test("v6 remains frozen and new v12 jobs retain the bounded one-step policy
   );
 
   const policy = summaryPolicy("@cf/fixture/summary", "10000000-0000-4000-8000-000000000001");
-  assert.equal(policy.promptVersion, "summary-v12");
+  assert.equal(policy.promptVersion, "summary-v13");
   assert.equal(policy.maxSteps, 1);
   assert.equal(policy.reasoningEffort, "none");
   assert.equal(policy.maxOutputTokens, 8192);
@@ -126,4 +130,24 @@ void test("v7 prompt templates are immutable", () => {
     createHash("sha256").update(prompt.user).digest("hex"),
     "007c1b91bc10100e3d8d3620213b2de39f574da80355a6e0a59f48d8743c6533",
   );
+});
+
+void test("v13 changes research extraction while preserving the v12 excerpt and output contracts", () => {
+  const context = summaryQualityFixtures[0]!.context;
+  const historical = renderSummaryPrompt("summary-v12", context);
+  const current = renderSummaryPrompt("summary-v13", context);
+  assert.equal(
+    createHash("sha256").update(historical.system).digest("hex"),
+    "867dfe74130ec9e12b57a8192d2525b5c1b2bf6180ca6ebbda5d35e7d338995a",
+  );
+  assert.equal(
+    createHash("sha256").update(resolveSummaryPrompt("summary-v12").user).digest("hex"),
+    "a977a5cab5e57508fe06a61328722b2b0e24ed6c077118adf560f597fafd19ef",
+  );
+  assert.match(current.system, /shortest self-contained proposition/u);
+  assert.equal(current.user, historical.user);
+  assert.match(current.user, /"excerpts":\[\[1,/u);
+  assert.ok(summaryUsesExcerptIds("summary-v12"));
+  assert.ok(summaryUsesExcerptIds("summary-v13"));
+  assert.equal(summaryModelOutputSchema("summary-v13"), summaryModelOutputSchema("summary-v12"));
 });

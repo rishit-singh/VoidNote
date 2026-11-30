@@ -38,7 +38,7 @@ const stageLabels: Record<ResearchRunDetail["stage"], string> = {
 };
 
 const outcomeLabels = {
-  supported: "Supported",
+  supported: "Finding supported by evidence",
   conflicting: "Conflicting evidence",
   "insufficient-evidence": "Insufficient evidence",
   failed: "Could not verify",
@@ -86,10 +86,19 @@ export function RunStatus({ run }: { run: ResearchRunDetail }) {
 export function RunFinding({ finding }: { finding: ResearchRunDetail["findings"][number] }) {
   return (
     <article className="flex flex-col gap-2">
-      <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1">
-        <h3 className="min-w-0 flex-1 break-words font-medium">{finding.question}</h3>
+      <h3 className="break-words font-medium">
+        <span className="text-muted-foreground">Checked: </span>
+        {finding.question}
+      </h3>
+      <div className="flex flex-col gap-1">
+        {finding.statement && <p className="text-sm leading-6">{finding.statement}</p>}
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="outline">{outcomeLabels[finding.outcome]}</Badge>
+          <Badge variant="outline">
+            {finding.outcome === "supported" &&
+            (!finding.statement?.trim() || !finding.citations.length)
+              ? "Evidence incomplete"
+              : outcomeLabels[finding.outcome]}
+          </Badge>
           {finding.classification && (
             <Badge variant="secondary">
               {finding.classification === "deduction" ? "Deduction" : "Direct evidence"}
@@ -97,7 +106,6 @@ export function RunFinding({ finding }: { finding: ResearchRunDetail["findings"]
           )}
         </div>
       </div>
-      {finding.statement && <p className="text-sm leading-6">{finding.statement}</p>}
       {finding.explanation && (
         <p className="text-sm leading-6 text-muted-foreground">{finding.explanation}</p>
       )}

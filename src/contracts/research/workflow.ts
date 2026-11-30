@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import type { ResearchRunPolicy } from "../../config/research-runs";
 import type { ResearchAgentScope } from "./agent";
 import { evidenceLookupInputSchema, evidenceReadInputSchema } from "./agent";
 import { researchRunFindingSchema } from "./runs";
@@ -79,6 +80,7 @@ export type ResearchWorkflowFindingBatchInput = z.infer<
 export function researchWorkflowCandidateFeedback(
   scope: Pick<ResearchAgentScope, "questions">,
   candidate: ResearchWorkflowCandidate,
+  investigatorPromptVersion?: ResearchRunPolicy["investigatorPromptVersion"],
 ): string[] {
   const required = new Set(scope.questions.map(({ id }) => id));
 
@@ -94,6 +96,16 @@ export function researchWorkflowCandidateFeedback(
     }
 
     seen.add(finding.questionId);
+
+    if (
+      investigatorPromptVersion === "fact-check-v1" &&
+      finding.outcome === "supported" &&
+      (!finding.statement?.trim() || finding.citations.length === 0)
+    ) {
+      feedback.push(
+        `Supported finding ${finding.questionId} requires a nonblank statement and at least one citation.`,
+      );
+    }
   }
 
   for (const question of scope.questions) {

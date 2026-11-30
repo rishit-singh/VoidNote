@@ -94,15 +94,24 @@ after(teardownDatabase);
 
 void describe("research-run repository persistence", () => {
   void it("replays exact command receipts and rejects command-ID payload reuse", async () => {
-    const fixture = await acceptedRun();
+    const historical = pinResearchRunPolicy(directPolicy, "research-workflow-v3");
+    const current = pinResearchRunPolicy({
+      ...historical,
+      investigatorPromptVersion: "fact-check-v1",
+    });
+    const fixture = await acceptedRun({}, historical);
     const replay = await runs.request(fixture.principal, fixture.input, null);
 
     assert.deepEqual(replay, fixture.accepted);
+    assert.deepEqual(
+      await runs.request(fixture.principal, fixture.input, current),
+      fixture.accepted,
+    );
     await assert.rejects(
       runs.request(
         fixture.principal,
         { ...fixture.input, question: "A different question with the same command ID." },
-        directPolicy,
+        current,
       ),
       (error: { code?: string }) => error.code === "conflict",
     );
@@ -113,6 +122,21 @@ void describe("research-run repository persistence", () => {
       .where(eq(researchRunCommands.workspaceId, fixture.workspaceId));
     assert.equal(receipts.length, 1);
     assert.equal(receipts[0]?.runId, fixture.accepted.id);
+    const newCommand = () =>
+      runs.request(fixture.principal, { ...fixture.input, commandId: randomUUID() }, current);
+    const afterRollout = await newCommand();
+    assert.notEqual(afterRollout.id, fixture.accepted.id);
+    assert.equal((await newCommand()).id, afterRollout.id);
+    const rollback = await runs.request(
+      fixture.principal,
+      { ...fixture.input, commandId: randomUUID() },
+      historical,
+    );
+    assert.equal(
+      rollback.id,
+      fixture.accepted.id,
+      "The newer intervening pin cannot hide a reusable run.",
+    );
   });
 
   void it("reuses one active run for concurrent semantic requests with distinct command IDs", async () => {

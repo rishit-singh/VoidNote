@@ -336,6 +336,8 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
     const payload = { ...input, originTurnId: originTurnId ?? null };
 
+    const inputIdentity = canonical(requestIdentity(payload));
+
     const admissionPolicy =
       policy && input.factRequests
         ? { ...policy, maxQuestions: PROFILE_RESEARCH_MAX_QUESTIONS }
@@ -351,7 +353,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         sql`select pg_advisory_xact_lock(hashtextextended(${`research-run:${input.workspaceId}:${input.commandId}`}, 0))`,
       );
       await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`research-run-dedup:${input.workspaceId}:${principal.id}:${canonical(requestIdentity(payload))}`}, 0))`,
+        sql`select pg_advisory_xact_lock(hashtextextended(${`research-run-dedup:${input.workspaceId}:${principal.id}:${inputIdentity}`}, 0))`,
       );
       const [receipt] = await tx
         .select()
@@ -478,23 +480,22 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         .orderBy(desc(researchRuns.createdAt))
         .limit(50);
 
-      const duplicate = recent.find(
-        (run) =>
-          canonical(requestIdentity(run.payload)) === canonical(requestIdentity(payload)) &&
-          run.personRevision === (personContext?.personRevision ?? null) &&
-          run.contactRevision === (personContext?.contactRevision ?? null),
-      );
+      const pinnedPolicy = admissionPolicy ? researchRunPolicySchema.parse(admissionPolicy) : null;
 
-      if (
-        duplicate &&
-        admissionPolicy &&
-        canonical(researchRunPolicySchema.parse(duplicate.policy)) ===
-          canonical(researchRunPolicySchema.parse(admissionPolicy))
-      ) {
-        const sameRequest =
-          canonical(requestIdentity(duplicate.payload)) === canonical(requestIdentity(payload));
+      const policyIdentity = pinnedPolicy && canonical(pinnedPolicy);
 
-        const reusableActive = sameRequest && ["queued", "running"].includes(duplicate.status);
+      const duplicate =
+        pinnedPolicy &&
+        recent.find(
+          (run) =>
+            canonical(requestIdentity(run.payload)) === inputIdentity &&
+            run.personRevision === (personContext?.personRevision ?? null) &&
+            run.contactRevision === (personContext?.contactRevision ?? null) &&
+            canonical(researchRunPolicySchema.parse(run.policy)) === policyIdentity,
+        );
+
+      if (duplicate) {
+        const reusableActive = ["queued", "running"].includes(duplicate.status);
 
         const storedFacts =
           (
@@ -524,10 +525,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         });
 
         const reusableReport =
-          sameRequest &&
-          duplicate.status === "completed" &&
-          duplicate.report !== null &&
-          reportFresh;
+          duplicate.status === "completed" && duplicate.report !== null && reportFresh;
 
         if (reusableActive || reusableReport) {
           await tx.insert(researchRunCommands).values({
@@ -549,11 +547,9 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         );
       }
 
-      if (!policy) {
+      if (!pinnedPolicy) {
         throw new WorkspaceError("conflict", "Research is not configured.");
       }
-
-      const pinnedPolicy = researchRunPolicySchema.parse(admissionPolicy);
 
       if (input.factRequests && pinnedPolicy.executionVersion !== "research-workflow-v3") {
         throw new WorkspaceError("conflict", "Profile facts require the investigation agent.");

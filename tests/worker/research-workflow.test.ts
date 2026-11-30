@@ -79,6 +79,77 @@ void test("workflow candidate contract excludes failed findings and requires exa
   ]);
 });
 
+void test("fact-check candidates require a cited conclusion for each supported finding even in partial reports", () => {
+  const questions = [
+    {
+      id: scope.questions[0]!.id,
+      question: "Did the archive announce it would release the census scans in June?",
+    },
+    { id: scope.questions[1]!.id, question: "Were the census scans released in June?" },
+  ];
+  const citation = (document: string, excerpt: string) => ({
+    sourceId: crypto.randomUUID(),
+    url: `https://archive.example/${document}`,
+    excerpt,
+    startOffset: 0,
+    endOffset: excerpt.length,
+    retrievedAt: "2026-07-02T00:00:00Z",
+  });
+  const announcement = {
+    questionId: questions[0]!.id,
+    outcome: "supported",
+    statement: "The archive announced a June release.",
+    classification: "direct-evidence",
+    explanation: "The dated announcement sets a release target.",
+    citations: [citation("notice", "We plan to release the census scans in June.")],
+  };
+  const event = {
+    questionId: questions[1]!.id,
+    outcome: "supported",
+    statement: "The scans were still unpublished at the end of June.",
+    classification: "direct-evidence",
+    explanation: "The closing inventory records their publication status.",
+    citations: [citation("june-inventory", "June 30 closing inventory: census scans unpublished.")],
+  };
+  const complete = researchWorkflowCandidateSchema.parse({
+    answer: `${announcement.statement} ${event.statement}`,
+    findings: [announcement, event],
+    quality: "answered",
+    gaps: [],
+    stopReason: "evidence-sufficient",
+  });
+  assert.deepEqual(researchWorkflowCandidateFeedback({ questions }, complete, "fact-check-v1"), []);
+  const partial = researchWorkflowCandidateSchema.parse({
+    ...complete,
+    answer: "The June release was announced. The notice alone does not establish publication.",
+    findings: [
+      announcement,
+      {
+        ...event,
+        outcome: "insufficient-evidence",
+        statement: null,
+        classification: null,
+        explanation: "No publication record is available.",
+        citations: [],
+      },
+    ],
+    quality: "partial",
+    gaps: ["Missing publication record."],
+    stopReason: "insufficient-evidence",
+  });
+  assert.deepEqual(researchWorkflowCandidateFeedback({ questions }, partial, "fact-check-v1"), []);
+  for (const invalid of [{ statement: null }, { statement: "  " }, { citations: [] }]) {
+    const candidate = researchWorkflowCandidateSchema.parse({
+      ...partial,
+      findings: [{ ...announcement, ...invalid }, partial.findings[1]],
+    });
+    assert.deepEqual(researchWorkflowCandidateFeedback({ questions }, candidate), []);
+    assert.deepEqual(researchWorkflowCandidateFeedback({ questions }, candidate, "fact-check-v1"), [
+      `Supported finding ${announcement.questionId} requires a nonblank statement and at least one citation.`,
+    ]);
+  }
+});
+
 void test("batched searches use stable child receipts, preserve result order, and expose no publication tool", async () => {
   const operations: Array<{ name: string; input: unknown; operationId: string }> = [];
   const services = {

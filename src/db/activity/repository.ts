@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 
 import { eventPolicy, eventRetrySeconds } from "../../config/events";
+import { captureTraceContext } from "../../telemetry/context";
 import {
   activityItemSchema,
   applicationEventInputSchema,
@@ -20,7 +21,13 @@ export async function appendApplicationEvent(tx: Transaction, value: Application
   const event = applicationEventInputSchema.parse(value);
   const [inserted] = await tx
     .insert(applicationEvents)
-    .values({ workspaceId: event.workspaceId, id: event.id, type: event.type, payload: event })
+    .values({
+      workspaceId: event.workspaceId,
+      id: event.id,
+      type: event.type,
+      payload: event,
+      traceContext: captureTraceContext(),
+    })
     .onConflictDoNothing()
     .returning({ id: applicationEvents.id });
 
@@ -311,6 +318,7 @@ export function createActivityRepository(db: Database) {
           leaseId,
           attempts: row.attempts + 1,
           event: applicationEventInputSchema.parse(event.payload),
+          traceContext: event.traceContext,
         };
       });
     },

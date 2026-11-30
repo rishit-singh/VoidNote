@@ -16,6 +16,7 @@ import {
   assistantProfileMutationSchema,
 } from "../../contracts/assistant/lineage";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
+import { captureTraceContext, type TraceCarrier, withTraceContext } from "../../telemetry/context";
 import {
   assistantArtifactPublications,
   assistantArtifacts,
@@ -374,6 +375,7 @@ export function createTurnOperations(db: Database) {
       turnId: string,
       text: string,
       policy: unknown,
+      traceContext?: TraceCarrier,
     ): Promise<AssistantTurn> {
       const input = sendAssistantTurnSchema.parse({ workspaceId, threadId, turnId, text });
 
@@ -430,6 +432,9 @@ export function createTurnOperations(db: Database) {
             threadId,
             text: input.text,
             policy: pinnedPolicy,
+            traceContext: traceContext
+              ? (withTraceContext(traceContext, captureTraceContext) ?? null)
+              : null,
             fingerprint: hash,
             createdAt: now,
             updatedAt: now,
@@ -530,6 +535,7 @@ export function createTurnOperations(db: Database) {
           turn: publicTurn(execution.turn),
           text: execution.turn.text,
           policy: execution.turn.policy,
+          traceContext: execution.turn.traceContext,
         };
       });
     },

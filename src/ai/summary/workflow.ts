@@ -4,6 +4,7 @@ import type { AgentWorkflowEvent, DefaultProgress } from "agents/workflows";
 import { NonRetryableError } from "cloudflare:workflows";
 
 import { WorkspaceError } from "../../contracts/workspace";
+import { withTraceContext } from "../../telemetry/context";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { summaryTrace } from "../../telemetry/summary";
 import { summaryPolicySchema } from "../runtime";
@@ -29,8 +30,10 @@ export class SummaryWorkflow extends ThinkWorkflow<
   override async run(event: AgentWorkflowEvent<SummaryWorkflowParams>, step: ThinkWorkflowStep) {
     const params = summaryWorkflowParamsSchema.parse(event.payload);
 
-    return summaryTrace(this.env, { ...params, workflowId: event.instanceId }, "workflow.run", () =>
-      this.#run(event, step),
+    return withTraceContext(params.traceContext, () =>
+      summaryTrace(this.env, { ...params, workflowId: event.instanceId }, "workflow.run", () =>
+        this.#run(event, step),
+      ),
     );
   }
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import type { TraceCarrier } from "../../telemetry/context";
 import { assistantSourceSchema } from "../assistant/index.ts";
 export { buildConversationSummaryPrompt, measureConversationSummaryPrompt } from "./prompt.ts";
 
@@ -42,6 +43,7 @@ export const conversationSummaryPolicySchema = z.object({
 export type ConversationSummaryPolicy = z.infer<typeof conversationSummaryPolicySchema>;
 
 export type ConversationSummaryExecution = {
+  traceContext?: TraceCarrier | null;
   workspaceId: string;
   threadId: string;
   jobId: string;

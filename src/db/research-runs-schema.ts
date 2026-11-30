@@ -1,3 +1,4 @@
+import type { TraceCarrier } from "../telemetry/context";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -40,6 +41,7 @@ export const researchRuns = pgTable(
     question: text("question").notNull(),
     payload: jsonb("payload").$type<unknown>().notNull(),
     policy: jsonb("policy").$type<ResearchRunPolicy>().notNull(),
+    traceContext: jsonb("trace_context").$type<TraceCarrier>(),
     status: text("status").$type<ResearchRunStatus>().notNull().default("queued"),
     stage: text("stage").$type<ResearchRunStage>().notNull().default("queued"),
     report: jsonb("report").$type<ResearchRunDetail["report"]>(),

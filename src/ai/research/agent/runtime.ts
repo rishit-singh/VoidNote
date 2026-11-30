@@ -3,6 +3,7 @@ import { createResearchAgentOperationsRepository } from "../../../db/research/ag
 import { createUsageRepository } from "../../../db/usage";
 import { withResearchRunDatabase } from "../../../server/research/environment";
 import { createOperations } from "../../../server/research/worker";
+import { withTraceContext } from "../../../telemetry/context";
 import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { executionTrace } from "../../../telemetry/execution";
 import { observeScopedInferenceUsage, requestInferenceStreamUsage } from "../../inference";
@@ -65,10 +66,18 @@ export class ResearchWorkflowAgent extends NativeAgent {
     // cannot acknowledge an absent instance while this intent is unresolved.
     await this.ctx.storage.put(pendingStartKey, key);
 
-    const workflowId = await this.runWorkflow("RESEARCH_INVESTIGATION_WORKFLOW", key, {
-      id: key.runId,
-      agentBinding: "RESEARCH_WORKFLOW_AGENT",
-    });
+    const workflowId = await withTraceContext(execution.traceContext, () =>
+      executionTrace(this.env, key, "research.workflow.start", () =>
+        this.runWorkflow(
+          "RESEARCH_INVESTIGATION_WORKFLOW",
+          { ...key, traceContext: execution.traceContext },
+          {
+            id: key.runId,
+            agentBinding: "RESEARCH_WORKFLOW_AGENT",
+          },
+        ),
+      ),
+    );
 
     // Cancellation can interleave with the remote create, even after its active
     // Postgres read. Never leave that late-created Workflow running.

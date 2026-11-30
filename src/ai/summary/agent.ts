@@ -9,7 +9,10 @@ import { Think } from "@cloudflare/think";
 import { wrapLanguageModel } from "ai";
 
 import { WorkspaceError } from "../../contracts/workspace";
+import { createAgentTelemetry } from "../../telemetry/agent";
+import { withTraceContext } from "../../telemetry/context";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
+import { executionTrace } from "../../telemetry/execution";
 import { emitSummaryUsage, summaryTrace } from "../../telemetry/summary";
 import { requestInferenceStreamUsage } from "../inference";
 import type { SummaryPolicy, SummaryUsage } from "../runtime";
@@ -34,7 +37,9 @@ import { observeSummaryUsage } from "./usage";
 // directly so its namespace/workflow types do not form a second recursive alias.
 export type SummaryEnvironment = Cloudflare.Env;
 
-type SummaryScope = SummaryWorkflowParams & { policy: SummaryPolicy };
+type SummaryScope = SummaryWorkflowParams & {
+  policy: SummaryPolicy;
+};
 
 type SummaryState = {
   version: 1;
@@ -56,6 +61,29 @@ const interruptedMessage =
   "Summary inference was interrupted and its outcome is uncertain. No automatic model retry was issued.";
 
 export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
+  #telemetry: ReturnType<typeof createAgentTelemetry>;
+
+  override async onChatResponse(result: Parameters<Think["onChatResponse"]>[0]): Promise<void> {
+    try {
+      await super.onChatResponse(result);
+    } finally {
+      await this.#telemetry?.flush();
+      this.#telemetry = undefined;
+    }
+  }
+
+  override async onChatError(
+    error: unknown,
+    context?: Parameters<Think["onChatError"]>[1],
+  ): Promise<unknown> {
+    try {
+      return await super.onChatError(error, context);
+    } finally {
+      await this.#telemetry?.flush();
+      this.#telemetry = undefined;
+    }
+  }
+
   override initialState: SummaryState = {
     version: 1,
     scope: null,
@@ -101,6 +129,14 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
   }
 
   override async beforeTurn(context: TurnContext): Promise<TurnConfig> {
+    return withTraceContext(this.#scope().traceContext, () =>
+      executionTrace(this.env, this.#scope(), "summary.agent.prepare", () =>
+        this.#prepareTurn(context),
+      ),
+    );
+  }
+
+  async #prepareTurn(context: TurnContext): Promise<TurnConfig> {
     const scope = this.#scope();
     const execution = await getSummaryExecution(this.env, scope.workspaceId, scope.jobId);
     this.#assertPinnedScope({ ...scope, policy: summaryPolicySchema.parse(execution.policy) });
@@ -122,7 +158,15 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       throw new Error("Summary model must resolve before admission.");
     }
 
+    this.#telemetry = createAgentTelemetry(this.env, {
+      workspaceId: scope.workspaceId,
+      jobId: scope.jobId,
+      agentName: "SummaryAgent",
+      ...(scope.traceContext ? { traceContext: scope.traceContext } : {}),
+    });
+
     return {
+      telemetry: this.#telemetry?.options,
       model: wrapLanguageModel({
         model,
         middleware: {
@@ -347,7 +391,11 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       throw new Error("Unsupported summary step policy.");
     }
 
-    const scope: SummaryScope = { ...params, policy };
+    const scope: SummaryScope = {
+      ...params,
+      policy,
+      ...(execution.traceContext ? { traceContext: execution.traceContext } : {}),
+    };
     this.#assertPinnedScope(scope);
 
     if (!this.state.scope) {
@@ -373,10 +421,15 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     } else {
       this.setState({ ...this.state, workflowAttempted: true });
       try {
-        await this.runWorkflow("SUMMARY_WORKFLOW", params, {
+        const workflowParams = {
+          workspaceId: params.workspaceId,
+          jobId: params.jobId,
+          ...(execution.traceContext ? { traceContext: execution.traceContext } : {}),
+        };
+        await this.runWorkflow("SUMMARY_WORKFLOW", workflowParams, {
           id: workflowId,
           agentBinding: "SUMMARY_AGENT",
-          metadata: params,
+          metadata: workflowParams,
         });
       } catch (creationError) {
         // The create may have committed before its response/tracking failed.

@@ -6,6 +6,7 @@ import { resolveResponse } from "@trpc/server/http";
 
 import { RPC_BASE_PATH } from "@/config/api";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
+import { enrichOperation } from "@/telemetry/operations";
 
 import { createTRPCContext, type TRPCContext } from "./context";
 
@@ -82,6 +83,14 @@ export async function handleTRPCRequest(
       maxBatchSize: MAX_TRPC_BATCH_SIZE,
       createContext: () => context(req),
       responseMeta: () => ({ headers: privateHeaders }),
+      onError: ({ error, path, type }) => {
+        enrichOperation({
+          "voidnote.request.outcome": "failed",
+          "voidnote.error.code": error.code,
+          "voidnote.error.procedure": path,
+          "voidnote.error.procedure_type": type,
+        });
+      },
     });
   } catch (cause) {
     if (!(cause instanceof TRPCError)) {
@@ -97,6 +106,11 @@ export async function handleTRPCRequest(
       cause instanceof TRPCError
         ? cause
         : new TRPCError({ code: "BAD_REQUEST", message: "Could not read request.", cause });
+    enrichOperation({
+      "voidnote.request.outcome": "failed",
+      "voidnote.error.code": error.code,
+      "voidnote.error.stage": "request_read",
+    });
 
     // Use the router's formatter even for transport rejections. No input parsing
     // or authentication is needed to report an oversized request.

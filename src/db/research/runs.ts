@@ -625,6 +625,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
       }));
 
       await tx.insert(researchRuns).values({
+        traceContext: captureTraceContext(),
         workspaceId: input.workspaceId,
         id: input.commandId,
         actorId: principal.id,
@@ -1273,6 +1274,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
       input: request,
       factRequests,
       policy: run.policy,
+      traceContext: run.traceContext,
       discoveryState: run.discoveryState,
       discoveries,
       questions: questions.map((question) => {
@@ -1844,3 +1846,5 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     assertRunnable,
   };
 }
+
+import { captureTraceContext } from "../../telemetry/context";

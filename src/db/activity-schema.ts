@@ -16,6 +16,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 import type { ApplicationEventInput } from "../contracts/activity";
+import type { TraceCarrier } from "../telemetry/context";
 import { workspaceMemberships, workspaces } from "./schema";
 
 const time = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
@@ -30,6 +31,7 @@ export const applicationEvents = pgTable(
     type: text("type").$type<ApplicationEventInput["type"]>().notNull(),
     version: integer("version").notNull().default(1),
     payload: jsonb("payload").$type<ApplicationEventInput>().notNull(),
+    traceContext: jsonb("trace_context").$type<TraceCarrier>(),
     createdAt: time("created_at").notNull().defaultNow(),
   },
   (t) => [

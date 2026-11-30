@@ -9,9 +9,15 @@ const worker = instrumentWorker({
     if (new URL(request.url).pathname === "/api/health") return GET();
     if (new URL(request.url).pathname === "/application") {
       return traceOperation("worker.fetch", () =>
-        traceOperation("trpc.assistant.messages", () =>
-          Promise.resolve(Response.json({ ok: true })),
-        ),
+        trace.getTracer("fixture.framework").startActiveSpan("framework route", async (span) => {
+          try {
+            return await traceOperation("trpc.assistant.messages", () =>
+              Promise.resolve(Response.json({ ok: true })),
+            );
+          } finally {
+            span.end();
+          }
+        }),
       );
     }
 

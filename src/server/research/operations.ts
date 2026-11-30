@@ -79,7 +79,7 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       maxAgeDays: policy.maxSnapshotAgeDays,
     });
 
-    return { status: work.status, scope, policy };
+    return { status: work.status, scope, policy, traceContext: work.traceContext };
   }
 
   async function assertActive(key: ResearchAgentRunKey) {

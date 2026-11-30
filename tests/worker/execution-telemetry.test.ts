@@ -114,7 +114,7 @@ void test("nested persistence uses actual parents; concurrent durable executions
     assert.equal(child.parentSpanId, root.spanId);
     assert.equal(child.traceId, root.traceId);
     assert.equal(root.parentSpanId, undefined);
-    assert.ok(root.attributes.some((a) => a.value.stringValue === "invoke_agent"));
+    assert.ok(!root.attributes.some((a) => a.value.stringValue === "invoke_agent"));
     traceIds.add(root.traceId);
   }
   assert.equal(traceIds.size, 2);
@@ -171,7 +171,7 @@ void test("HTTP source diagnostics export bounded metadata without response cont
   assert.doesNotMatch(body, /PRIVATE response/);
   const failure = spans(body).find((span) => span.name === "research.run.retrieve")!;
   const attributes = new Map(failure.attributes.map(({ key, value }) => [key, value]));
-  assert.deepEqual(attributes.get("voidnote.source_http_status"), { intValue: "403" });
+  assert.deepEqual(attributes.get("voidnote.source_http_status"), { intValue: 403 });
   assert.deepEqual(attributes.get("voidnote.source_content_type"), { stringValue: "other" });
 });
 

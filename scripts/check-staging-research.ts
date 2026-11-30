@@ -29,6 +29,8 @@ function parseArguments(args: string[]) {
       workspace: { type: "string" },
       user: { type: "string" },
       preflight: { type: "boolean", default: false },
+      "recording-research": { type: "string" },
+      "resume-recording": { type: "string" },
       "inspect-run": { type: "string" },
       "summary-audio": { type: "string" },
       "summary-note": { type: "string" },
@@ -52,11 +54,40 @@ function parseArguments(args: string[]) {
   assert.equal(url.pathname, "/");
   assert.equal(url.search, "");
   assert.equal(url.hash, "");
+  const recordingCase = z
+    .enum(["unique", "duplicate", "both"])
+    .optional()
+    .parse(values["recording-research"]);
+  if (recordingCase) {
+    assert.equal(url.href, `https://${stagingHost}/`);
+    assert.equal(values.user, "3763da7d-2751-4a87-a854-90711bc73a84");
+    assert.ok(!values["inspect-run"] && !values["summary-note"] && !values["summary-audio"]);
+  }
+  if (
+    values.preflight &&
+    (values["summary-audio"] || values["summary-note"] || values["inspect-run"])
+  ) {
+    throw new Error("--preflight is read-only; do not combine it with a summary or report mode.");
+  }
+  const resume =
+    values["resume-recording"] === undefined
+      ? undefined
+      : z
+          .tuple([z.uuid(), z.uuid(), z.uuid(), z.string().regex(/^[a-f0-9]{64}$/)])
+          .parse(values["resume-recording"].split(":"));
+  if (resume) {
+    assert.ok(
+      !values.preflight && (recordingCase === "unique" || recordingCase === "duplicate"),
+      "--resume-recording requires one --recording-research case and its printed checkpoint.",
+    );
+  }
 
   return {
     baseUrl: url.origin,
     userId: userIdSchema.parse(values.user),
     preflight: values.preflight,
+    recordingCase,
+    resume,
     inspectRun: values["inspect-run"] ? z.uuid().parse(values["inspect-run"]) : undefined,
     summaryAudio: values["summary-audio"],
     summaryNote: values["summary-note"] ? z.uuid().parse(values["summary-note"]) : undefined,
@@ -75,9 +106,16 @@ async function sessionFor(page: Page) {
 }
 
 async function main() {
-  const { baseUrl, userId, preflight, inspectRun, summaryAudio, summaryNote } = parseArguments(
-    process.argv.slice(2),
-  );
+  const {
+    baseUrl,
+    userId,
+    preflight,
+    recordingCase,
+    resume,
+    inspectRun,
+    summaryAudio,
+    summaryNote,
+  } = parseArguments(process.argv.slice(2));
   const supabaseUrl = requiredEnvironment("STAGING_SUPABASE_URL");
   const serviceRoleKey = requiredEnvironment("STAGING_SUPABASE_SERVICE_ROLE_KEY");
   const publishableKey = requiredEnvironment("STAGING_SUPABASE_PUBLISHABLE_KEY");
@@ -129,7 +167,10 @@ async function main() {
     throw new Error("Staging magic-link verification did not establish the authorized session.");
   }
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ...(recordingCase ? { channel: "chrome" } : {}),
+  });
   const context = await browser.newContext();
   await context.addCookies(
     [...cookieJar.values()].map(({ name, value, options }) => ({
@@ -159,7 +200,8 @@ async function main() {
 
   try {
     // Admin-issued authentication; this does not exercise email delivery.
-    await page.goto(baseUrl);
+    // Keep the observer off the application until the disconnected capture has finished.
+    await page.goto(recordingCase || preflight ? `${baseUrl}/api/session` : baseUrl);
     const session = await sessionFor(page);
     assert.equal(session.user.id, userId, "Magic-link session resolved to the wrong user.");
     assert.equal(
@@ -167,6 +209,23 @@ async function main() {
       workspaceId,
       "Authenticated user is in the wrong workspace.",
     );
+    if (recordingCase) {
+      const { checkRecordingResearch } = await import("./staging-recording-research");
+      await checkRecordingResearch(page, session, recordingCase, preflight, resume);
+      assert.deepEqual(pageErrors, []);
+      return;
+    }
+    if (preflight) {
+      console.log(
+        JSON.stringify({
+          result: "authenticated-session-preflight-passed",
+          stagingHost,
+          userId,
+          workspaceId,
+        }),
+      );
+      return;
+    }
 
     if (inspectRun) {
       await page.goto(`${baseUrl}/research/${inspectRun}`);
@@ -260,21 +319,6 @@ async function main() {
       state: "visible",
       timeout: 30_000,
     });
-    if (preflight) {
-      console.log(
-        JSON.stringify({
-          result: "authenticated-browser-and-note-preflight-passed",
-          authSetup: "admin-issued magic-link token verified through Supabase SSR; no email sent",
-          stagingHost,
-          userId,
-          workspaceId,
-          noteId,
-          stoppedBefore: "assistant Send",
-        }),
-      );
-      return;
-    }
-
     await page.getByRole("button", { name: "Ask", exact: true }).click();
     const panel = page.getByRole("region", { name: "Assistant", exact: true });
     const composer = panel.getByRole("textbox", { name: "Message Assistant" });

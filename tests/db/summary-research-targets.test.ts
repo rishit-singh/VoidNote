@@ -82,7 +82,7 @@ void test("v10 retains supported targets, severs a wrong identity, and never nar
     key,
     personKeys,
     statement,
-    citations: citation,
+    citations: [{ evidenceId: passage.evidenceId, quote: statement }],
   });
   const input = {
     ...core,
@@ -149,6 +149,13 @@ void test("v10 retains supported targets, severs a wrong identity, and never nar
     rows.filter((row) => row.kind === "assignment").map((row) => row.targetKeys),
     [["ada_only"], ["independent"]],
   );
+  const adaAssignment = rows.find(
+    (row) => row.kind === "assignment" && row.targetKeys?.includes("ada_only"),
+  );
+  assert.equal(adaAssignment?.payload?.personId, ada.personId);
+  assert.deepEqual(adaAssignment?.payload?.factRequests, [
+    { key: "ada_only", question: "Ada was born in London." },
+  ]);
   assert.equal(rows.find((row) => row.key === "claim:both")?.status, "unresolved");
   ada.mentionAmbiguous = true;
   const ambiguous = interpretSummaryPublication(
@@ -162,6 +169,147 @@ void test("v10 retains supported targets, severs a wrong identity, and never nar
     [...groupSummaryResearchTargets(ambiguous).groups.keys()],
     ["claim:independent"],
   );
+});
+
+void test("v10 quarantines explicit subject mismatches before grouping paid work", () => {
+  const snapshot = structuredClone(context);
+  const source = snapshot.passages[0]!;
+  const ada = snapshot.people.find((person) => person.displayName === "Ada")!;
+  const bryn = snapshot.people.find((person) => person.displayName === "Bryn")!;
+  const aboutAda = "Ada founded the club.";
+  const aboutBryn = "Bryn led the investigation.";
+  const shared = "Ada and Bryn met in London.";
+  const pronoun = "She graduated in 1980.";
+  const independent = "The train arrived at noon.";
+  source.text = [aboutAda, aboutBryn, shared, pronoun, independent].join(" ");
+  const cite = (quote: string) => [{ evidenceId: source.evidenceId, quote }];
+  const claim = (key: string, personKeys: string[], statement: string, quote = statement) => ({
+    key,
+    personKeys,
+    statement,
+    citations: cite(quote),
+  });
+  const targets = {
+    ...manifest,
+    people: [
+      { key: "ada", name: "Ada", personId: ada.personId, citations: cite(aboutAda) },
+      { key: "bryn", name: "Bryn", personId: bryn.personId, citations: cite(aboutBryn) },
+    ],
+    claims: [
+      claim("wrong", ["ada"], aboutBryn),
+      claim("excess", ["bryn", "ada"], aboutBryn),
+      claim("missing", ["ada"], shared),
+      claim("no_keys", [], aboutBryn),
+      claim("statement_conflict", ["ada"], aboutBryn, pronoun),
+      claim("quote_conflict", ["ada"], pronoun, aboutBryn),
+      claim("no_keys_in_quote", [], pronoun, aboutBryn),
+      claim("ada_ok", ["ada"], aboutAda),
+      claim("bryn_ok", ["bryn"], aboutBryn),
+      claim("both_ok", ["ada", "bryn"], shared),
+      claim("independent", [], independent),
+      claim("pronoun_quote", ["ada"], aboutAda, pronoun),
+      claim("pronoun_statement", ["bryn"], pronoun, aboutBryn),
+      claim("pronouns", ["bryn"], pronoun),
+    ],
+  };
+  const core = { ...draft, claims: [{ ...draft.claims[0]!, support: cite(aboutAda) }] };
+  const input = { ...core, researchTargets: targets };
+  const current = interpretSummaryPublication("summary-v10", input, snapshot, 128_000);
+  const historical = interpretSummaryPublication("summary-v9", input, snapshot, 128_000);
+  assert.deepEqual(historical.researchTargets, targets);
+  assert.deepEqual(current.analysis, historical.analysis);
+  const projected = current.researchTargets!;
+  assert.deepEqual(projected.people, targets.people);
+  assert.equal(projected.coverage, "incomplete");
+  assert.ok(projected.gaps.some((gap) => gap.includes("subject list")));
+  const groups = groupSummaryResearchTargets(projected).groups;
+  assert.deepEqual(
+    [...groups.values()]
+      .flat()
+      .map((entry) => entry.key)
+      .sort(),
+    [
+      "ada_ok",
+      "bryn_ok",
+      "both_ok",
+      "independent",
+      "pronoun_quote",
+      "pronoun_statement",
+      "pronouns",
+    ].sort(),
+  );
+  assert.deepEqual(
+    groups.get("claim:independent")?.map((entry) => entry.key),
+    ["independent"],
+  );
+  assert.deepEqual(projected.claims.find((entry) => entry.key === "both_ok")?.personKeys, [
+    "ada",
+    "bryn",
+  ]);
+
+  // Omitting the manifest person cannot disguise a known pinned name as a non-person fact.
+  const omitted = interpretSummaryPublication(
+    "summary-v10",
+    {
+      ...core,
+      researchTargets: {
+        ...targets,
+        people: [],
+        claims: [claim("no_keys", [], aboutBryn), claim("independent", [], independent)],
+      },
+    },
+    snapshot,
+    128_000,
+  );
+  assert.deepEqual(
+    omitted.researchTargets?.claims.map((entry) => entry.key),
+    ["independent"],
+  );
+});
+
+void test("v10 action owner names require a unique full-passage anchor unless the speaker is directly assigned", () => {
+  const snapshot = structuredClone(context);
+  const ada = snapshot.people.find((person) => person.displayName === "Ada")!;
+  const bryn = snapshot.people.find((person) => person.displayName === "Bryn")!;
+  const source = snapshot.passages[0]!;
+  source.text = "Adam will call. Ada will write. I will help.";
+  source.assignment = { kind: "person", personId: bryn.personId };
+  const cite = (quote: string) => [{ evidenceId: source.evidenceId, quote }];
+  const input = {
+    ...draft,
+    claims: [{ ...draft.claims[0]!, support: cite("I will help.") }],
+    actionCandidates: [
+      {
+        claimId: "c1",
+        disposition: "commitment",
+        ownerPersonId: ada.personId,
+        ownerEvidence: cite("Ada"),
+        commitmentEvidence: cite("I will help."),
+        dueDate: null,
+        dueDateEvidence: [],
+      },
+    ],
+    researchTargets: { ...manifest, people: [], claims: [] },
+  };
+  const publish = (pin = "summary-v10") =>
+    interpretSummaryPublication(pin, input, snapshot, 128_000).analysis;
+  assert.equal(publish().nextSteps[0]?.ownerPersonId, ada.personId);
+
+  source.text = "Adam will call. I will help.";
+  assert.throws(() => publish(), /action candidate had invalid/u);
+  assert.equal(publish("summary-v9").nextSteps[0]?.ownerPersonId, ada.personId);
+
+  source.text = "Ada will call. I will help.";
+  ada.mentionAmbiguous = true;
+  assert.throws(() => publish(), /action candidate had invalid/u);
+  assert.equal(publish("summary-v9").nextSteps[0]?.ownerPersonId, ada.personId);
+  delete ada.mentionAmbiguous;
+  bryn.displayName = ada.displayName;
+  assert.throws(() => publish(), /action candidate had invalid/u);
+  ada.mentionAmbiguous = true;
+  input.actionCandidates[0]!.ownerEvidence = cite("I will help.");
+  source.assignment = { kind: "person", personId: ada.personId };
+  assert.equal(publish().nextSteps[0]?.ownerPersonId, ada.personId);
 });
 
 void test("v10 requires a complete name within an exact cited occurrence in the pinned passage", () => {

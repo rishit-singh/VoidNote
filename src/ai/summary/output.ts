@@ -57,7 +57,7 @@ const contracts = {
     researchTargets: projectSummaryResearchTargets(draft.researchTargets, context),
   })),
   "summary-v10": contract(summaryDraftV10Schema, (draft, context) => ({
-    analysis: projectParsedSummaryDraft(draft, context),
+    analysis: projectParsedSummaryDraft(draft, context, "pinned-mention"),
     researchTargets: collectSummaryResearchTargets(draft.researchTargets, context),
   })),
 } satisfies Record<SummaryPromptVersion, unknown>;

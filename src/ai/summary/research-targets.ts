@@ -5,7 +5,7 @@ import {
   summaryResearchTargetsSchema,
 } from "../../contracts/analysis/research-targets";
 import type { SummaryContext } from "../context";
-import { containsDisplayName } from "./draft";
+import { containsDisplayName, uniquelyNamesProfile } from "./draft";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -84,7 +84,7 @@ export function collectSummaryResearchTargets(
     );
   }
 
-  const retainedKeys = new Set<string>();
+  const namesByKey = new Map<string, string>();
   for (const row of people) {
     // Validate the mention independently of the proposed link. Even a malformed
     // ID must not erase an otherwise well-supported mention or turn it into a fact.
@@ -112,13 +112,11 @@ export function collectSummaryResearchTargets(
     }
 
     if (isRecord(row) && row.personId !== null) {
-      const matches = context.people.filter((profile) => profile.displayName === person.name);
       if (
-        matches.length === 1 &&
-        !matches[0]!.mentionAmbiguous &&
-        matches[0]!.personId === row.personId
+        typeof row.personId === "string" &&
+        uniquelyNamesProfile(context, person.name, row.personId)
       ) {
-        person.personId = matches[0]!.personId;
+        person.personId = row.personId;
       } else {
         reasons.add(
           "Unsupported profile links were removed; claims involving those people remain unresolved.",
@@ -126,8 +124,32 @@ export function collectSummaryResearchTargets(
       }
     }
 
-    retainedKeys.add(person.key);
+    namesByKey.set(person.key, person.name);
     result.people.push(person);
+  }
+
+  const knownNames = new Set([
+    ...context.people.map((profile) => profile.displayName),
+    ...namesByKey.values(),
+  ]);
+
+  // This is a veto for explicit identity conflicts, not a pronoun resolver or
+  // an entailment check. A statement or quotation with no known literal name
+  // supplies no contrary identity. Where either explicitly names people, its
+  // names must match the declared subjects before we admit paid work.
+  function namesAgree(subjects: Set<string>, mentions: (name: string) => boolean) {
+    let count = 0;
+    for (const name of knownNames) {
+      if (mentions(name)) {
+        if (!subjects.has(name)) {
+          return false;
+        }
+
+        count++;
+      }
+    }
+
+    return count === 0 || count === subjects.size;
   }
 
   for (const row of claims) {
@@ -149,9 +171,24 @@ export function collectSummaryResearchTargets(
 
     if (
       new Set(claim.personKeys).size !== claim.personKeys.length ||
-      claim.personKeys.some((key) => !retainedKeys.has(key))
+      claim.personKeys.some((key) => !namesByKey.has(key))
     ) {
       reasons.add("Claims with missing or ambiguous subject references were omitted.");
+      continue;
+    }
+
+    const subjectNames = new Set(claim.personKeys.map((key) => namesByKey.get(key)!));
+    if (
+      !namesAgree(subjectNames, (name) => containsDisplayName(claim.statement, name)) ||
+      !namesAgree(subjectNames, (name) =>
+        claim.citations.some((citation) =>
+          containsDisplayName(passages.get(citation.evidenceId)!, name, citation.quote),
+        ),
+      )
+    ) {
+      reasons.add(
+        "Claims whose explicitly named people did not match their subject list were omitted.",
+      );
       continue;
     }
 

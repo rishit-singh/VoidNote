@@ -164,7 +164,7 @@ export function projectSummaryResearchTargets(
 }
 
 export function containsDisplayName(text: string, name: string, quote = text): boolean {
-  if (!name.trim() || name.length > quote.length) {
+  if (!name.trim() || !quote.includes(name)) {
     return false;
   }
 
@@ -209,6 +209,16 @@ export function containsDisplayName(text: string, name: string, quote = text): b
   return false;
 }
 
+export function uniquelyNamesProfile(
+  context: SummaryContext,
+  name: string,
+  personId: string,
+): boolean {
+  const matches = context.people.filter((profile) => profile.displayName === name);
+
+  return matches.length === 1 && !matches[0]!.mentionAmbiguous && matches[0]!.personId === personId;
+}
+
 function distinctCitations(items: Citation[]): Citation[] {
   const seen = new Set<string>();
 
@@ -236,6 +246,7 @@ export function projectSummaryDraftV7(input: unknown, snapshot: SummaryContext):
 export function projectParsedSummaryDraft(
   draft: z.infer<typeof summaryDraftSchema>,
   snapshot: SummaryContext,
+  ownerNameAnchor: "quote-only" | "pinned-mention" = "quote-only",
 ): SummaryAnalysis {
   const context = validateSummaryContext(snapshot);
   const passages = new Map(context.passages.map((passage) => [passage.evidenceId, passage]));
@@ -372,11 +383,21 @@ export function projectParsedSummaryDraft(
       const anchored = candidate.ownerEvidence.some((citation) => {
         const passage = passages.get(citation.evidenceId)!;
 
-        return (
-          (passage.assignment.kind === "person" &&
-            passage.assignment.personId === person.personId) ||
-          containsDisplayName(citation.quote, person.displayName)
-        );
+        if (
+          passage.assignment.kind === "person" &&
+          passage.assignment.personId === person.personId
+        ) {
+          return true;
+        }
+
+        if (ownerNameAnchor === "pinned-mention") {
+          return (
+            uniquelyNamesProfile(context, person.displayName, person.personId) &&
+            containsDisplayName(passage.text, person.displayName, citation.quote)
+          );
+        }
+
+        return containsDisplayName(citation.quote, person.displayName);
       });
 
       if (!anchored) {

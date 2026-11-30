@@ -14,6 +14,9 @@ type Backend = typeof import("../../src/server/trpc/http.ts") &
   typeof import("../../src/lib/api-error.ts") &
   Pick<typeof import("../../src/auth/config.ts"), "AuthError"> &
   typeof import("@trpc/client") & {
+    audioPUT: typeof import("../../src/app/api/workspaces/[workspaceId]/notes/[noteId]/recordings/[recordingId]/audio/route.ts").PUT;
+    uploadPOST: typeof import("../../src/app/api/workspaces/[workspaceId]/notes/[noteId]/recordings/[recordingId]/upload/route.ts").POST;
+    uploadGET: typeof import("../../src/app/api/workspaces/[workspaceId]/notes/[noteId]/recordings/[recordingId]/upload/route.ts").GET;
     processingPOST: typeof import("../../src/app/api/workspaces/[workspaceId]/notes/[noteId]/processing/route.ts").POST;
     retryPOST: typeof import("../../src/app/api/workspaces/[workspaceId]/notes/[noteId]/processing/[runId]/retry/route.ts").POST;
   };
@@ -49,7 +52,7 @@ let calls: { method: string; args: unknown[] }[] = [];
 let authenticate: () => Promise<Principal>;
 let repositoryResult: (method: string) => unknown;
 const repository = Object.fromEntries(
-  ["requestProcessing", "dispatched", "overview"].map((method) => [
+  ["requestProcessing", "dispatched", "overview", "getRecording", "acknowledge"].map((method) => [
     method,
     (...args: unknown[]) => {
       calls.push({ method, args });
@@ -122,7 +125,9 @@ void describe("processing configuration boundary", { concurrency: false }, () =>
           export { AuthError } from './src/auth/config';
           export { createTRPCClient, httpLink } from '@trpc/client';
           export { POST as processingPOST } from './src/app/api/workspaces/[workspaceId]/notes/[noteId]/processing/route';
-          export { POST as retryPOST } from './src/app/api/workspaces/[workspaceId]/notes/[noteId]/processing/[runId]/retry/route';
+           export { POST as retryPOST } from './src/app/api/workspaces/[workspaceId]/notes/[noteId]/processing/[runId]/retry/route';
+           export { PUT as audioPUT } from './src/app/api/workspaces/[workspaceId]/notes/[noteId]/recordings/[recordingId]/audio/route';
+           export { GET as uploadGET, POST as uploadPOST } from './src/app/api/workspaces/[workspaceId]/notes/[noteId]/recordings/[recordingId]/upload/route';
         `,
       },
       tsconfig: `${root}tsconfig.json`,
@@ -241,6 +246,7 @@ void describe("processing configuration boundary", { concurrency: false }, () =>
     authenticate = () => Promise.resolve(user);
     repositoryResult = (method) => (method === "overview" ? { runs: [run] } : run);
     env = {
+      APP_URL: origin,
       PYANNOTE_API_KEY: "synthetic-test-provider-key",
       RECORDING_CAPABILITY_SECRET: "synthetic-test-capability-secret-32",
       RECORDING_ARTIFACTS: {
@@ -270,6 +276,7 @@ void describe("processing configuration boundary", { concurrency: false }, () =>
       const configured = { ...env };
       for (const missing of [
         { PYANNOTE_API_KEY: undefined },
+        { APP_URL: "not-an-origin" },
         { PYANNOTE_API_KEY: "" },
         { PYANNOTE_API_KEY: " \n\t " },
         { RECORDING_CAPABILITY_SECRET: undefined },
@@ -375,4 +382,71 @@ void describe("processing configuration boundary", { concurrency: false }, () =>
     delete env.RECORDING_CAPABILITY_SECRET;
     assert.throws(() => backend.recordingEnvironment(), { name: "ZodError" });
   });
+
+  for (const multipart of [false, true]) {
+    void it(`returns a run receipt only after verified ${multipart ? "multipart" : "single-body"} completion commits`, async () => {
+      delete env.PYANNOTE_API_KEY;
+      const digest = new Uint8Array(32);
+      const manifest = {
+        id: recordingId,
+        workspaceId,
+        noteId,
+        sha256: "00".repeat(32),
+        bytes: 3,
+        mimeType: "audio/wav",
+        durationSeconds: 1,
+        createdAt: run.createdAt,
+      };
+      const ready = { ...manifest, status: "ready" };
+      let committed = false;
+      let failCommit = true;
+      let cleanups = 0;
+      env.RECORDING_ARTIFACTS = {
+        head: () => ({ size: 3, checksums: { sha256: digest.buffer } }),
+        get() {},
+        put() {},
+        delete() {
+          assert.ok(committed);
+          cleanups++;
+        },
+      };
+      repositoryResult = (method) => {
+        if (method === "getRecording")
+          return { ...manifest, status: "upload_pending", objectKey: "private/audio" };
+        assert.equal(method, "acknowledge");
+        if (failCommit) throw new backend.WorkspaceError("forbidden", "Workspace access denied.");
+        committed = true;
+        return { recording: ready, runId };
+      };
+      const url = `${origin}/api/workspaces/${workspaceId}/notes/${noteId}/recordings/${recordingId}/${multipart ? "upload" : "audio"}`;
+      const context = { params: Promise.resolve({ workspaceId, noteId, recordingId }) };
+      if (multipart) {
+        const status = await backend.uploadGET(new Request(url), context);
+        assert.deepEqual(await status.json(), { ready: true, parts: [] });
+        assert.equal(status.headers.get("X-VoidNote-Processing-Run"), null);
+      }
+      const finish = () =>
+        multipart
+          ? backend.uploadPOST(new Request(url, { method: "POST", headers: { origin } }), context)
+          : backend.audioPUT(
+              new Request(url, {
+                method: "PUT",
+                headers: { origin, "content-length": "3" },
+                body: new Uint8Array(3),
+              }),
+              context,
+            );
+      const rejected = await finish();
+      assert.equal(rejected.status, 403);
+      assert.equal(rejected.headers.get("X-VoidNote-Processing-Run"), null);
+      assert.equal(cleanups, 0);
+      failCommit = false;
+      const accepted = await finish();
+      assert.equal(accepted.status, 200);
+      assert.equal(accepted.headers.get("X-VoidNote-Processing-Run"), runId);
+      assert.deepEqual(await accepted.json(), ready);
+      assert.equal(cleanups, multipart ? 1 : 0);
+      assert.equal(workflowCalls, 0);
+    });
+  }
 });

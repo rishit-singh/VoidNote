@@ -4,6 +4,9 @@ import { idSchema } from "./workspace";
 export const MAX_RECORDING_BYTES = 1024 * 1024 * 1024;
 export const RECORDING_UPLOAD_PART_BYTES = 8 * 1024 * 1024;
 export const RECORDING_SIZE_LABEL = "1 GiB";
+export const PROCESSING_RUN_HEADER = "X-VoidNote-Processing-Run";
+export const OBSERVATION_DEFERRED =
+  "Waiting for transcription credentials to check the existing provider job.";
 
 export const uploadPartSchema = z.object({
   index: z.number().int().nonnegative().max(127),

@@ -36,6 +36,8 @@ void describe("recording MIME import and local retry (no database)", { concurren
   let beforeManifestWrite: (() => void) | undefined;
   let sessions: Record<string, LocalRecordingSession>;
   let remotelyReady: boolean;
+  let uploadRunId: string | null;
+  let beforeUploadResponse: (() => void) | undefined;
   let videoMode: "audio" | "video" | "error";
   let released: number;
   let loaded: number;
@@ -241,14 +243,18 @@ void describe("recording MIME import and local retry (no database)", { concurren
         assert.equal(new Headers(init.headers).get("Content-Type"), "audio/mp4");
         assert.ok(init.body instanceof Blob);
         uploads.push(init.body);
+        beforeUploadResponse?.();
         return Promise.resolve(
-          Response.json({
-            ...commands.at(-1),
-            workspaceId: local.workspaceId,
-            noteId,
-            status: "ready",
-            createdAt: local.createdAt,
-          }),
+          Response.json(
+            {
+              ...commands.at(-1),
+              workspaceId: local.workspaceId,
+              noteId,
+              status: "ready",
+              createdAt: local.createdAt,
+            },
+            { headers: uploadRunId ? { "X-VoidNote-Processing-Run": uploadRunId } : {} },
+          ),
         );
       },
       {
@@ -293,6 +299,8 @@ void describe("recording MIME import and local retry (no database)", { concurren
     sessions = { [local.id]: structuredClone(local) };
     subject.useProcessingJobs.setState({ jobs: {} });
     remotelyReady = false;
+    uploadRunId = null;
+    beforeUploadResponse = undefined;
     videoMode = "audio";
     released = 0;
     loaded = 0;
@@ -388,6 +396,30 @@ void describe("recording MIME import and local retry (no database)", { concurren
     assert.deepEqual(processingIds, [local.id]);
   });
 
+  void it("settles a scoped upload receipt without a second start, including an older run identity", async () => {
+    uploadRunId = randomUUID();
+    await subject.queueRecordingProcessing(local.id);
+    assert.equal(local.processing, "submitted");
+    assert.equal(writes.length, 1);
+    assert.deepEqual(processingIds, []);
+    assert.equal(
+      Object.values(subject.useProcessingJobs.getState().jobs)[0]?.acceptance?.runId,
+      uploadRunId,
+    );
+    await subject.queueRecordingProcessing(local.id);
+    assert.equal(uploads.length, 1);
+    assert.equal(writes.length, 1);
+  });
+  void it("does not apply an upload receipt across an account generation change", async () => {
+    uploadRunId = local.id;
+    beforeUploadResponse = () => {
+      state = { ...state, epoch: state.epoch + 1 };
+    };
+    await subject.queueRecordingProcessing(local.id);
+    assert.equal(local.processing, "pending");
+    assert.deepEqual(writes, []);
+    assert.deepEqual(processingIds, []);
+  });
   void it("replays the exact initialization after a lost response and skips already-ready audio", async () => {
     initializationLost = true;
     await subject.queueRecordingProcessing(local.id);

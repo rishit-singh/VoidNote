@@ -1,19 +1,37 @@
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { createReadStream } from "node:fs";
-import { expect, test, timestamp, workspaceId } from "./workspace-fixture";
+import type { Page } from "@playwright/test";
+import { expect, test, timestamp, workspaceId, type WorkspaceFixture } from "./workspace-fixture";
 import {
   recordingInputSchema,
   processingRequestSchema,
   type RemoteRecording,
 } from "../../src/contracts/recording-processing";
 
-test("320 MiB audio resumes acknowledged parts after a lost response and reload", async ({
-  page,
-  workspace,
-}) => {
+for (const { title, partCount, withReceipt } of [
+  {
+    title: "320 MiB audio resumes acknowledged parts after a lost response and reload",
+    partCount: 40,
+    withReceipt: false,
+  },
+  {
+    title: "multipart retry finalizes an existing R2 object and consumes its processing receipt",
+    partCount: 2,
+    withReceipt: true,
+  },
+]) {
+  test(title, ({ page, workspace }) => resumeUpload(page, workspace, partCount, withReceipt));
+}
+
+async function resumeUpload(
+  page: Page,
+  workspace: WorkspaceFixture,
+  partCount: number,
+  withReceipt: boolean,
+) {
   test.setTimeout(240_000);
-  const size = 320 * 1024 * 1024;
+  const size = partCount * 8 * 1024 * 1024;
   const file = test.info().outputPath("large-conversation.wav");
   const header = Buffer.alloc(44);
   header.write("RIFF");
@@ -43,11 +61,15 @@ test("320 MiB audio resumes acknowledged parts after a lost response and reload"
   let recording: RemoteRecording | null = null;
   const parts = new Map<number, { index: number; sha256: string }>();
   const attempts = new Map<number, number>();
-  let submissions = 0;
+  let completed = false;
+  let finalObjectExists = false;
+  let statusReadsAfterCompletion = 0;
+  let starts = 0;
   await page.route(`**${root}/**`, async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname.slice(root.length);
     if (path === "/recordings" && request.method() === "GET") {
+      if (completed) statusReadsAfterCompletion++;
       await route.fulfill({ json: { recordings: recording ? [recording] : [], runs: [] } });
     } else if (path === "/recordings" && request.method() === "POST") {
       const input = recordingInputSchema.parse(request.postDataJSON());
@@ -63,7 +85,9 @@ test("320 MiB audio resumes acknowledged parts after a lost response and reload"
       };
       await route.fulfill({ json: recording });
     } else if (/\/upload$/.test(path) && request.method() === "GET") {
-      await route.fulfill({ json: { ready: false, parts: [...parts.values()] } });
+      await route.fulfill({
+        json: { ready: finalObjectExists, parts: finalObjectExists ? [] : [...parts.values()] },
+      });
     } else if (/\/upload\/\d+$/.test(path) && request.method() === "PUT") {
       const index = Number(path.split("/").at(-1));
       const body = request.postDataBuffer()!;
@@ -74,14 +98,23 @@ test("320 MiB audio resumes acknowledged parts after a lost response and reload"
       attempts.set(index, (attempts.get(index) ?? 0) + 1);
       const part = { index, sha256: request.headers()["x-content-sha256"]! };
       parts.set(index, part);
-      if (index === 0 && attempts.get(0) === 1) await route.abort("connectionreset");
+      if (!withReceipt && index === 0 && attempts.get(0) === 1)
+        await route.abort("connectionreset");
       else await route.fulfill({ json: part });
     } else if (/\/upload$/.test(path) && request.method() === "POST" && recording) {
-      expect(parts.size).toBe(40);
+      expect(parts.size).toBe(partCount);
+      if (withReceipt && !finalObjectExists) {
+        finalObjectExists = true;
+        return route.abort("connectionreset");
+      }
       recording.status = "ready";
-      await route.fulfill({ json: recording });
+      completed = true;
+      await route.fulfill({
+        json: recording,
+        headers: withReceipt ? { "X-VoidNote-Processing-Run": recording.id } : {},
+      });
     } else if (path === "/processing") {
-      submissions++;
+      starts++;
       const input = processingRequestSchema.parse(request.postDataJSON());
       await route.fulfill({
         json: {
@@ -101,13 +134,14 @@ test("320 MiB audio resumes acknowledged parts after a lost response and reload"
   await page.getByLabel("Upload audio", { exact: true }).setInputFiles(file);
   // Finalization briefly shows a ready-to-process alert before upload starts.
   // Wait for the stored part and the injected transport failure before reloading.
-  await expect.poll(() => parts.size, { timeout: 30_000 }).toBe(1);
+  await expect.poll(() => parts.size, { timeout: 30_000 }).toBe(withReceipt ? partCount : 1);
   await expect(
     page.getByRole("region", { name: "Transcript content", exact: true }).getByRole("alert"),
   ).toContainText("Failed to fetch", { timeout: 30_000 });
   await page.reload();
-  await expect.poll(() => submissions, { timeout: 180_000 }).toBe(1);
-  expect(attempts.size).toBe(40);
-  expect(attempts.get(0)).toBe(1);
+  await expect.poll(() => statusReadsAfterCompletion, { timeout: 180_000 }).toBeGreaterThan(0);
+  expect(starts).toBe(withReceipt ? 0 : 1);
+  expect(attempts.size).toBe(partCount);
+  expect([...attempts.values()].every((count) => count === 1)).toBe(true);
   await expect(page.getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
-});
+}

@@ -40,3 +40,12 @@ export const recordingBindingsSchema = z.object({
   PYANNOTE_API_KEY: z.string().optional(),
   RECORDING_CAPABILITY_SECRET: z.string().min(32),
 });
+
+// Required for execution, independent of storing and acknowledging uploaded audio.
+export const processingConfigSchema = z.object({
+  APP_URL: z.url({ protocol: /^https?$/ }),
+  PYANNOTE_API_KEY: z.string().trim().min(1),
+  RECORDING_CAPABILITY_SECRET: recordingBindingsSchema.shape.RECORDING_CAPABILITY_SECRET.refine(
+    (secret) => secret.trim().length >= 32,
+  ),
+});

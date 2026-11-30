@@ -10,6 +10,7 @@ import * as schema from "../../src/db/schema";
 import { createRecordingRepository } from "../../src/db/recording-repository";
 import { createWorkspaceRepository } from "../../src/db/repository";
 import { WorkspaceError } from "../../src/contracts/workspace";
+import { OBSERVATION_DEFERRED } from "../../src/contracts/recording-processing";
 
 // Independent fixture: run this file serially on a fresh TEST_DATABASE_URL.
 // Never reads DATABASE_URL, .env files, or the application's private credentials.
@@ -182,8 +183,8 @@ void describe("recording repository / isolated real PostgreSQL", { concurrency: 
             command.id,
             command.bytes,
           );
-          assert.equal(ready.status, "ready");
-          assert.equal(ready.durationSeconds, durationSeconds);
+          assert.equal(ready.recording.status, "ready");
+          assert.equal(ready.recording.durationSeconds, durationSeconds);
         }
         const [afterCommit] =
           await client`select current_setting('extra_float_digits') as precision`;
@@ -256,9 +257,71 @@ void describe("recording repository / isolated real PostgreSQL", { concurrency: 
       await repo.acknowledge(principal, workspaceId, noteId, input.id, input.bytes),
       ready,
     );
-    const [count] =
-      await sql`select count(*)::int as n from recording_events where workspace_id=${workspaceId}`;
-    assert.equal(count?.n, 1);
+    assert.equal(ready.runId, input.id);
+    const events = await sql<
+      { kind: string }[]
+    >`select kind from recording_events where workspace_id=${workspaceId} order by kind`;
+    assert.deepEqual(
+      events.map((event) => event.kind),
+      ["processing.requested", "recording.ready"],
+    );
+    assert.ok((await repo.pendingDispatch()).some((entry) => entry.runId === ready.runId));
+  });
+  void it("rolls back readiness and the run when its dispatch intent cannot commit", async () => {
+    const { principal, workspaceId, noteId, input } = await fixture();
+    await sql`alter table processing_outbox add constraint test_completion_failure check (false) not valid`;
+    try {
+      await assert.rejects(repo.acknowledge(principal, workspaceId, noteId, input.id, input.bytes));
+      const overview = await repo.overview(principal, workspaceId, noteId);
+      assert.equal(overview.recordings[0]?.status, "upload_pending");
+      assert.deepEqual(overview.runs, []);
+      assert.equal(
+        (await sql`select id from recording_events where workspace_id=${workspaceId}`).length,
+        0,
+      );
+    } finally {
+      await sql`alter table processing_outbox drop constraint test_completion_failure`;
+    }
+    assert.equal(
+      (await repo.acknowledge(principal, workspaceId, noteId, input.id, input.bytes)).runId,
+      input.id,
+    );
+  });
+  void it("racing legacy start and completion of an already-ready recording preserve one identity and its receipts", async () => {
+    const { principal, workspaceId, noteId, input } = await fixture();
+    const other = (await fixture(false)).principal;
+    await sql`insert into workspace_memberships (workspace_id, user_id) values (${workspaceId}, ${other.id})`;
+    // A verified recording finalized by an older server, before processing was atomic.
+    await sql`update recordings set status='ready' where workspace_id=${workspaceId} and id=${input.id}`;
+    const legacyId = randomUUID();
+    const [start, complete] = await Promise.all([
+      repo.requestProcessing(principal, workspaceId, noteId, input.id, legacyId),
+      repo.acknowledge(other, workspaceId, noteId, input.id, input.bytes),
+    ]);
+    assert.equal(start.id, complete.runId);
+    const actorId = start.id === legacyId ? principal.id : other.id;
+    const state = await repo.execution(workspaceId, start.id);
+    assert.equal(state.run.actorId, actorId);
+    assert.equal(state.recording.actorId, principal.id);
+    await repo.dispatched(workspaceId, start.id);
+    await sql`update processing_outbox set dispatched_at = now() - interval '1 hour' where workspace_id=${workspaceId}`;
+    assert.ok((await repo.pendingDispatch()).some((item) => item.runId === start.id));
+    await repo.claimSubmission(workspaceId, start.id);
+    // A pre-claim failure observer must not rewind a concurrently claimed run.
+    await repo.status(workspaceId, start.id, "queued");
+    assert.equal((await repo.claimSubmission(workspaceId, start.id)).submit, false);
+    await repo.status(workspaceId, start.id, "submission_unknown");
+    const before = await sql`select * from processing_outbox where workspace_id=${workspaceId}`;
+    assert.equal(
+      (await repo.acknowledge(other, workspaceId, noteId, input.id, input.bytes)).runId,
+      start.id,
+    );
+    assert.deepEqual(
+      await sql`select * from processing_outbox where workspace_id=${workspaceId}`,
+      before,
+    );
+    assert.equal((await repo.claimSubmission(workspaceId, start.id)).submit, false);
+    assert.ok(!(await repo.pendingDispatch()).some((item) => item.runId === start.id));
   });
   void it("commits one logical run and outbox under concurrent requests, claims the paid submit only once", async () => {
     const { principal, workspaceId, noteId, input, run } = await readyRun();
@@ -275,6 +338,22 @@ void describe("recording repository / isolated real PostgreSQL", { concurrency: 
     const [counts] =
       await sql`select (select count(*) from processing_runs where workspace_id=${workspaceId})::int as runs, (select count(*) from processing_outbox where workspace_id=${workspaceId})::int as outbox`;
     assert.deepEqual(counts, { runs: 1, outbox: 1 });
+  });
+  void it("recovers only paused observation when submission signing is unavailable; duplicate callbacks preserve it", async () => {
+    const { workspaceId, run } = await readyRun();
+    assert.ok(!(await repo.pendingDispatch(false)).some((item) => item.runId === run.id));
+    await repo.claimSubmission(workspaceId, run.id);
+    const jobId = randomUUID();
+    await repo.bindJob(workspaceId, run.id, jobId);
+    await repo.status(workspaceId, run.id, "running", OBSERVATION_DEFERRED);
+    await repo.bindJob(workspaceId, run.id, jobId);
+    assert.ok((await repo.pendingDispatch(false)).some((item) => item.runId === run.id));
+    await repo.dispatched(workspaceId, run.id);
+    assert.ok(!(await repo.pendingDispatch(false)).some((item) => item.runId === run.id));
+    assert.equal((await repo.claimSubmission(workspaceId, run.id)).submit, false);
+    await repo.status(workspaceId, run.id, "running");
+    await sql`update processing_outbox set dispatched_at = now() - interval '1 hour' where workspace_id=${workspaceId}`;
+    assert.ok(!(await repo.pendingDispatch(false)).some((item) => item.runId === run.id));
   });
   void it("publishes stable timestamped versions atomically without changing manual notes", async () => {
     const { principal, workspaceId, noteId, run } = await readyRun();

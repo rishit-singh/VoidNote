@@ -5,7 +5,7 @@ import { idSchema, WorkspaceError, type Principal } from "../contracts/workspace
 import { withDatabase } from "../db/client";
 import { createRecordingRepository } from "../db/recording-repository";
 import { apiResponse, requireSameOrigin } from "./api";
-import { recordingBindingsSchema } from "./recording-bindings";
+import { processingConfigSchema, recordingBindingsSchema } from "./recording-bindings";
 
 export function recordingEnvironment() {
   const env = getCloudflareContext().env;
@@ -16,12 +16,7 @@ export function processingEnvironment() {
   const env = getCloudflareContext().env;
   // Check processing credentials before shared binding validation so missing setup
   // is a service outage, not invalid user input. Upload validation remains strict.
-  if (
-    !env.PYANNOTE_API_KEY?.trim() ||
-    !recordingBindingsSchema.shape.RECORDING_CAPABILITY_SECRET.safeParse(
-      env.RECORDING_CAPABILITY_SECRET?.trim(),
-    ).success
-  ) {
+  if (!processingConfigSchema.safeParse(env).success) {
     throw new WorkspaceError(
       "service_unavailable",
       "Transcription is not configured for this environment. Uploaded audio remains available; retry after setup.",
@@ -30,22 +25,26 @@ export function processingEnvironment() {
   return recordingBindingsSchema.parse(env);
 }
 
-export function recordingResponse(
+export async function recordingResponse(
   request: Request,
   workspaceId: string,
   noteId: string,
   work: (
     repo: ReturnType<typeof createRecordingRepository>,
     principal: Principal,
+    headers: Headers,
   ) => Promise<unknown>,
 ) {
-  return apiResponse(async () => {
+  const headers = new Headers();
+  const response = await apiResponse(async () => {
     if (request.method !== "GET") requireSameOrigin(request);
     const principal = await requirePrincipal();
     idSchema.parse(workspaceId);
     idSchema.parse(noteId);
-    return withDatabase((db) => work(createRecordingRepository(db), principal));
+    return withDatabase((db) => work(createRecordingRepository(db), principal, headers));
   });
+  if (response.ok) headers.forEach((value, name) => response.headers.set(name, value));
+  return response;
 }
 
 export async function recordingAudioResponse(

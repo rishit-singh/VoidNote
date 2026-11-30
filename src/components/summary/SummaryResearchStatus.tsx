@@ -116,8 +116,8 @@ export function SummaryResearchStatusView({
             {unresolved} {unresolved === 1 ? "person needs" : "people need"} identity resolution
           </AlertTitle>
           <AlertDescription>
-            These mentions are retained, but their identities are not confirmed. Claims involving
-            them have not been admitted for research. They are not completed work.
+            These mentions are retained without a confirmed profile. See each claim below for its
+            research status.
           </AlertDescription>
         </Alert>
       )}
@@ -127,7 +127,7 @@ export function SummaryResearchStatusView({
         </p>
       )}
       <div className="flex flex-col gap-3">
-        <h4 className="text-sm font-medium">People mentioned ({manifest.people.length})</h4>
+        <h4 className="text-sm font-medium">People ({manifest.people.length})</h4>
         {manifest.people.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             No people were identified in this extraction.
@@ -174,26 +174,46 @@ export function SummaryResearchStatusView({
           Checkable claims ({manifest.claims.length})
         </summary>
         <ul className="mt-3 flex list-none flex-col gap-4 p-0">
-          {manifest.claims.map((claim) => (
-            <li key={claim.key} className="flex flex-col gap-2">
-              <p>{claim.statement}</p>
-              {claim.personKeys.length > 0 && (
-                <p className="text-muted-foreground">
-                  {claim.personKeys
-                    .map((key) => people.get(key)?.name ?? "Unresolved person")
-                    .join(" · ")}
-                </p>
-              )}
-              <TargetOutcome
-                target={targets.get(`claim:${claim.key}`) ?? obsoleteCoverage}
-                kind="claim"
-              />
-            </li>
-          ))}
+          {manifest.claims.map((claim) => {
+            const subjects = [
+              ...claim.personKeys.map((key) => people.get(key)?.name ?? "Unresolved person"),
+              ...(claim.entitySubjects ?? []),
+            ];
+            const target = targets.get(`claim:${claim.key}`) ?? obsoleteCoverage;
+            return (
+              <li key={claim.key} className="flex flex-col gap-2">
+                <p>{claim.statement}</p>
+                {subjects.length > 0 && (
+                  <p className="text-muted-foreground">About: {subjects.join(" · ")}</p>
+                )}
+                <details>
+                  <summary className="cursor-pointer">Transcript evidence</summary>
+                  {claim.citations.map((citation, index) => {
+                    const speaker = claim.speakersByCitation?.[index];
+                    return (
+                      <figure key={`${citation.evidenceId}:${index}`} className="mt-2">
+                        {speaker && <figcaption>Said by: {speaker.name}</figcaption>}
+                        <blockquote>{citation.quote}</blockquote>
+                      </figure>
+                    );
+                  })}
+                </details>
+                {!target && claim.needsClarification ? (
+                  <p className="text-muted-foreground">
+                    Needs clarification: {claim.needsClarification}
+                  </p>
+                ) : (
+                  <TargetOutcome target={target} kind="claim" />
+                )}
+              </li>
+            );
+          })}
         </ul>
         {manifest.claims.length === 0 && (
           <p className="mt-3 text-muted-foreground">
-            No externally checkable claims were identified.
+            {manifest.coverage === "incomplete"
+              ? "No claims were retained for research. See the extraction gaps above."
+              : "No externally checkable claims were identified."}
           </p>
         )}
       </details>

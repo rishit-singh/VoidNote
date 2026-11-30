@@ -7,6 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { researchPolicySchema } from "../../src/config/research";
 import { pinResearchRunPolicy } from "../../src/config/research-runs";
 import { summaryPolicy } from "../../src/ai/runtime";
+import type { SummaryResearchTargets } from "../../src/contracts/analysis/research-targets";
 import { createAnalysisRepository } from "../../src/db/analysis";
 import { createTranscriptCorrectionRepository } from "../../src/db/transcript-correction-repository";
 import { admitSummaryResearch } from "../../src/db/research/summary-admission";
@@ -26,9 +27,11 @@ import { applicationEvents, eventDeliveries } from "../../src/db/activity-schema
 import { consumeEventDelivery } from "../../src/events/runtime";
 import { createKnowledgeOperations } from "../../src/db/assistant/knowledge";
 import { createResearchMemoryOperations } from "../../src/db/assistant/research-memory";
+import { publishedFindingSource } from "../../src/db/assistant/research-sources";
 import { assistantMemoryRevisions } from "../../src/db/assistant-schema";
 import { contactDetails } from "../../src/db/contact-schema";
 import { createResearchRunsRepository } from "../../src/db/research/runs";
+import { createContactResearchHistoryRepository } from "../../src/db/research/contact-history";
 import {
   researchRunFindings,
   researchRuns,
@@ -111,13 +114,13 @@ async function completePublication(
   subject: Awaited<ReturnType<typeof repository.savePerson>>,
   runId: string,
   classification: "direct-evidence" | "deduction" = "direct-evidence",
+  text = "Ada works for Example Organization.",
 ) {
   const key = { workspaceId: owner.workspaceId, runId };
   assert.equal(await runs.claim(key), true);
   const work = await runs.loadWork(key);
   assert.ok(work?.questions[0]);
   const sourceId = randomUUID();
-  const text = "Ada works for Example Organization.";
   const retrievedAt = "2026-11-29T00:00:00.000Z";
   await runs.saveSource(key, {
     id: sourceId,
@@ -160,7 +163,7 @@ async function completePublication(
   return { ...owner, subject, key, finding: findings[0]!, sourceId, report };
 }
 
-async function summaryPublication() {
+async function summaryPublication(attributed = false) {
   const owner = await workspace();
   const subjects = await Promise.all(
     [0, 1, 2].map(() => repository.savePerson(owner.principal, owner.workspaceId, person())),
@@ -200,7 +203,9 @@ async function summaryPublication() {
       runId: processingId,
       id: utteranceId,
       sequence: 0,
-      text: "Ada works for Example Organization.",
+      text: attributed
+        ? "I work for Example Organization. They sell widgets. We worked with them."
+        : "Ada works for Example Organization.",
       speakerLabel: "SPEAKER_00",
       startSeconds: 0,
       endSeconds: 5,
@@ -210,7 +215,7 @@ async function summaryPublication() {
       runId: processingId,
       id: secondaryUtteranceId,
       sequence: 1,
-      text: "We work together.",
+      text: attributed ? "Example Organization sells widgets." : "We work together.",
       speakerLabel: "SPEAKER_01",
       startSeconds: 5,
       endSeconds: 10,
@@ -251,8 +256,8 @@ async function summaryPublication() {
       quote: context.passages[0]!.text,
     },
   ];
-  const manifest = {
-    version: "summary-research-v1" as const,
+  const manifest: SummaryResearchTargets = {
+    version: attributed ? "summary-research-v2" : "summary-research-v1",
     coverage: "complete" as const,
     gaps: [],
     people: [
@@ -274,6 +279,41 @@ async function summaryPublication() {
       },
     ],
   };
+  if (attributed) {
+    const entityCitations = [
+      ...citations,
+      { evidenceId: context.passages[1]!.evidenceId, quote: context.passages[1]!.text },
+    ];
+    manifest.claims = [
+      { ...manifest.claims[0]!, speakerIds: [subject!.id] },
+      {
+        key: "widgets",
+        statement: "They sell widgets.",
+        personKeys: [],
+        speakerIds: [subject!.id, secondary!.id],
+        entitySubjects: ["Example Organization"],
+        citations: entityCitations,
+      },
+      {
+        key: "long_entity_list",
+        statement: "These organizations sell widgets.",
+        personKeys: [],
+        entitySubjects: Array.from(
+          { length: 12 },
+          (_, i) => `Organization ${i} ${"x".repeat(170)}`,
+        ),
+        citations,
+      },
+      {
+        key: "partner",
+        statement: "The primary worked with an unidentified partner.",
+        personKeys: ["primary"],
+        speakerIds: [subject!.id],
+        needsClarification: "Who was the partner?",
+        citations,
+      },
+    ];
+  }
   const summary = await analysis.publish(
     owner.workspaceId,
     job.id,
@@ -301,7 +341,7 @@ async function summaryPublication() {
     .where(eq(applicationEvents.id, summary.id));
   assert.ok(event);
   await admitSummaryResearch(db, event.payload, policy);
-  const [assignment] = await db
+  const assignments = await db
     .select()
     .from(summaryResearchTargets)
     .where(
@@ -310,6 +350,7 @@ async function summaryPublication() {
         eq(summaryResearchTargets.kind, "assignment"),
       ),
     );
+  const assignment = assignments.find((row) => row.payload?.personId === subject!.id);
   assert.ok(assignment?.runId, assignment?.reason ?? "Admission must succeed");
   return {
     ...(await completePublication(owner, subject!, assignment.runId)),
@@ -317,6 +358,8 @@ async function summaryPublication() {
     unrelated: unrelated!,
     summary,
     manifest,
+    assignments,
+    event: event.payload,
   };
 }
 
@@ -629,6 +672,93 @@ void test("Summary findings fan out only to canonical claim subjects and preserv
     (await knowledge.recall(fixture.principal, fixture.workspaceId, "", fixture.subject.id)).length,
     2,
   );
+});
+
+void test("an attributed Summary admits an entity and a personal fact independently of a claim needing clarification", async () => {
+  const fixture = await summaryPublication(true);
+  const { workspaceId, principal, summary, subject, secondary, assignments } = fixture;
+  const ledger = () =>
+    db
+      .select()
+      .from(summaryResearchTargets)
+      .where(eq(summaryResearchTargets.summaryId, summary.id))
+      .orderBy(summaryResearchTargets.key);
+  const original = await ledger();
+  const withheld = original.find((row) => row.key === "claim:partner");
+  assert.equal(withheld?.status, "unresolved");
+  assert.equal(withheld.reason, "Who was the partner?");
+  assert.equal(withheld.runId, null);
+  const overCapacity = original.find((row) => row.key === "claim:long_entity_list");
+  assert.equal(overCapacity?.status, "blocked");
+  assert.match(overCapacity.reason!, /exceed the research question limit/);
+  assert.equal(assignments.length, 2);
+  const entity = assignments.find((row) => row.key === "assignment:claim:widgets:0");
+  assert.ok(entity?.runId);
+  assert.equal(entity.payload?.personId, null);
+  assert.equal(
+    entity.payload.question,
+    "They sell widgets.\nResearch subjects: Example Organization",
+  );
+  assert.deepEqual(entity.personIds, []);
+  assert.deepEqual(entity.targetKeys, ["widgets"]);
+  await admitSummaryResearch(db, fixture.event, policy);
+  assert.deepEqual(await ledger(), original);
+
+  const personalMemory = await memory.rememberPublishedRun(
+    principal,
+    workspaceId,
+    fixture.key.runId,
+  );
+  assert.deepEqual(
+    personalMemory.map((item) => item.subjectId),
+    [subject.id],
+  );
+  assert.deepEqual(
+    await memory.rememberPublishedRun(principal, workspaceId, fixture.key.runId),
+    personalMemory,
+  );
+  const entityPublication = await completePublication(
+    fixture,
+    subject,
+    entity.runId,
+    "direct-evidence",
+    "Example Organization sells widgets.",
+  );
+  assert.equal(entityPublication.finding.question, entity.payload.question);
+  assert.deepEqual(await memory.rememberPublishedRun(principal, workspaceId, entity.runId), []);
+  const entitySource = await db.transaction((tx) =>
+    publishedFindingSource(
+      tx,
+      workspaceId,
+      entityPublication.key.runId,
+      fingerprint(entityPublication.report),
+      entityPublication.finding,
+    ),
+  );
+  const history = createContactResearchHistoryRepository(db);
+  for (const speakerId of [subject.id, secondary.id]) {
+    await assert.rejects(
+      knowledge.remember(principal, workspaceId, {
+        operationId: randomUUID(),
+        subjectId: speakerId,
+        content: entityPublication.report.answer,
+        provenance: "source-supported",
+        kind: "claim",
+        expiresAt: null,
+        sources: [entitySource],
+      }),
+      /Research memory subject does not match its finding/,
+    );
+    const entries = await history.list(principal, workspaceId, speakerId);
+    assert.deepEqual(
+      entries.map((entry) => entry.kind === "run" && entry.run.id),
+      speakerId === subject.id ? [fixture.key.runId] : [],
+    );
+    assert.deepEqual(
+      await knowledge.recall(principal, workspaceId, "", speakerId),
+      speakerId === subject.id ? personalMemory : [],
+    );
+  }
 });
 
 void test("remember and revision cannot attach a valid finding to an unrelated subject", async () => {

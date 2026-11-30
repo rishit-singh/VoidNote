@@ -346,6 +346,7 @@ void describe("summary job repository", () => {
       .from(researchRuns)
       .where(eq(researchRuns.workspaceId, f.workspaceId));
     assert.deepEqual((run!.payload as { summaryOrigin: unknown }).summaryOrigin, origin);
+    assert.equal(run!.question, "Check the release date.");
     await workspaceRepo.saveNote(f.principal, f.workspaceId, {
       commandId: randomUUID(),
       id: f.noteId,

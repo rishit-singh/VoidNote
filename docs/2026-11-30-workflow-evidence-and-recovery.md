@@ -25,6 +25,15 @@ should show its stage, measured unit and limit without invoking the provider.
 
 ## Regression criteria
 
+The named-speaker podcast exposed a separate failure after compact citations
+shipped. Replaying the saved v11 tool output against its checksum-verified
+snapshot reproduced all 12 rejected research candidates. Each was attributed
+to George Hotz, but each also declared him as a required subject. The literal
+name-in-quote check dropped his entry even though the speaker assignment was
+confirmed. Coverage was incomplete and no research ran. Test personal claims,
+entity claims and unresolved subjects independently: a company finding belongs
+on the note and must not enter a speaker's personal memory.
+
 - Exercise corrected-generation admission, a source change before inference,
   and a source change during inference. Check receipts as well as job status.
 - Resolve excerpts for core claims, action witnesses, Key Moments and optional

@@ -2,7 +2,10 @@ import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 
 import { validateRunCitations } from "../../ai/research/runs/validation";
-import { summaryResearchTargetsSchema } from "../../contracts/analysis/research-targets";
+import {
+  type SummaryResearchTargets,
+  summaryResearchTargetsSchema,
+} from "../../contracts/analysis/research-targets";
 import { type AssistantSource, ObsoleteResearchMemorySourceError } from "../../contracts/assistant";
 import {
   researchFactQuestionSchema,
@@ -147,15 +150,23 @@ export async function publishedFindingSubjects(
     throw new WorkspaceError("conflict", "Research claim provenance is unavailable");
   }
 
-  const claims = manifest.data.claims.filter((claim) => claim.key === claimKey);
+  const claims: SummaryResearchTargets["claims"] = manifest.data.claims.filter(
+    (claim) => claim.key === claimKey,
+  );
 
   if (claims.length !== 1) {
     throw new WorkspaceError("conflict", "Research claim identity is ambiguous");
   }
 
+  const claim = claims[0]!;
+
+  if (claim.needsClarification) {
+    throw new WorkspaceError("conflict", "Research claim subject needs clarification");
+  }
+
   const subjects: string[] = [];
 
-  for (const personKey of claims[0]!.personKeys) {
+  for (const personKey of claim.personKeys) {
     const people = manifest.data.people.filter((person) => person.key === personKey);
 
     if (people.length !== 1 || !people[0]!.personId) {
@@ -169,7 +180,7 @@ export async function publishedFindingSubjects(
 
   if (
     fingerprint(unique) !== fingerprint([...new Set(ledger.personIds)].sort()) ||
-    (run.personId !== null && !unique.includes(run.personId))
+    (run.personId === null ? unique.length !== 0 : !unique.includes(run.personId))
   ) {
     throw new WorkspaceError("conflict", "Research claim subjects changed");
   }

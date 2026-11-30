@@ -1,3 +1,4 @@
+import { summaryUsesExcerptIds } from "../../contracts/analysis/summaries";
 import { WorkspaceError } from "../../contracts/workspace";
 import { estimateInferenceInputTokens } from "../inference/pricing";
 import { SummaryCapacityError } from "../summary/preparation";
@@ -22,7 +23,7 @@ export function summaryInputTokenBound(
   request: { prompt: unknown; tools?: unknown },
   policy?: Pick<SummaryPolicy, "promptVersion" | "model" | "maxOutputTokens">,
 ): number {
-  const compact = policy?.promptVersion === "summary-v11";
+  const compact = policy && summaryUsesExcerptIds(policy.promptVersion);
   if (compact && policy.model !== summaryBudgetPricing.model) {
     throw new WorkspaceError(
       "conflict",

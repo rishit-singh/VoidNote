@@ -2,10 +2,11 @@ import type { Citation } from "../../contracts/analysis";
 import {
   summaryResearchLimits,
   type SummaryResearchTargets,
-  summaryResearchTargetsSchema,
+  summaryResearchTargetsV1Schema,
 } from "../../contracts/analysis/research-targets";
 import type { SummaryContext } from "../context";
 import { containsDisplayName, uniquelyNamesProfile } from "./draft";
+import { collectSubjectRows } from "./research-subjects";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -19,10 +20,11 @@ export function collectSummaryResearchTargets(
     citations: Map<number, Citation>;
     profileIds: Map<string, string>;
     maxBytes: number;
+    version: SummaryResearchTargets["version"];
   },
 ): SummaryResearchTargets {
   const result: SummaryResearchTargets = {
-    version: "summary-research-v1",
+    version: projection?.version ?? "summary-research-v1",
     coverage: "incomplete",
     gaps: [],
     people: [],
@@ -34,7 +36,7 @@ export function collectSummaryResearchTargets(
     return result;
   }
 
-  const fields = summaryResearchTargetsSchema.shape;
+  const fields = summaryResearchTargetsV1Schema.shape;
   const reasons = new Set<string>();
   const capacityGap = "Some research inventory details exceeded the publication byte limit.";
   const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -126,129 +128,133 @@ export function collectSummaryResearchTargets(
     reasons.add("Targets with duplicate keys were omitted.");
   }
 
-  const passages = new Map(context.passages.map((passage) => [passage.evidenceId, passage.text]));
+  if (projection?.version === "summary-research-v2") {
+    collectSubjectRows({ context, projection, people, claims, duplicates, reasons, fits, result });
+  } else {
+    const passages = new Map(context.passages.map((passage) => [passage.evidenceId, passage.text]));
 
-  function hasExactEvidence(citations: Citation[]): boolean {
-    return citations.every(
-      (citation) =>
-        !!citation.quote.trim() && passages.get(citation.evidenceId)?.includes(citation.quote),
-    );
-  }
-
-  const namesByKey = new Map<string, string>();
-  const knownNames = new Set(context.people.map((profile) => profile.displayName));
-  for (const entry of people) {
-    const row = resolveRow(entry);
-    // Validate the mention independently of the proposed link. Even a malformed
-    // ID must not erase an otherwise well-supported mention or turn it into a fact.
-    const parsed = fields.people.element.safeParse(
-      isRecord(row) ? { ...row, personId: null } : row,
-    );
-    if (!parsed.success) {
-      reasons.add("Person entries with an invalid format were omitted.");
-      continue;
-    }
-
-    const person = parsed.data;
-    if (duplicates.has(person.key)) {
-      continue;
-    }
-
-    if (
-      !hasExactEvidence(person.citations) ||
-      !person.citations.some((citation) =>
-        containsDisplayName(passages.get(citation.evidenceId)!, person.name, citation.quote),
-      )
-    ) {
-      reasons.add("People without an exact cited name in the snapshot were omitted.");
-      continue;
-    }
-
-    if (isRecord(row) && row.personId !== null) {
-      if (
-        typeof row.personId === "string" &&
-        uniquelyNamesProfile(context, person.name, row.personId)
-      ) {
-        person.personId = row.personId;
-      } else {
-        reasons.add(
-          "Unsupported profile links were removed; claims involving those people remain unresolved.",
-        );
-      }
-    }
-
-    knownNames.add(person.name);
-    if (!fits(person)) {
-      continue;
-    }
-
-    namesByKey.set(person.key, person.name);
-    result.people.push(person);
-  }
-
-  // This is a veto for explicit identity conflicts, not a pronoun resolver or
-  // an entailment check. A statement or quotation with no known literal name
-  // supplies no contrary identity. Where either explicitly names people, its
-  // names must match the declared subjects before we admit paid work.
-  function namesAgree(subjects: Set<string>, mentions: (name: string) => boolean) {
-    let count = 0;
-    for (const name of knownNames) {
-      if (mentions(name)) {
-        if (!subjects.has(name)) {
-          return false;
-        }
-
-        count++;
-      }
-    }
-
-    return count === 0 || count === subjects.size;
-  }
-
-  for (const entry of claims) {
-    const row = resolveRow(entry);
-    const parsed = fields.claims.element.safeParse(row);
-    if (!parsed.success || parsed.data.statement.trim().length < 3) {
-      reasons.add("Claims with an invalid format or empty statement were omitted.");
-      continue;
-    }
-
-    const claim = parsed.data;
-    if (duplicates.has(claim.key)) {
-      continue;
-    }
-
-    if (!hasExactEvidence(claim.citations)) {
-      reasons.add("Claims without exact snapshot quotations were omitted.");
-      continue;
-    }
-
-    if (
-      new Set(claim.personKeys).size !== claim.personKeys.length ||
-      claim.personKeys.some((key) => !namesByKey.has(key))
-    ) {
-      reasons.add("Claims with missing or ambiguous subject references were omitted.");
-      continue;
-    }
-
-    const subjectNames = new Set(claim.personKeys.map((key) => namesByKey.get(key)!));
-    if (
-      !namesAgree(subjectNames, (name) => containsDisplayName(claim.statement, name)) ||
-      !namesAgree(subjectNames, (name) =>
-        claim.citations.some((citation) =>
-          containsDisplayName(passages.get(citation.evidenceId)!, name, citation.quote),
-        ),
-      )
-    ) {
-      reasons.add(
-        "Claims whose explicitly named people did not match their subject list were omitted.",
+    function hasExactEvidence(citations: Citation[]): boolean {
+      return citations.every(
+        (citation) =>
+          !!citation.quote.trim() && passages.get(citation.evidenceId)?.includes(citation.quote),
       );
-      continue;
     }
 
-    // Never remove a subject from this list: [] requests independent research.
-    if (fits(claim)) {
-      result.claims.push(claim);
+    const namesByKey = new Map<string, string>();
+    const knownNames = new Set(context.people.map((profile) => profile.displayName));
+    for (const entry of people) {
+      const row = resolveRow(entry);
+      // Validate the mention independently of the proposed link. Even a malformed
+      // ID must not erase an otherwise well-supported mention or turn it into a fact.
+      const parsed = fields.people.element.safeParse(
+        isRecord(row) ? { ...row, personId: null } : row,
+      );
+      if (!parsed.success) {
+        reasons.add("Person entries with an invalid format were omitted.");
+        continue;
+      }
+
+      const person = parsed.data;
+      if (duplicates.has(person.key)) {
+        continue;
+      }
+
+      if (
+        !hasExactEvidence(person.citations) ||
+        !person.citations.some((citation) =>
+          containsDisplayName(passages.get(citation.evidenceId)!, person.name, citation.quote),
+        )
+      ) {
+        reasons.add("People without an exact cited name in the snapshot were omitted.");
+        continue;
+      }
+
+      if (isRecord(row) && row.personId !== null) {
+        if (
+          typeof row.personId === "string" &&
+          uniquelyNamesProfile(context, person.name, row.personId)
+        ) {
+          person.personId = row.personId;
+        } else {
+          reasons.add(
+            "Unsupported profile links were removed; claims involving those people remain unresolved.",
+          );
+        }
+      }
+
+      knownNames.add(person.name);
+      if (!fits(person)) {
+        continue;
+      }
+
+      namesByKey.set(person.key, person.name);
+      result.people.push(person);
+    }
+
+    // This is a veto for explicit identity conflicts, not a pronoun resolver or
+    // an entailment check. A statement or quotation with no known literal name
+    // supplies no contrary identity. Where either explicitly names people, its
+    // names must match the declared subjects before we admit paid work.
+    function namesAgree(subjects: Set<string>, mentions: (name: string) => boolean) {
+      let count = 0;
+      for (const name of knownNames) {
+        if (mentions(name)) {
+          if (!subjects.has(name)) {
+            return false;
+          }
+
+          count++;
+        }
+      }
+
+      return count === 0 || count === subjects.size;
+    }
+
+    for (const entry of claims) {
+      const row = resolveRow(entry);
+      const parsed = fields.claims.element.safeParse(row);
+      if (!parsed.success || parsed.data.statement.trim().length < 3) {
+        reasons.add("Claims with an invalid format or empty statement were omitted.");
+        continue;
+      }
+
+      const claim = parsed.data;
+      if (duplicates.has(claim.key)) {
+        continue;
+      }
+
+      if (!hasExactEvidence(claim.citations)) {
+        reasons.add("Claims without exact snapshot quotations were omitted.");
+        continue;
+      }
+
+      if (
+        new Set(claim.personKeys).size !== claim.personKeys.length ||
+        claim.personKeys.some((key) => !namesByKey.has(key))
+      ) {
+        reasons.add("Claims with missing or ambiguous subject references were omitted.");
+        continue;
+      }
+
+      const subjectNames = new Set(claim.personKeys.map((key) => namesByKey.get(key)!));
+      if (
+        !namesAgree(subjectNames, (name) => containsDisplayName(claim.statement, name)) ||
+        !namesAgree(subjectNames, (name) =>
+          claim.citations.some((citation) =>
+            containsDisplayName(passages.get(citation.evidenceId)!, name, citation.quote),
+          ),
+        )
+      ) {
+        reasons.add(
+          "Claims whose explicitly named people did not match their subject list were omitted.",
+        );
+        continue;
+      }
+
+      // Never remove a subject from this list: [] requests independent research.
+      if (fits(claim)) {
+        result.claims.push(claim);
+      }
     }
   }
 

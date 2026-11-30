@@ -93,6 +93,10 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
   evidence and results by scoped IDs. Resolve IDs to exact quotes, revisions and
   playback links against the authorized snapshot. An ID establishes provenance,
   not semantic support; allow unresolved identities.
+- A confirmed speaker assignment establishes who spoke a passage, not whom it
+  describes. Store attribution separately from research subjects. Name overlap
+  can suggest a match; its absence must not erase a cited candidate. Require a
+  resolved subject before attaching personal findings or memory to a profile.
 - Prefer one keyed operation accepting one or many items. Define per-item
   results, bounds, duplicate handling and the atomic commit boundary. Preserve
   independent successes, external operation receipts and uncertain charges.

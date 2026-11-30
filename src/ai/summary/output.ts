@@ -42,29 +42,8 @@ function conciseDraft(
   return { analysis: projectParsedSummaryDraft(draft, context), researchTargets: null };
 }
 
-const historical = contract(summaryAnalysisV1Schema, (analysis, context) => ({
-  analysis: validateSummaryAnalysis(analysis, context),
-  researchTargets: null,
-}));
-const concise = contract(summaryDraftV7Schema, conciseDraft);
-const contracts = {
-  "summary-v1": historical,
-  "summary-v2": historical,
-  "summary-v3": historical,
-  "summary-v4": historical,
-  "summary-v5": contract(summaryDraftSchema, conciseDraft),
-  "summary-v6": contract(summaryDraftV6Schema, conciseDraft),
-  "summary-v7": concise,
-  "summary-v8": concise,
-  "summary-v9": contract(summaryDraftV9Schema, (draft, context) => ({
-    analysis: projectParsedSummaryDraft(draft, context),
-    researchTargets: projectSummaryResearchTargets(draft.researchTargets, context),
-  })),
-  "summary-v10": contract(summaryDraftV10Schema, (draft, context) => ({
-    analysis: projectParsedSummaryDraft(draft, context, "pinned-mention"),
-    researchTargets: collectSummaryResearchTargets(draft.researchTargets, context),
-  })),
-  "summary-v11": contract(summaryDraftV11Schema, (draft, context, maxBytes) => {
+function excerptContract(version: SummaryResearchTargets["version"]) {
+  return contract(summaryDraftV11Schema, (draft, context, maxBytes) => {
     const evidence = projectSummaryEvidence(context);
 
     function witnesses(ids: number[], reason: "action" | "citation") {
@@ -106,9 +85,36 @@ const contracts = {
       researchTargets: collectSummaryResearchTargets(draft.researchTargets, context, {
         ...evidence,
         maxBytes,
+        version,
       }),
     };
-  }),
+  });
+}
+
+const historical = contract(summaryAnalysisV1Schema, (analysis, context) => ({
+  analysis: validateSummaryAnalysis(analysis, context),
+  researchTargets: null,
+}));
+const concise = contract(summaryDraftV7Schema, conciseDraft);
+const contracts = {
+  "summary-v1": historical,
+  "summary-v2": historical,
+  "summary-v3": historical,
+  "summary-v4": historical,
+  "summary-v5": contract(summaryDraftSchema, conciseDraft),
+  "summary-v6": contract(summaryDraftV6Schema, conciseDraft),
+  "summary-v7": concise,
+  "summary-v8": concise,
+  "summary-v9": contract(summaryDraftV9Schema, (draft, context) => ({
+    analysis: projectParsedSummaryDraft(draft, context),
+    researchTargets: projectSummaryResearchTargets(draft.researchTargets, context),
+  })),
+  "summary-v10": contract(summaryDraftV10Schema, (draft, context) => ({
+    analysis: projectParsedSummaryDraft(draft, context, "pinned-mention"),
+    researchTargets: collectSummaryResearchTargets(draft.researchTargets, context),
+  })),
+  "summary-v11": excerptContract("summary-research-v1"),
+  "summary-v12": excerptContract("summary-research-v2"),
 } satisfies Record<SummaryPromptVersion, unknown>;
 
 function pinnedContract(version: string) {

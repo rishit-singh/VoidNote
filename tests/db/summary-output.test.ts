@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { z } from "zod";
 
 import { summaryAnalysisSchema } from "../../src/contracts/analysis";
+import { summaryResearchTargetsSchema } from "../../src/contracts/analysis/research-targets";
 import {
   interpretSummaryPublication,
   summaryModelOutputSchema,
@@ -19,6 +20,236 @@ function interpretSummaryOutput(
 ) {
   return interpretSummaryPublication(version, input, context, 128_000).analysis;
 }
+
+function researchSubjectFixture() {
+  const context = structuredClone(summaryQualityFixtures[0]!.context);
+  const [george, lex] = context.people;
+  george!.displayName = "George Hotz";
+  lex!.displayName = "Lex Fridman";
+  const original = context.passages[0]!;
+  const lines = [
+    "Comma builds devices.",
+    "I founded the company in 2015.",
+    "When did George Hotz build the original prototype?",
+    "Elon told me, ‘I designed the prototype’.",
+    "Comma also released the software.",
+    "I built the first model.",
+    "I shipped the second model in 2018.",
+  ];
+  context.passages = lines.map((text, sequence) => ({
+    ...original,
+    sequence,
+    evidenceId: crypto.randomUUID(),
+    segmentId: crypto.randomUUID(),
+    sourceUtteranceId: crypto.randomUUID(),
+    assignment:
+      sequence === 5
+        ? { kind: "unknown" }
+        : {
+            kind: "person",
+            personId: sequence === 2 || sequence === 4 ? lex!.personId : george!.personId,
+          },
+    text,
+  }));
+  context.coverage.passageCount = lines.length;
+  const entity = { entity: "Comma" };
+  const input = {
+    claims: [{ id: "c1", text: "Comma builds devices.", support: [1] }],
+    quickSummary: ["c1"],
+    detailedSummary: [],
+    decisions: [],
+    actionCandidates: [],
+    keywords: [],
+    keyMoments: [],
+    uncertainties: [],
+    researchTargets: {
+      version: "summary-research-v2",
+      coverage: "complete",
+      gaps: [],
+      people: [
+        { key: "founder", self: 2 },
+        { key: "guest", name: "George Hotz", personId: "p1", support: [3] },
+        { key: "elon", name: "Elon", personId: "p99", support: [4] },
+        { key: "unknown", self: 6 },
+      ],
+      claims: [
+        { key: "devices", statement: lines[0], support: [1, 5], subjects: [entity] },
+        {
+          key: "founded",
+          statement: "George founded Comma in 2015.",
+          support: [2],
+          subjects: [{ person: "founder" }, entity],
+        },
+        {
+          key: "question",
+          statement: "The interviewer attributed the original prototype to George Hotz.",
+          support: [3],
+          subjects: [{ person: "guest" }],
+        },
+        { key: "quote", statement: lines[3], support: [4], subjects: [{ person: "elon" }, entity] },
+        { key: "unassigned", statement: lines[5], support: [6], subjects: [{ person: "unknown" }] },
+        {
+          key: "wrong_witness",
+          statement: lines[4],
+          support: [5],
+          subjects: [{ person: "founder" }],
+        },
+        {
+          key: "dangling_person",
+          statement: lines[4],
+          support: [5],
+          subjects: [entity, { person: "missing" }],
+        },
+        { key: "missing_excerpt", statement: lines[3], support: [99], subjects: [entity] },
+        {
+          key: "shipped",
+          statement: "George shipped the second model in 2018.",
+          support: [7],
+          subjects: [{ person: "founder" }],
+        },
+      ],
+    },
+  };
+  return { context, input, george: george!, lex: lex!, lines };
+}
+
+void test("v12 preserves cited propositions, separates attribution, and withholds unresolved personal subjects", () => {
+  const { context, input, george, lex, lines } = researchSubjectFixture();
+  function publish() {
+    const manifest = interpretSummaryPublication(
+      "summary-v12",
+      input,
+      context,
+      128_000,
+    ).researchTargets!;
+    assert.deepEqual(summaryResearchTargetsSchema.parse(manifest), manifest);
+
+    return manifest;
+  }
+
+  const manifest = publish();
+  assert.equal(manifest.coverage, "incomplete");
+  assert.equal(manifest.claims.length, 8);
+  assert.deepEqual(
+    manifest.people.map(({ name, personId }) => [name, personId]),
+    [
+      ["George Hotz", george.personId],
+      ["George Hotz", george.personId],
+      ["Elon", null],
+      ["Unidentified speaker", null],
+    ],
+  );
+  const [devices, founded, question, quote, unknown, wrongWitness, dangling, shipped] =
+    manifest.claims;
+  assert.deepEqual(devices!.speakerIds, [george.personId, lex.personId]);
+  assert.deepEqual(devices!.entitySubjects, ["Comma"]);
+  assert.deepEqual(devices!.personKeys, []);
+  assert.deepEqual(
+    devices!.citations.map(({ quote }) => quote),
+    [lines[0], lines[4]],
+  );
+  assert.deepEqual(founded!.personKeys, ["founder"]);
+  assert.deepEqual(shipped!.personKeys, ["founder"]);
+  assert.deepEqual(
+    shipped!.citations.map(({ quote }) => quote),
+    [lines[6]],
+  );
+  assert.equal(shipped!.needsClarification, undefined);
+  assert.deepEqual(question!.speakerIds, [lex.personId]);
+  assert.deepEqual(question!.personKeys, ["guest"]);
+  assert.deepEqual(quote!.speakerIds, [george.personId]);
+  assert.deepEqual(quote!.personKeys, ["elon"]);
+  assert.deepEqual(quote!.entitySubjects, ["Comma"]);
+  assert.deepEqual(unknown!.speakerIds, []);
+  assert.deepEqual(dangling!.personKeys, ["missing"]);
+  assert.ok([devices, founded, question].every((candidate) => !candidate!.needsClarification));
+  assert.ok(
+    [quote, unknown, wrongWitness, dangling].every((candidate) => candidate!.needsClarification),
+  );
+
+  context.passages[1]!.assignment = { kind: "unassigned" };
+  context.passages[1]!.attributionRevision++;
+  george.mentionAmbiguous = true;
+  const changed = publish();
+  assert.ok(changed.claims[1]!.needsClarification);
+  assert.deepEqual(changed.claims[1]!.speakerIds, []);
+  assert.ok(changed.claims[2]!.needsClarification);
+});
+
+void test("v12 labels each citation from the snapshot even with no personal subjects or mentions", () => {
+  const { context, input, george, lex } = researchSubjectFixture();
+  const targets = {
+    ...input.researchTargets,
+    people: [],
+    claims: [
+      {
+        key: "devices",
+        statement: "Comma builds devices.",
+        subjects: [{ entity: "Comma" }],
+        support: [1, 3, 6, 7],
+      },
+    ],
+  };
+  const manifest = interpretSummaryPublication(
+    "summary-v12",
+    { ...input, researchTargets: targets },
+    context,
+    128_000,
+  ).researchTargets!;
+  const claim = manifest.claims[0]!;
+  const georgeSpeaker = { personId: george.personId, name: george.displayName };
+  assert.deepEqual(manifest.people, []);
+  assert.deepEqual(claim.personKeys, []);
+  assert.deepEqual(claim.speakersByCitation, [
+    georgeSpeaker,
+    { personId: lex.personId, name: lex.displayName },
+    null,
+    georgeSpeaker,
+  ]);
+  assert.deepEqual(claim.speakerIds, [george.personId, lex.personId]);
+  assert.equal(
+    summaryResearchTargetsSchema.safeParse({
+      ...manifest,
+      claims: [{ ...claim, speakersByCitation: [georgeSpeaker] }],
+    }).success,
+    false,
+  );
+});
+
+void test("v12 requires a matching cited assignment for mixed-speaker self claims and retains explicit reported-speech ambiguity", () => {
+  const { context, input } = researchSubjectFixture();
+  const reason = "It is unclear whose experience the reported statement describes.";
+  const mixed = { statement: "George founded Comma.", support: [2, 3] };
+  const targets = {
+    ...input.researchTargets,
+    claims: [
+      { ...mixed, key: "ok", subjects: [{ person: "founder", self: 2 }] },
+      { ...mixed, key: "wrong_assignment", subjects: [{ person: "founder", self: 3 }] },
+      { ...mixed, key: "outside_support", subjects: [{ person: "founder", self: 7 }] },
+      { ...mixed, key: "no_witness", subjects: [{ person: "founder" }] },
+      {
+        key: "report",
+        statement: "Someone designed the prototype.",
+        support: [4],
+        subjects: [],
+        needsClarification: reason,
+      },
+    ],
+  };
+  const manifest = interpretSummaryPublication(
+    "summary-v12",
+    { ...input, researchTargets: targets },
+    context,
+    128_000,
+  ).researchTargets!;
+  assert.equal(manifest.claims.length, 5);
+  const [ok, wrong, outside, absent, report] = manifest.claims;
+  assert.equal(ok!.needsClarification, undefined);
+  assert.ok([wrong, outside, absent].every((claim) => claim!.needsClarification));
+  assert.equal(report!.needsClarification, reason);
+  assert.deepEqual(report!.personKeys, []);
+  assert.equal(report!.speakersByCitation![0]?.name, "George Hotz");
+});
 
 void test("historical prompt pins retain their original model and publication contract", () => {
   const fixture = summaryQualityFixtures[0]!;

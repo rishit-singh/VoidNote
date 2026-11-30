@@ -4,7 +4,7 @@ import type { Citation, SummaryAnalysis } from "../../contracts/analysis";
 import { citationSchema } from "../../contracts/analysis";
 import {
   type SummaryResearchTargets,
-  summaryResearchTargetsSchema,
+  summaryResearchTargetsV1Schema,
 } from "../../contracts/analysis/research-targets";
 import { idSchema } from "../../contracts/workspace";
 import type { SummaryContext } from "../context";
@@ -94,7 +94,7 @@ export const summaryDraftV7Schema = summaryDraftV6Schema.extend({
 });
 
 export const summaryDraftV9Schema = summaryDraftV7Schema.extend({
-  researchTargets: summaryResearchTargetsSchema,
+  researchTargets: summaryResearchTargetsV1Schema,
 });
 
 // Think validates this before publication. Keep the exact optional value for

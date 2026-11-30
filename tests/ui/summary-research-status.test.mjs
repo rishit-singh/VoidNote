@@ -106,6 +106,39 @@ void test("historical summaries give regeneration guidance, and blocked work sta
   assert.match(blocked, /Saved-version research/);
 });
 
+void test("distinguishes the source speaker from the entity under investigation", () => {
+  const data = fixture();
+  data.manifest.people = [];
+  data.manifest.claims = [
+    {
+      key: "r1",
+      statement: "The company offers a warranty.",
+      personKeys: [],
+      speakerIds: [personId],
+      speakersByCitation: [
+        { personId, name: "Known person" },
+        { personId: runId, name: "Interviewer" },
+      ],
+      entitySubjects: ["Company"],
+      citations: [...citations, { evidenceId: summaryId, quote: "A follow-up question." }],
+    },
+  ];
+  const html = renderToStaticMarkup(createElement(SummaryResearchStatusView, { data }));
+  assert.match(html, /Said by: Known person/);
+  assert.match(html, /Said by: Interviewer/);
+  assert.match(html, /A follow-up question/);
+  assert.match(html, /About: Company/);
+  assert.doesNotMatch(html, /About: Known person/);
+});
+
+void test("incomplete extraction does not claim there was nothing to check", () => {
+  const data = fixture();
+  data.manifest.claims = [];
+  const html = renderToStaticMarkup(createElement(SummaryResearchStatusView, { data }));
+  assert.match(html, /No claims were retained/);
+  assert.doesNotMatch(html, /No externally checkable claims were identified/);
+});
+
 void test("polls empty/new or pending admission, not blocked, unresolved, admitted or historical work", () => {
   const data = fixture();
   assert.equal(summaryResearchAdmissionPending(data), false);

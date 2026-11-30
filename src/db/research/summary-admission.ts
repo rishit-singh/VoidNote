@@ -6,7 +6,11 @@ import type { ResearchRunPolicy } from "../../config/research-runs";
 import type { ApplicationEventInput } from "../../contracts/activity";
 import type { SummaryResearchTargets } from "../../contracts/analysis/research-targets";
 import { summaryResearchStatusSchema } from "../../contracts/analysis/research-targets";
-import { type RequestResearchRun, requestResearchRunSchema } from "../../contracts/research/runs";
+import {
+  type RequestResearchRun,
+  requestResearchRunSchema,
+  RESEARCH_MAIN_QUESTION_MAX_CHARACTERS,
+} from "../../contracts/research/runs";
 import { type Principal, WorkspaceError } from "../../contracts/workspace";
 import { loadSummaryResearchSource } from "../analysis/repository";
 import { contactDetails } from "../contact-schema";
@@ -75,7 +79,7 @@ export function groupSummaryResearchTargets(manifest: SummaryResearchTargets) {
   for (const claim of manifest.claims) {
     const subjects = claim.personKeys.map((key) => people.get(key));
 
-    if (subjects.some((person) => !person?.personId)) {
+    if (claim.needsClarification || subjects.some((person) => !person?.personId)) {
       unresolved.add(claim.key);
       continue;
     }
@@ -103,7 +107,7 @@ export function prepareSummaryResearchTargets(
 
   const base = { workspaceId, summaryId };
 
-  const manifest = source.researchTargets;
+  const manifest: SummaryResearchTargets | null = source.researchTargets;
 
   if (!manifest) {
     return [
@@ -151,8 +155,10 @@ export function prepareSummaryResearchTargets(
     });
   }
 
+  const noteQuestions = new Map<string, string>();
+
   for (const claim of manifest.claims) {
-    rows.push({
+    const row: Target = {
       ...base,
       key: `claim:${claim.key}`,
       kind: "claim",
@@ -160,11 +166,30 @@ export function prepareSummaryResearchTargets(
       personIds: claim.personKeys.flatMap((key) => people.get(key)?.personId ?? []),
       status: unresolved.has(claim.key) ? "unresolved" : policy ? "pending" : "blocked",
       reason: unresolved.has(claim.key)
-        ? "Resolve every subject before research admission."
+        ? (claim.needsClarification ?? "Resolve every subject before research admission.")
         : policy
           ? null
           : "Automatic research or configured discovery is disabled.",
-    });
+    };
+
+    rows.push(row);
+
+    if (claim.personKeys.length === 0 && !unresolved.has(claim.key)) {
+      const key = `claim:${claim.key}`;
+
+      const question =
+        manifest.version === "summary-research-v2" && claim.entitySubjects?.length
+          ? `${claim.statement}\nResearch subjects: ${claim.entitySubjects.join("; ")}`
+          : claim.statement;
+
+      if (question.length > RESEARCH_MAIN_QUESTION_MAX_CHARACTERS) {
+        row.status = "blocked";
+        row.reason = "The statement and its required subjects exceed the research question limit.";
+        groups.delete(key);
+      } else {
+        noteQuestions.set(key, question);
+      }
+    }
   }
 
   for (const [groupKey, claims] of groups) {
@@ -195,7 +220,7 @@ export function prepareSummaryResearchTargets(
         personId,
         question: personId
           ? "Check the cited factual assertions about this person from the exact saved Summary."
-          : batch[0]!.statement,
+          : noteQuestions.get(groupKey),
         ...(personId
           ? {
               factRequests: batch.map((claim) => ({ key: claim.key, question: claim.statement })),

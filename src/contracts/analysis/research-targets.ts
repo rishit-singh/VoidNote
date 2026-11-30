@@ -4,13 +4,14 @@ import { citationSchema } from "./evidence";
 
 const targetKey = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const citations = z.array(citationSchema).min(1).max(10);
+export const summaryResearchLimits = { people: 100, claims: 200, gaps: 20 } as const;
 
 /** Extraction is separate from the compressed, historically frozen Summary DTO. */
 export const summaryResearchTargetsSchema = z
   .object({
     version: z.literal("summary-research-v1"),
     coverage: z.enum(["complete", "incomplete"]),
-    gaps: z.array(z.string().min(1).max(500)).max(20),
+    gaps: z.array(z.string().min(1).max(500)).max(summaryResearchLimits.gaps),
     people: z
       .array(
         z
@@ -22,7 +23,7 @@ export const summaryResearchTargetsSchema = z
           })
           .strict(),
       )
-      .max(100),
+      .max(summaryResearchLimits.people),
     claims: z
       .array(
         z
@@ -34,7 +35,7 @@ export const summaryResearchTargetsSchema = z
           })
           .strict(),
       )
-      .max(200),
+      .max(summaryResearchLimits.claims),
   })
   .strict()
   .refine((value) => value.coverage !== "incomplete" || value.gaps.length > 0, {

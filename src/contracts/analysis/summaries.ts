@@ -15,8 +15,9 @@ export const SUMMARY_PROMPT_VERSIONS = [
   "summary-v7",
   "summary-v8",
   "summary-v9",
+  "summary-v10",
 ] as const;
-export const SUMMARY_PROMPT_VERSION = "summary-v9";
+export const SUMMARY_PROMPT_VERSION = "summary-v10";
 
 const statementSchema = z
   .object({

@@ -277,7 +277,7 @@ function startWorker(
     usageAccounting?: boolean;
     missingUsage?: boolean;
     draftOutput?: boolean;
-    promptVersion?: "summary-v8";
+    promptVersion?: "summary-v8" | "summary-v10";
     outputLimit?: boolean;
   } = {},
 ) {
@@ -513,7 +513,7 @@ void test(
       result.agent.submissions[0]?.idempotencyKey,
       `think-workflow:SUMMARY_WORKFLOW:${workflowId}:summarize`,
     );
-    assert.deepEqual(worker.publications, [[workspaceId, jobId, reference, analysis]]);
+    assert.deepEqual(worker.publications, [[workspaceId, jobId, reference, analysis, null]]);
     assert.deepEqual(worker.failures, []);
     assert.deepEqual(await worker.dispatch("/start"), { workflowId: null });
     assert.equal(worker.modelCalls.length, 1);
@@ -747,45 +747,89 @@ for (const recovery of ["terminal-workflow", "uncertainty-marker"] as const) {
 }
 
 void test(
-  "completed v8 inference with an invalid unused claim reports evidence validation without replay",
+  "v10 publishes through Think with malformed present research and no usage receipt",
   { timeout: 30_000 },
   async (t) => {
-    const invalidDraft = structuredClone(draft);
-    const privateQuote = "we will ship on Friday.";
-    invalidDraft.claims.push({
-      id: "unused",
-      text: "Unused claim remains subject to exact citation validation.",
-      support: [{ evidenceId, quote: privateQuote }],
-    });
-    const worker = startWorker(t, invalidDraft, {
-      usageAccounting: true,
-      promptVersion: "summary-v8",
-    });
-
+    const worker = startWorker(
+      t,
+      { ...draft, researchTargets: "invalid research" },
+      {
+        usageAccounting: true,
+        missingUsage: true,
+        promptVersion: "summary-v10",
+      },
+    );
     await worker.dispatch("/start");
     const result = await worker.settled();
-    assert.equal(result.workflow.status, "errored");
-    assert.equal(result.agent.submissions[0]?.status, "completed");
-    assert.equal(worker.jobStatus(), "failed");
+    assert.equal(result.workflow.status, "complete");
+    assert.equal(worker.jobStatus(), "succeeded");
+    const request = modelRequestSchema.parse(worker.modelCalls[0]);
+    assert.ok(!request.tools[0]?.inputSchema.required.includes("researchTargets"));
+    const [publication] = worker.publications;
+    assert.deepEqual(
+      z.object({ quickSummary: z.array(z.object({ text: z.string() })) }).parse(publication?.[3])
+        .quickSummary,
+      [{ text: draft.claims[0]!.text }],
+    );
+    assert.deepEqual(publication?.[4], {
+      version: "summary-research-v1",
+      coverage: "incomplete",
+      gaps: ["The research inventory was missing or did not have a supported format."],
+      people: [],
+      claims: [],
+    });
+    await worker.dispatch("/start");
+    assert.equal(worker.publications.length, 1);
     assert.equal(worker.modelCalls.length, 1);
     assert.equal(worker.reservations.length, 1);
-    assert.equal(worker.settlements.length, 1);
-    assert.deepEqual(worker.publications, []);
-    assert.ok(worker.failures.length > 0);
-    for (const failure of worker.failures) {
-      assert.equal(failure[2], "failed");
-      assert.equal(
-        failure[3],
-        "The generated Summary did not pass source-evidence validation. No automatic model retry was issued.",
-      );
-      assert.ok(!String(failure[3]).includes(privateQuote));
-    }
-    assert.deepEqual(await worker.dispatch("/start"), { workflowId: null });
-    assert.equal(worker.modelCalls.length, 1);
-    assert.equal(worker.reservations.length, 1);
-    assert.equal(worker.settlements.length, 1);
+    assert.equal(worker.settlements.length, 0);
   },
 );
+
+for (const promptVersion of ["summary-v8", "summary-v10"] as const) {
+  void test(
+    `${promptVersion} completed inference with an invalid unused claim reports evidence validation without replay`,
+    { timeout: 30_000 },
+    async (t) => {
+      const invalidDraft = structuredClone(draft);
+      const privateQuote = "we will ship on Friday.";
+      invalidDraft.claims.push({
+        id: "unused",
+        text: "Unused claim remains subject to exact citation validation.",
+        support: [{ evidenceId, quote: privateQuote }],
+      });
+      const worker = startWorker(t, invalidDraft, {
+        usageAccounting: true,
+        promptVersion,
+      });
+
+      await worker.dispatch("/start");
+      const result = await worker.settled();
+      assert.equal(result.workflow.status, "errored");
+      assert.equal(result.agent.submissions[0]?.status, "completed");
+      assert.equal(worker.jobStatus(), "failed");
+      assert.equal(worker.modelCalls.length, 1);
+      assert.equal(worker.reservations.length, 1);
+      assert.equal(worker.settlements.length, 1);
+      assert.deepEqual(worker.publications, []);
+      assert.ok(worker.failures.length > 0);
+      for (const failure of worker.failures) {
+        assert.equal(failure[2], "failed");
+        assert.equal(
+          failure[3],
+          promptVersion === "summary-v8"
+            ? "The generated Summary did not pass source-evidence validation. No automatic model retry was issued."
+            : "A Summary core claim did not cite an exact quotation from its pinned source passage. No automatic model retry was issued.",
+        );
+        assert.ok(!String(failure[3]).includes(privateQuote));
+      }
+      assert.deepEqual(await worker.dispatch("/start"), { workflowId: null });
+      assert.equal(worker.modelCalls.length, 1);
+      assert.equal(worker.reservations.length, 1);
+      assert.equal(worker.settlements.length, 1);
+    },
+  );
+}
 
 void test(
   "invalid structured final answer fails the real Think Workflow without publication or retry",

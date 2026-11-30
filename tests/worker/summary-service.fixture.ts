@@ -1,6 +1,6 @@
 import type * as SummaryService from "../../src/ai/summary/service";
 import { validateSummaryContext } from "../../src/ai/context";
-import { interpretSummaryOutput } from "../../src/ai/summary/output";
+import { interpretSummaryPublication } from "../../src/ai/summary/output";
 
 // Only the persistence/context boundary is replaced. Requests are intercepted
 // in-process by Miniflare; no database, R2, or external service is contacted.
@@ -45,8 +45,13 @@ export const publishSummary: typeof SummaryService.publishSummary = async (_env,
   const context = validateSummaryContext(await call("context", [workspaceId, jobId]));
   // Retain the production output validator/projection; only persistence and
   // snapshot retrieval are substituted in this Worker fixture.
-  const analysis = interpretSummaryOutput(job.policy.promptVersion, input, context);
-  return call("publish", [workspaceId, jobId, reference, analysis]);
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    job.policy.promptVersion,
+    input,
+    context,
+    job.policy.maxOutputBytes,
+  );
+  return call("publish", [workspaceId, jobId, reference, analysis, researchTargets]);
 };
 
 export const failSummary: typeof SummaryService.failSummary = (_env, ...args) => call("fail", args);

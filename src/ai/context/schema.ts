@@ -8,6 +8,7 @@ export const profileContextSchema = z
     personId: idSchema,
     revision: z.number().int().positive(),
     displayName: z.string().max(200),
+    mentionAmbiguous: z.literal(true).optional(),
     authoredDescription: z.string().max(100_000),
   })
   .strict();

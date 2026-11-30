@@ -1,0 +1,170 @@
+import type { Citation } from "../../contracts/analysis";
+import {
+  summaryResearchLimits,
+  type SummaryResearchTargets,
+  summaryResearchTargetsSchema,
+} from "../../contracts/analysis/research-targets";
+import type { SummaryContext } from "../context";
+import { containsDisplayName } from "./draft";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The caller has checked the whole answer's byte bound and validated the core snapshot. */
+export function collectSummaryResearchTargets(
+  input: unknown,
+  context: SummaryContext,
+): SummaryResearchTargets {
+  const result: SummaryResearchTargets = {
+    version: "summary-research-v1",
+    coverage: "incomplete",
+    gaps: [],
+    people: [],
+    claims: [],
+  };
+  if (!isRecord(input) || input.version !== result.version) {
+    result.gaps.push("The research inventory was missing or did not have a supported format.");
+
+    return result;
+  }
+
+  const fields = summaryResearchTargetsSchema.shape;
+  const reasons = new Set<string>();
+  const gaps = fields.gaps.safeParse(input.gaps);
+  if (
+    !gaps.success ||
+    !fields.coverage.safeParse(input.coverage).success ||
+    (input.coverage === "incomplete" && !gaps.data?.some((gap) => gap.trim()))
+  ) {
+    reasons.add("The research inventory did not provide valid coverage details.");
+  }
+
+  // Count keys from *all* rows first, including malformed and overflow rows.
+  // Keeping the first copy of an ambiguous key could attach claims to the wrong person.
+  const keys = new Set<string>();
+  const duplicates = new Set<string>();
+
+  function rows(list: unknown, field: "people" | "claims"): unknown[] {
+    if (!Array.isArray(list)) {
+      reasons.add(`The research ${field} list was missing or malformed.`);
+
+      return [];
+    }
+
+    for (const entry of list as unknown[]) {
+      if (isRecord(entry) && typeof entry.key === "string") {
+        if (keys.has(entry.key)) {
+          duplicates.add(entry.key);
+        }
+
+        keys.add(entry.key);
+      }
+    }
+
+    if (list.length > summaryResearchLimits[field]) {
+      reasons.add(`The research ${field} list exceeded its size limit.`);
+    }
+
+    return list.slice(0, summaryResearchLimits[field]) as unknown[];
+  }
+
+  const people = rows(input.people, "people");
+  const claims = rows(input.claims, "claims");
+  if (duplicates.size) {
+    reasons.add("Targets with duplicate keys were omitted.");
+  }
+
+  const passages = new Map(context.passages.map((passage) => [passage.evidenceId, passage.text]));
+
+  function hasExactEvidence(citations: Citation[]): boolean {
+    return citations.every(
+      (citation) =>
+        !!citation.quote.trim() && passages.get(citation.evidenceId)?.includes(citation.quote),
+    );
+  }
+
+  const retainedKeys = new Set<string>();
+  for (const row of people) {
+    // Validate the mention independently of the proposed link. Even a malformed
+    // ID must not erase an otherwise well-supported mention or turn it into a fact.
+    const parsed = fields.people.element.safeParse(
+      isRecord(row) ? { ...row, personId: null } : row,
+    );
+    if (!parsed.success) {
+      reasons.add("Person entries with an invalid format were omitted.");
+      continue;
+    }
+
+    const person = parsed.data;
+    if (duplicates.has(person.key)) {
+      continue;
+    }
+
+    if (
+      !hasExactEvidence(person.citations) ||
+      !person.citations.some((citation) => containsDisplayName(citation.quote, person.name))
+    ) {
+      reasons.add("People without an exact cited name in the snapshot were omitted.");
+      continue;
+    }
+
+    if (isRecord(row) && row.personId !== null) {
+      const matches = context.people.filter((profile) => profile.displayName === person.name);
+      if (
+        matches.length === 1 &&
+        !matches[0]!.mentionAmbiguous &&
+        matches[0]!.personId === row.personId
+      ) {
+        person.personId = matches[0]!.personId;
+      } else {
+        reasons.add(
+          "Unsupported profile links were removed; claims involving those people remain unresolved.",
+        );
+      }
+    }
+
+    retainedKeys.add(person.key);
+    result.people.push(person);
+  }
+
+  for (const row of claims) {
+    const parsed = fields.claims.element.safeParse(row);
+    if (!parsed.success || parsed.data.statement.trim().length < 3) {
+      reasons.add("Claims with an invalid format or empty statement were omitted.");
+      continue;
+    }
+
+    const claim = parsed.data;
+    if (duplicates.has(claim.key)) {
+      continue;
+    }
+
+    if (!hasExactEvidence(claim.citations)) {
+      reasons.add("Claims without exact snapshot quotations were omitted.");
+      continue;
+    }
+
+    if (
+      new Set(claim.personKeys).size !== claim.personKeys.length ||
+      claim.personKeys.some((key) => !retainedKeys.has(key))
+    ) {
+      reasons.add("Claims with missing or ambiguous subject references were omitted.");
+      continue;
+    }
+
+    // Never remove a subject from this list: [] requests independent research.
+    result.claims.push(claim);
+  }
+
+  // Generated reasons take priority so a full model-supplied gap list cannot
+  // hide the fact that publication quarantined some targets.
+  result.gaps = [...new Set([...reasons, ...(gaps.data ?? []).filter((gap) => gap.trim())])].slice(
+    0,
+    summaryResearchLimits.gaps,
+  );
+  result.coverage =
+    input.coverage === "complete" && !result.gaps.length ? "complete" : "incomplete";
+
+  return result;
+}

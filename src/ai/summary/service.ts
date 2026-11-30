@@ -10,11 +10,7 @@ import type { SummaryPolicy, SummaryUsage } from "../runtime";
 import { summaryPolicySchema } from "../runtime";
 import type { SummaryEnvironment } from "./agent";
 import { renderSummaryPrompt } from "./instructions";
-import {
-  interpretSummaryOutput,
-  interpretSummaryResearchTargets,
-  SummaryOutputValidationError,
-} from "./output";
+import { interpretSummaryPublication } from "./output";
 
 export async function getSummaryExecution(
   env: SummaryEnvironment,
@@ -142,17 +138,12 @@ export async function publishSummary(
   input: unknown,
 ) {
   const { context, job } = await loadContext(env, workspaceId, jobId, reference);
-  if (new TextEncoder().encode(JSON.stringify(input)).byteLength > job.policy.maxOutputBytes) {
-    throw new SummaryOutputValidationError();
-  }
-
-  const analysis = interpretSummaryOutput(job.policy.promptVersion, input, context);
-
-  if (new TextEncoder().encode(JSON.stringify(analysis)).byteLength > job.policy.maxOutputBytes) {
-    throw new SummaryOutputValidationError();
-  }
-
-  const researchTargets = interpretSummaryResearchTargets(job.policy.promptVersion, input, context);
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    job.policy.promptVersion,
+    input,
+    context,
+    job.policy.maxOutputBytes,
+  );
 
   return withAnalysisDatabase(env, (repo) =>
     repo.publish(workspaceId, jobId, reference, analysis, researchTargets),

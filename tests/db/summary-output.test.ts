@@ -5,11 +5,19 @@ import { z } from "zod";
 
 import { summaryAnalysisSchema } from "../../src/contracts/analysis";
 import {
-  interpretSummaryOutput,
+  interpretSummaryPublication,
   summaryModelOutputSchema,
   SummaryOutputValidationError,
 } from "../../src/ai/summary/output";
 import { summaryQualityFixtures } from "./fixtures/summary-quality";
+
+function interpretSummaryOutput(
+  version: string,
+  input: unknown,
+  context: Parameters<typeof interpretSummaryPublication>[2],
+) {
+  return interpretSummaryPublication(version, input, context, 128_000).analysis;
+}
 
 void test("historical prompt pins retain their original model and publication contract", () => {
   const fixture = summaryQualityFixtures[0]!;

@@ -1,6 +1,6 @@
 import handler from "./.open-next/worker.js";
 import { instrumentWorker } from "./src/telemetry/worker";
-import { traceOperation } from "./src/telemetry/operations";
+import { enrichOperation, traceOperation } from "./src/telemetry/operations";
 import { reportDiagnostic } from "./src/telemetry/diagnostics";
 import { dispatchRecordingOutbox } from "./recording-workflow";
 import { dispatchSummaryOutbox } from "./src/ai/summary";
@@ -26,12 +26,36 @@ export { ConversationSummaryWorkflow } from "./src/ai/conversation-summaries";
 // Worker contract rather than its generated catch-all internal return types.
 const applicationHandler: ExportedHandler<CloudflareEnv> = handler;
 
+function requestRoute(path: string): string {
+  if (
+    /^\/api\/(?:health|session|activity\/output|assistant\/output|auth\/sign-in|auth\/sign-out)$/.test(
+      path,
+    )
+  )
+    return path;
+  if (path.startsWith("/api/processing-callback/"))
+    return "/api/processing-callback/:workspace/:run";
+  if (path.startsWith("/api/recording-media/"))
+    return "/api/recording-media/:workspace/:note/:recording";
+  if (path.startsWith("/api/workspaces/")) return "/api/workspaces/:workspace/:resource";
+  if (path.startsWith("/api/")) return "/api/:procedure";
+  return "application page or asset";
+}
+
 // One Workers-native telemetry provider wraps the actual OpenNext request
 // lifecycle. Next's Node development server deliberately does not register it.
 export default instrumentWorker<CloudflareEnv>({
   ...applicationHandler,
   async fetch(request, env, ctx) {
     return traceOperation("worker.fetch", async () => {
+      const url = new URL(request.url);
+      const route = requestRoute(url.pathname);
+      enrichOperation({
+        "request.id": crypto.randomUUID(),
+        "http.request.method": request.method,
+        "http.route": route,
+        "voidnote.request.purpose": `${request.method} ${route}`,
+      });
       if (new URL(request.url).pathname === "/api/activity/output") {
         return activityOutputResponse(request, env);
       }

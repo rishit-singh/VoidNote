@@ -136,7 +136,7 @@ async function resumeUpload(
   // Wait for the stored part and the injected transport failure before reloading.
   await expect.poll(() => parts.size, { timeout: 30_000 }).toBe(withReceipt ? partCount : 1);
   await expect(
-    page.getByRole("region", { name: "Transcript content", exact: true }).getByRole("alert"),
+    page.getByRole("region", { name: "Transcript", exact: true }).getByRole("alert"),
   ).toContainText("Failed to fetch", { timeout: 30_000 });
   await page.reload();
   await expect.poll(() => statusReadsAfterCompletion, { timeout: 180_000 }).toBeGreaterThan(0);

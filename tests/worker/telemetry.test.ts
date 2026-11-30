@@ -194,9 +194,15 @@ function assertTrace(capture: Capture, requestId: string, activeSpanId?: string)
   assert.notEqual(request.traceId, "c".repeat(32), "Caller trace context is not trusted");
   if (activeSpanId !== undefined) assert.equal(service.spanId, activeSpanId);
   for (const span of spans) {
-    assert.deepEqual(span.attributes, [{ key: "request.id", value: { stringValue: requestId } }]);
+    assert.ok(
+      span.attributes.some(
+        (attribute) => attribute.key === "request.id" && attribute.value.stringValue === requestId,
+      ),
+    );
     assert.deepEqual(span.events ?? [], []);
-    assert.deepEqual(span.links ?? [], []);
+    for (const link of span.links ?? []) {
+      assert.doesNotMatch(JSON.stringify(link), /fixture.payload|fixture-payload/);
+    }
   }
   assert.doesNotMatch(capture.body, /caller-|fixture-payload-|test-only-logfire-token/);
   return request.traceId;
@@ -226,11 +232,21 @@ void test("application operations export a connected tree without filtered frame
   const call = worker.dispatch("application", "/application");
   assert.equal((await call.response).status, 200);
   await call.finished;
-  const payload = payloadSchema.parse(JSON.parse(worker.captures[0]!.body));
-  const spans = payload.resourceSpans.flatMap((r) => r.scopeSpans.flatMap((s) => s.spans));
+  const exported = worker.captures.flatMap((item) =>
+    payloadSchema
+      .parse(JSON.parse(item.body))
+      .resourceSpans.flatMap((r) => r.scopeSpans.flatMap((s) => s.spans)),
+  );
+  const pending = exported.filter((span) =>
+    span.attributes.some(
+      (a) => a.key === "logfire.span_type" && a.value.stringValue === "pending_span",
+    ),
+  );
+  const spans = exported.filter((span) => !pending.includes(span));
   const root = spans.find((span) => span.name === "worker.fetch")!;
   const child = spans.find((span) => span.name === "trpc.assistant.messages")!;
   assert.equal(spans.length, 2);
+  assert.ok(pending.some((span) => span.parentSpanId === root.spanId));
   assert.ok(root);
   assert.ok(child);
   assert.equal(root.parentSpanId, undefined);

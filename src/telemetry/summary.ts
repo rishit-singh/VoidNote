@@ -5,7 +5,9 @@
  * provide correlation only; no parent/child relationship is implied across
  * Durable Object, Workflow, or retry boundaries.
  */
+import { context, trace, type SpanContext } from "@opentelemetry/api";
 import { reportDiagnostic } from "./diagnostics";
+import { ensureTraceContext } from "./context";
 
 export type SummaryTelemetryScope = {
   workspaceId: string;
@@ -29,6 +31,7 @@ export type SummaryUsage = {
 };
 
 export type SummaryStage =
+  | "agent.prepare"
   | "agent.initialize"
   | "agent.start"
   | "agent.reserve"
@@ -50,6 +53,7 @@ const UUID_PATTERN = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\
 const WORKFLOW_ID_PATTERN =
   /^summary-[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}-[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const STAGES = new Set<SummaryStage>([
+  "agent.prepare",
   "agent.initialize",
   "agent.start",
   "agent.reserve",
@@ -169,6 +173,8 @@ async function deterministicTraceId(scope: SummaryTelemetryScope): Promise<strin
 /** Return the stable W3C trace ID used to correlate Summary operation spans. */
 export async function summaryTraceId(scope: SummaryTelemetryScope): Promise<string | undefined> {
   if (!safeScope(scope)) return undefined;
+  const active = trace.getActiveSpan()?.spanContext();
+  if (active && trace.isSpanContextValid(active)) return active.traceId;
   try {
     return await deterministicTraceId(scope);
   } catch {
@@ -289,7 +295,33 @@ export async function summaryTrace<T>(
 ): Promise<T> {
   const identifiers = safeScope(scope);
   if (!identifiers || !STAGES.has(stage)) return await work();
+  ensureTraceContext();
+  const parent = trace.getActiveSpan()?.spanContext();
+  if (parent && trace.isSpanContextValid(parent) && !(parent.traceFlags & 1)) return await work();
+  const current: SpanContext = {
+    traceId:
+      parent && trace.isSpanContextValid(parent)
+        ? parent.traceId
+        : await deterministicTraceId(scope),
+    spanId: spanId(),
+    traceFlags: 1,
+    ...(parent?.traceState ? { traceState: parent.traceState } : {}),
+  };
+  return context.with(trace.setSpanContext(context.active(), current), () =>
+    summaryTraceWork(env, scope, stage, work, identifiers, current, parent, usage),
+  );
+}
 
+async function summaryTraceWork<T>(
+  env: unknown,
+  scope: SummaryTelemetryScope,
+  stage: SummaryStage,
+  work: () => T | Promise<T>,
+  identifiers: OtlpAttribute[],
+  current: SpanContext,
+  parent: SpanContext | undefined,
+  usage?: SummaryUsage,
+): Promise<T> {
   const started = Date.now();
   let outcome: "ok" | "error" = "ok";
   let result: T;
@@ -306,7 +338,7 @@ export async function summaryTrace<T>(
         value: { intValue: String(Math.max(0, Date.now() - started)) },
       },
     ];
-    await safelyExport(env, scope, stage, started, attributes);
+    await safelyExport(env, scope, stage, started, attributes, current, parent);
     throw error;
   }
 
@@ -319,7 +351,7 @@ export async function summaryTrace<T>(
     ...(usage ? safeFinishReason(usage.finishReason) : []),
     ...(usage ? safeDiagnosticConfidence(usage.confidence) : []),
   ];
-  await safelyExport(env, scope, stage, started, attributes);
+  await safelyExport(env, scope, stage, started, attributes, current, parent);
   return result;
 }
 
@@ -329,13 +361,14 @@ async function safelyExport(
   stage: SummaryStage,
   started: number,
   attributes: OtlpAttribute[],
+  current: SpanContext,
+  parent: SpanContext | undefined,
 ): Promise<void> {
   try {
-    const traceId = await deterministicTraceId(scope);
     await exportSpan(env, scope, stage, {
-      traceId,
-      spanId: spanId(),
-      // Deliberately no parentSpanId: independent durable executions/replays.
+      traceId: current.traceId,
+      spanId: current.spanId,
+      ...(parent && trace.isSpanContextValid(parent) ? { parentSpanId: parent.spanId } : {}),
       name: `summary ${stage}`,
       kind: 1,
       startTimeUnixNano: nanos(started),

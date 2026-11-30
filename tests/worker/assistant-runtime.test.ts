@@ -69,6 +69,9 @@ const inspectionSchema = z.object({
     active: z
       .object({
         turnId: z.string(),
+        traceContext: z
+          .object({ traceparent: z.string(), tracestate: z.string().optional() })
+          .nullish(),
         requestedSteps: z.array(z.number()),
         pending: z.unknown().nullable(),
         tools: z.array(z.unknown()),
@@ -82,6 +85,7 @@ function fixture(
   t: TestContext,
   options: {
     enabled?: boolean;
+    traceContext?: { traceparent: string; tracestate?: string };
     denyBudget?: boolean;
     exportOutage?: boolean;
     tool?: { name: string; input: unknown };
@@ -175,6 +179,7 @@ function fixture(
             updatedAt: new Date(0).toISOString(),
           },
           text: options.userText ?? "Hello!",
+          traceContext: options.traceContext,
           policy: {
             ...policy,
             maxSteps: options.maxSteps ?? policy.maxSteps,
@@ -957,10 +962,14 @@ void test(
   "export outage retains exact completion and recovery never calls inference",
   { timeout: 30_000 },
   async (t) => {
-    const worker = fixture(t, { exportOutage: true });
+    const traceContext = {
+      traceparent: "00-11111111111111111111111111111111-2222222222222222-01",
+    };
+    const worker = fixture(t, { exportOutage: true, traceContext });
     await worker.dispatch("/start");
     const inspection = await worker.settled();
     assert.ok(inspection.state.active?.pending);
+    assert.deepEqual(inspection.state.active.traceContext, traceContext);
     assert.equal(worker.status(), "running");
     worker.setExportOutage(false);
     assert.equal(await worker.dispatch("/export"), true);

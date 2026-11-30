@@ -4,6 +4,9 @@ import {
 } from "../../config/conversation-summary";
 import { createConversationSummaryRepository } from "../../db/conversation-summaries";
 import { createUsageRepository } from "../../db/usage";
+import { createAgentTelemetry } from "../../telemetry/agent";
+import { withTraceContext } from "../../telemetry/context";
+import { executionTrace } from "../../telemetry/execution";
 import { withJobDatabase } from "../jobs";
 import { createConversationSummaryModel } from "./model";
 import type { ConversationSummaryRuntime } from "./ports";
@@ -27,7 +30,28 @@ export function createConversationSummaryRuntime(
     publish: (key, text) => repository((repo) => repo.publish(key, text)),
     fail: (key, error) => repository((repo) => repo.fail(key, error)),
     requireEnabled,
-    generate: createConversationSummaryModel(env.AI, requireEnabled),
+    generate: (execution) =>
+      withTraceContext(execution.traceContext, () =>
+        executionTrace(env, execution, "conversation_summary.generate", async () => {
+          const telemetry = createAgentTelemetry(env, {
+            workspaceId: execution.workspaceId,
+            threadId: execution.threadId,
+            jobId: execution.jobId,
+            agentName: "ConversationSummary",
+            ...(execution.traceContext ? { traceContext: execution.traceContext } : {}),
+          });
+
+          try {
+            return await createConversationSummaryModel(
+              env.AI,
+              requireEnabled,
+              telemetry?.options,
+            )(execution);
+          } finally {
+            await telemetry?.flush();
+          }
+        }),
+      ),
     async reserve(execution, inputTokenBound) {
       requireEnabled(execution.policy);
       await withJobDatabase(env, async (db) => {

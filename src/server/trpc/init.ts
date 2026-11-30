@@ -7,7 +7,7 @@ import { WorkspaceError } from "@/contracts/workspace";
 import type { TRPCContext } from "./context";
 import { notifyApplicationEvents } from "@/server/activity";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
-import { traceOperation } from "@/telemetry/operations";
+import { enrichOperation, traceOperation } from "@/telemetry/operations";
 
 function domainError(error: unknown): TRPCError {
   const cause = error instanceof TRPCError ? error.cause : error;
@@ -66,8 +66,14 @@ const t = initTRPC.context<TRPCContext>().create({
 });
 
 export const router = t.router;
-export const authenticatedProcedure = t.procedure.use(({ ctx, type, path, next }) =>
+export const authenticatedProcedure = t.procedure.use(({ ctx, type, path, getRawInput, next }) =>
   traceOperation(`trpc.${path}`, async () => {
+    enrichOperation({
+      "rpc.method": path,
+      "voidnote.request.type": type,
+      "voidnote.request.purpose":
+        path === "assistant.send" ? "Accept Assistant turn" : `${type}: ${path}`,
+    });
     try {
       if (type === "mutation") {
         const origin = ctx.request.headers.get("origin");
@@ -81,9 +87,54 @@ export const authenticatedProcedure = t.procedure.use(({ ctx, type, path, next }
       const principal = await ctx.getPrincipal();
       const result = await next({ ctx: { principal } });
       if (!result.ok) throw result.error;
+      // tRPC memoizes parsing. The outer middleware sees the transport input,
+      // so project identifiers only: fields discarded by validators aren't content.
+      try {
+        const raw: unknown = await getRawInput();
+        const ids =
+          raw && typeof raw === "object"
+            ? Object.fromEntries(
+                [
+                  "workspaceId",
+                  "threadId",
+                  "noteId",
+                  "turnId",
+                  "commandId",
+                  "jobId",
+                  "runId",
+                ].flatMap((key) => {
+                  const value: unknown = Reflect.get(raw, key);
+                  return typeof value === "string" && /^[0-9a-f-]{36}$/i.test(value)
+                    ? [[`voidnote.request.${key}`, value]]
+                    : [];
+                }),
+              )
+            : {};
+        enrichOperation({
+          ...ids,
+          "voidnote.request.output": result.data,
+          "voidnote.request.outcome": "succeeded",
+        });
+      } catch (error) {
+        reportDiagnostic({
+          operation: "trpc.telemetry",
+          outcome: "skipped",
+          error,
+          details: { stage: "capture" },
+        });
+      }
       if (type === "mutation" && !path.startsWith("activity.")) notifyApplicationEvents();
       return result;
     } catch (error) {
+      const mapped = domainError(error);
+      enrichOperation({
+        "voidnote.request.outcome": "failed",
+        "voidnote.error.code": mapped.code,
+        "voidnote.error.domain_code":
+          mapped.cause instanceof WorkspaceError || mapped.cause instanceof AuthError
+            ? mapped.cause.code
+            : undefined,
+      });
       const cause = error instanceof TRPCError ? error.cause : error;
       const expectedCause =
         cause instanceof WorkspaceError ||
@@ -101,7 +152,7 @@ export const authenticatedProcedure = t.procedure.use(({ ctx, type, path, next }
           details: { stage: "procedure" },
         });
       }
-      throw domainError(error);
+      throw mapped;
     }
   }),
 );

@@ -136,6 +136,7 @@
         "LOGFIRE_TOKEN": "",
         "LOGFIRE_BASE_URL": "",
         "LOGFIRE_ENVIRONMENT": "development",
+        "LOGFIRE_CAPTURE_CONTENT": "true",
       },
       // Inference uses the selected model and retains execution/usage receipts.
       "ai": { "binding": "AI", "remote": true },
@@ -222,6 +223,7 @@
       "vars": {
         "NEXT_OTEL_FETCH_DISABLED": "1",
         "LOGFIRE_ENVIRONMENT": "staging",
+        "LOGFIRE_CAPTURE_CONTENT": "true",
         "APP_URL": "https://voidnote-staging.rsrishitsingh.workers.dev",
         "SUPABASE_URL": "https://csmrsgywdosnrcfmnmuj.supabase.co",
         "SUMMARY_ENABLED": "true",

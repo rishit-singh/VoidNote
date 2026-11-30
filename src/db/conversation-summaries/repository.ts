@@ -11,6 +11,7 @@ import {
   conversationSummarySchema,
 } from "../../contracts/conversation-summaries";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
+import type { TraceCarrier } from "../../telemetry/context";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
 import {
   authorize,
@@ -27,7 +28,10 @@ import type { Database } from "../repository";
 import { inferenceUsage } from "../usage-schema";
 
 export type Key = { workspaceId: string; threadId: string; jobId: string };
-export type PendingKey = Key & { recoveryOnly?: true };
+export type PendingKey = Key & {
+  recoveryOnly?: true;
+  traceContext?: TraceCarrier | null;
+};
 
 type Job = typeof conversationSummaryJobs.$inferSelect;
 
@@ -465,6 +469,7 @@ export function createConversationSummaryRepository(db: Database) {
             const [job] = await tx
               .insert(conversationSummaryJobs)
               .values({
+                traceContext: captureTraceContext(),
                 workspaceId: candidate.workspaceId,
                 threadId: candidate.threadId,
                 id,
@@ -566,8 +571,15 @@ export function createConversationSummaryRepository(db: Database) {
         }
 
         return [
-          ...selectedActive.map(keyOf),
-          ...recoveryRows.map((row): PendingKey => ({ ...keyOf(row), recoveryOnly: true })),
+          ...selectedActive.map((row): PendingKey => ({
+            ...keyOf(row),
+            traceContext: row.traceContext,
+          })),
+          ...recoveryRows.map((row): PendingKey => ({
+            ...keyOf(row),
+            traceContext: row.traceContext,
+            recoveryOnly: true,
+          })),
         ];
       });
     },
@@ -583,6 +595,7 @@ export function createConversationSummaryRepository(db: Database) {
         return {
           ...keyOf(job),
           policy: conversationSummaryPolicySchema.parse(job.policy),
+          traceContext: job.traceContext,
           messages: job.messages,
           sources: job.sources,
         };
@@ -660,3 +673,5 @@ export function createConversationSummaryRepository(db: Database) {
     },
   };
 }
+
+import { captureTraceContext } from "../../telemetry/context";

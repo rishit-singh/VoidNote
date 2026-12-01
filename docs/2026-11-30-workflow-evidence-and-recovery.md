@@ -203,6 +203,62 @@ browser research DTO compaction, and receipt discovery after failed reply
 publication remain explicit follow-ups. Hosted deployment and real-provider
 streaming acceptance are separate from these supporting checks.
 
+### December 1 staging delivery and hosted failure
+
+Staging workflow [46569877714](https://github.com/rishit-singh/VoidNote/actions/runs/46569877714)
+deployed `dc18a17f615d9b9bb530c9521ca73f967e3d4721` as Cloudflare version
+`1c587a52-120c-4155-af07-e5d8e6d69257`; all delivery gates and the health smoke
+passed. The authenticated research-list diagnostic improved from roughly 5.7
+seconds to 1.2 seconds. This small sample is not a controlled load test.
+
+The two-turn hosted check stopped after its first submitted turn:
+`131fb1f3-fda5-40f5-8e9d-29ca2c0c6a74`, in thread
+`160963bb-7880-40b4-b411-a46474317b0c`. The thread-output lease endpoint repeatedly
+returned `INTERNAL_SERVER_ERROR` with a `TypeError` cause. No output socket opened,
+so disconnect/replay and live streaming acceptance failed. The second authorized
+turn was not submitted; the checkpoint prohibits repeating the first command.
+
+Read-only SQL confirmed that the first turn succeeded, with one user message and
+one assistant message in sequence, zero tools, and the new `receipts-v1` history
+pin. Model request `0d205d56-b0bf-5c4c-901a-c02da3eba863` settled 12,657 input and
+175 output tokens. Trace `0133080e92583d10d8f95e15bf601403` contains successful
+preparation, inference usage and SQL publication. This establishes saved output
+and accounting, not working provisional transport or follow-up recall.
+
+Cloudflare invocation records identified deployment propagation skew: the HTTP
+endpoint ran version `1c587a52-120c-4155-af07-e5d8e6d69257`, while its
+`createThreadOutputLease` RPCs ran the previous DO version
+`3b715499-7a9d-45b5-be91-b2eae6dd9884`, which lacked that method. Cloudflare
+[documents cross-version calls during propagation](https://developers.cloudflare.com/durable-objects/platform/known-issues/#code-updates)
+and [deferred DO code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
+An unchanged read-only retry at 04:05 UTC received leases, native output and
+terminal replay after disconnect. Subsequent invocation records confirmed the DO
+was on the new version. This bounds observed recovery; it does not establish that
+propagation lasted until 04:05. No application patch or redeployment was needed.
+
+The remaining authorized follow-up, `e4ba4ec4-e13e-49d4-81d1-d0d164372dc1`,
+then passed hosted acceptance: correct marker recall, visible provisional text,
+live disconnect followed by replay, one saved assistant reply, zero tools, and
+reload persistence. The established socket served the next turn; only the
+deliberately injected disconnect required replacement before reload. The two-turn
+allowance is exhausted. No Summary generation or research dispatch was repeated.
+The follow-up took 17,606 ms from Send to visible text and 23,221 ms to the
+saved-output check, so responsiveness remains incomplete.
+
+Follow-up request `609c895e-0c83-5136-beef-e4fb903831e5` settled 12,888 input and
+23 output tokens. Trace `1cddf63bb310e432c44b65107dc97c2d` records model usage and
+successful publication. These checks establish bounded chat streaming/recovery
+and conversational recall, not the outstanding research-to-profile/memory flow.
+
+`tests/worker/assistant-composition.test.ts` adds a provider-disabled regression
+through the actual exported Assistant class, production SQL services and server
+lease helper, covering cold/active state, socket upgrade and terminal delivery.
+It passes against disposable Postgres with Node 24; the integrated Worker suite
+passes 328 tests with one intentional skip. Full typecheck, lint and formatting
+also pass. After deployments that add
+DO RPC methods, use authenticated read-only lease/socket acceptance before model
+checks; HTTP health alone does not establish that the DO code has converged.
+
 - Exercise corrected-generation admission, a source change before inference,
   and a source change during inference. Check receipts as well as job status.
 - Resolve excerpts for core claims, action witnesses, Key Moments and optional

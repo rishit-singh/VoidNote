@@ -510,6 +510,9 @@ void test(
   { timeout: 15_000 },
   async (t) => {
     const worker = fixture(t, { holdPrepare: true, holdExport: true });
+    // Start workerd before timing admission; compilation under the full suite
+    // is not part of the held persistence-boundary assertion.
+    await worker.inspect();
     const first = worker.dispatch("/admit", command);
     await bounded(worker.prepareStarted, "admission bootstrap");
     const same = worker.dispatch("/admit", command);

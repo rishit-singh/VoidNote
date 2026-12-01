@@ -101,7 +101,10 @@ function fixture(
     historyVersion?: AssistantPolicy["historyVersion"];
     researchAcknowledgements?: ResearchCommandAcknowledgement[];
     tools?: Array<{ name: string; input: unknown }>;
-    toolSteps?: Array<Array<{ name: string; input: unknown }>>;
+    toolSteps?: Array<
+      | Array<{ name: string; input: unknown }>
+      | ((request: unknown) => Array<{ name: string; input: unknown }>)
+    >;
     holdFirstTool?: boolean;
     firstWriteError?: { code: WorkspaceError["code"]; message: string };
     toolOutputs?: AssistantToolOutput[];
@@ -238,7 +241,8 @@ function fixture(
         }
 
         if (options.toolSteps) {
-          const step = options.toolSteps[modelCalls.length - 1];
+          const planned = options.toolSteps[modelCalls.length - 1];
+          const step = typeof planned === "function" ? planned(args[0]) : planned;
           return Response.json(
             step?.length
               ? {
@@ -1376,6 +1380,109 @@ void test(
       .parse(worker.completions[0]);
     assert.equal(completion.tools[0]?.status, "failed");
     assert.equal(completion.tools[1]?.status, "succeeded");
+  },
+);
+
+void test(
+  "current research references reach profile and memory writes with exact receipt lineage",
+  { timeout: 30_000 },
+  async (t) => {
+    const personId = "10000000-0000-4000-8000-000000000041";
+    const runId = "10000000-0000-4000-8000-000000000042";
+    const finding = assistantSourceSchema.parse({
+      kind: "research-finding",
+      id: "10000000-0000-4000-8000-000000000043",
+      label: "Published profile finding",
+      researchRunId: runId,
+      researchReportVersion: "research-report-v1",
+      researchReportDigest: "a".repeat(64),
+      researchFindingDigest: "b".repeat(64),
+    });
+    const profile = {
+      personId,
+      expectedPersonRevision: 1,
+      expectedContactRevision: 0,
+      fields: { role: "Host" },
+    };
+    const memory = {
+      memoryId: "10000000-0000-4000-8000-000000000044",
+      expectedRevision: 1,
+      content: "Hosts the show.",
+      reason: "Published evidence",
+    };
+    const worker = fixture(t, {
+      skillVersion: "assistant-skills-v8",
+      toolSteps: [
+        [{ name: "research_get", input: { runId } }],
+        (request) => {
+          const serialized = JSON.stringify(request).replaceAll('\\"', '"');
+          const ref = serialized.match(/"ref"\s*:\s*"([a-f0-9]{32})"/)?.[1];
+          assert.ok(ref, "the model received a selectable research source");
+          assert.match(serialized, new RegExp(finding.id));
+          assert.ok(!serialized.includes(finding.researchReportDigest!));
+          return [
+            { name: "contacts_update", input: { ...profile, sourceRefs: [ref] } },
+            { name: "memory_revise", input: { ...memory, sourceRefs: [ref] } },
+          ];
+        },
+      ],
+      toolOutputs: [
+        { summary: "Read the published finding.", data: null, sources: [finding] },
+        { summary: "Updated the profile.", data: null, sources: [finding] },
+        { summary: "Revised the memory.", data: null, sources: [finding] },
+      ],
+      finalText: "Updated the profile and memory from the published finding.",
+    });
+    await worker.dispatch("/start");
+    await worker.settled();
+
+    assert.equal(worker.status(), "succeeded");
+    const completion = z
+      .object({
+        tools: z.array(assistantToolResultSchema),
+        profileMutations: z.array(z.object({ input: z.unknown() })),
+        memoryMutations: z.array(z.object({ input: z.unknown() })),
+      })
+      .parse(worker.completions[0]);
+    assert.deepEqual(
+      completion.tools.map((entry) => entry.status),
+      ["succeeded", "succeeded", "succeeded"],
+    );
+    assert.deepEqual(completion.profileMutations[0]?.input, { ...profile, sources: [finding] });
+    assert.deepEqual(completion.memoryMutations[0]?.input, { ...memory, sources: [finding] });
+  },
+);
+
+void test(
+  "current writes expose a definite rejection when the model only promises more work",
+  { timeout: 30_000 },
+  async (t) => {
+    const worker = fixture(t, {
+      skillVersion: "assistant-skills-v8",
+      toolSteps: [
+        [{ name: "notes_get", input: { noteId, section: "transcript" } }],
+        [
+          {
+            name: "artifact_create",
+            input: {
+              kind: "note",
+              noteId: null,
+              name: "Debrief",
+              mediaType: "text/plain",
+              content: "Debrief",
+              sourceRefs: ["unknown-reference"],
+            },
+          },
+        ],
+      ],
+      finalText: "I'll review the rest of the podcast and report back.",
+    });
+    await worker.dispatch("/start");
+    await worker.settled();
+
+    assert.equal(worker.status(), "failed");
+    assert.equal(worker.toolCalls.length, 1, "the rejected write never reaches the repository");
+    assert.match(JSON.stringify(worker.failures[0]), /Source reference is unknown/);
   },
 );
 

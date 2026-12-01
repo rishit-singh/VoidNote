@@ -21,11 +21,11 @@ import { executionTrace } from "../telemetry/execution";
 import type { AssistantExecution, AssistantServices } from "./assistant";
 import type { ResearchCommandAcknowledgement } from "./assistant/history";
 import {
-  assistantToolNamesForVersion,
   assistantToolSchemas,
   assistantToolSchemasV3,
   assistantToolSchemasV5,
   assistantToolSchemasV6,
+  resolveAssistantExecutionContract,
 } from "./assistant/tools";
 import { createAssistantReaders } from "./assistant-context";
 import { withJobDatabase } from "./jobs";
@@ -152,25 +152,17 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
       const readers = createAssistantReaders(env, current.principal, context.workspaceId);
 
-      const usesV6AssistantTools = ["assistant-skills-v6", "assistant-skills-v7"].includes(
-        current.policy.skillVersion,
-      );
+      const contract = resolveAssistantExecutionContract(current.policy.skillVersion);
 
-      if (!assistantToolNamesForVersion(current.policy.skillVersion).includes(name)) {
+      if (!Object.hasOwn(contract.tools.schemas, name)) {
         throw new WorkspaceError("forbidden", "Tool is not available to this pinned turn.");
       }
-
-      const usesV3AssistantTools =
-        current.policy.skillVersion === "assistant-skills-v3" ||
-        current.policy.skillVersion === "assistant-skills-v4" ||
-        current.policy.skillVersion === "assistant-skills-v5" ||
-        usesV6AssistantTools;
 
       const writeContext = { turnId: context.turnId };
 
       switch (name) {
         case "context_read": {
-          const options = usesV6AssistantTools
+          const options = contract.modernTools
             ? assistantToolSchemasV6.context_read.parse(value)
             : assistantToolSchemasV5.context_read.parse(value);
 
@@ -190,6 +182,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
         }
 
         case "transcript_read": {
+          // Runtime handles have already resolved to the full database cursor.
           const input = assistantToolSchemasV6.transcript_read.parse(value);
 
           const result = await withJobDatabase(env, (db) =>
@@ -306,10 +299,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
         case "research_get":
         case "research_status": {
-          if (
-            name === "research_status" &&
-            !["assistant-skills-v6", "assistant-skills-v7"].includes(current.policy.skillVersion)
-          ) {
+          if (name === "research_status" && !contract.modernTools) {
             const input = assistantToolSchemas.research_status.parse(value);
 
             const batch = await withJobDatabase(env, (db) =>
@@ -550,7 +540,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
             match: "title" | "content" | "title-or-content";
           };
 
-          if (usesV3AssistantTools) {
+          if (contract.profileWrites) {
             const parsed = assistantToolSchemasV3.notes_search.parse(value);
 
             input = {
@@ -622,7 +612,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
           let input: NoteReadInput;
 
-          if (usesV3AssistantTools) {
+          if (contract.profileWrites) {
             const parsed = assistantToolSchemasV3.notes_get.parse(value);
 
             input = {
@@ -649,7 +639,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
             current.policy.maxToolResultBytes,
             "offset" in input ? input.offset : undefined,
             "length" in input ? input.length : undefined,
-            current.policy.skillVersion === "assistant-skills-v5",
+            contract.requiredContext,
           );
 
           return {
@@ -681,9 +671,17 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
           const result = await readers.getContacts(input.personIds, input.fieldGroups);
 
+          const currentResult = contract.current
+            ? result.map(({ revision, detailsRevision, ...person }) => ({
+                ...person,
+                personRevision: revision,
+                contactRevision: detailsRevision,
+              }))
+            : result;
+
           return {
             summary: `Read ${result.length} current saved contacts.${input.fieldGroups.includes("researchFacts") ? " Research findings are separate generated evidence; check their identity revisions and use research_get for full citations." : ""}`,
-            data: result,
+            data: currentResult,
             sources: result.map((person) => ({
               kind: "person",
               id: person.id,
@@ -695,7 +693,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
         }
 
         case "contacts_create": {
-          if (!usesV3AssistantTools) {
+          if (!contract.profileWrites) {
             throw new WorkspaceError(
               "forbidden",
               "Profile writes require assistant-skills-v3 or assistant-skills-v4.",
@@ -733,7 +731,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
         }
 
         case "contacts_update": {
-          if (!usesV3AssistantTools) {
+          if (!contract.profileWrites) {
             throw new WorkspaceError(
               "forbidden",
               "Profile writes require assistant-skills-v3 or assistant-skills-v4.",
@@ -985,7 +983,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
         }
 
         case "research_dispatch": {
-          if (usesV6AssistantTools) {
+          if (contract.modernTools) {
             const input = assistantToolSchemasV6.research_dispatch.parse(value);
 
             const run = await withJobDatabase(env, (db) =>

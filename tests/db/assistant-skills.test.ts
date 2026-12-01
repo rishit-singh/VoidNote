@@ -72,7 +72,7 @@ void test("activation requires an enabled model but ignores obsolete allowance c
       ASSISTANT_BUDGET_ID: "10000000-0000-4000-8000-000000000001",
       ASSISTANT_RATE_VERSION_ID: "10000000-0000-4000-8000-000000000006",
     })?.skillVersion,
-    "assistant-skills-v7",
+    "assistant-skills-v8",
   );
 });
 
@@ -115,6 +115,19 @@ void test("v7 publishes native analysis skills and source-reference creation wit
     assistantIdentityForVersion("assistant-skills-v6"),
     /conversation-credibility/,
   );
+});
+
+void test("the current skill bundle agrees with the profile and memory write inputs", async () => {
+  const version = "assistant-skills-v8";
+  const listing = await loadAssistantSkills(version).list();
+  assert.ok(listing.ok);
+  assert.deepEqual(listing.value.invalid, []);
+  assert.equal(listing.value.skills.length, assistantSkillVersions["assistant-skills-v7"].length);
+  const contacts = assistantSkillVersions[version].find((skill) => skill.name === "contacts");
+  const memory = assistantSkillVersions[version].find((skill) => skill.name === "memory");
+  assert.match(contacts?.instructions ?? "", /personRevision and contactRevision/);
+  assert.match(memory?.instructions ?? "", /sourceRefs=\[\]/);
+  assert.match(assistantIdentityForVersion(version), /sourceReferences/);
 });
 
 void test("v4 adds conversational guidance without rewriting the v1-v3 skill bundles", () => {

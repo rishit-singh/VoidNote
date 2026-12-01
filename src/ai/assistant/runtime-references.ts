@@ -1,4 +1,7 @@
+import { z } from "zod";
+
 import type { AssistantSource } from "../../contracts/assistant";
+import { assistantSourceSchema } from "../../contracts/assistant";
 import { WorkspaceError } from "../../contracts/workspace";
 
 type ReferenceScope = {
@@ -7,8 +10,27 @@ type ReferenceScope = {
   turnId: string;
 };
 
+const sourceReferenceRecordSchema = z
+  .object({
+    workspaceId: z.uuid(),
+    threadId: z.uuid(),
+    turnId: z.uuid(),
+    source: assistantSourceSchema,
+  })
+  .strict();
+
+const transcriptCursorRecordSchema = z
+  .object({
+    workspaceId: z.uuid(),
+    threadId: z.uuid(),
+    turnId: z.uuid(),
+    filter: z.string(),
+    cursor: z.string(),
+  })
+  .strict();
+
 export function canReserveArtifactSave(input: {
-  version: string;
+  sourceReferences: boolean;
   contextLimited: boolean;
   requestBytes: number;
   maxContextBytes: number;
@@ -19,7 +41,7 @@ export function canReserveArtifactSave(input: {
   availableTools: string[];
 }): boolean {
   return (
-    input.version === "assistant-skills-v7" &&
+    input.sourceReferences &&
     input.contextLimited &&
     input.requestBytes <= input.maxContextBytes &&
     input.step < input.maxSteps - 1 &&
@@ -65,29 +87,26 @@ export async function resolveSourceReferences(
   refs: string[],
 ): Promise<AssistantSource[]> {
   const records = await Promise.all(
-    refs.map((ref) =>
-      storage.get<{
-        workspaceId: string;
-        threadId: string;
-        turnId: string;
-        source: AssistantSource;
-      }>(key(scope, ref, "source")),
-    ),
+    refs.map((ref) => storage.get<unknown>(key(scope, ref, "source"))),
   );
 
-  if (
-    records.some(
-      (record) =>
-        !record ||
-        record.workspaceId !== scope.workspaceId ||
-        record.threadId !== scope.threadId ||
-        record.turnId !== scope.turnId,
-    )
-  ) {
-    throw new WorkspaceError("invalid_cursor", "Source reference is unknown or out of scope.");
-  }
+  return records.map((stored) => {
+    const record = sourceReferenceRecordSchema.safeParse(stored);
 
-  return records.map((record) => record!.source);
+    if (
+      !record.success ||
+      record.data.workspaceId !== scope.workspaceId ||
+      record.data.threadId !== scope.threadId ||
+      record.data.turnId !== scope.turnId
+    ) {
+      throw new WorkspaceError(
+        "invalid_cursor",
+        "Source reference is unknown, malformed, or outside this turn. Use a source handle returned by a read in this turn.",
+      );
+    }
+
+    return record.data.source;
+  });
 }
 
 export async function storeTranscriptCursor(
@@ -119,13 +138,11 @@ export async function resolveTranscriptCursor(
     return undefined;
   }
 
-  const record = await storage.get<{
-    workspaceId: string;
-    threadId: string;
-    turnId: string;
-    filter: string;
-    cursor: string;
-  }>(key(scope, id, "cursor"));
+  const stored = await storage.get<unknown>(key(scope, id, "cursor"));
+
+  const parsed = transcriptCursorRecordSchema.safeParse(stored);
+
+  const record = parsed.success ? parsed.data : null;
 
   if (
     !record ||

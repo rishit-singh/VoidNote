@@ -76,6 +76,34 @@ export const assistantSkillVersions = {
     conversationEngagementSkill,
     conversationDynamicsSkill,
   ],
+  "assistant-skills-v8": [
+    meetingEvidenceSkillV3,
+    {
+      ...contactsSkill,
+      version: "2.0.0",
+      instructions: `${contactsSkill.instructions}
+Use contacts_create or contacts_update only for a requested profile write. For updates, copy personRevision and contactRevision from contacts_get into the matching expected fields. Select independent sourceRefs from this turn's reads; never cite the target profile as its own evidence.`,
+      allowedTools: [...contactsSkill.allowedTools, "contacts_create", "contacts_update"],
+    },
+    creationSkillV4,
+    {
+      ...memorySkillV2,
+      version: "3.0.0",
+      instructions: memorySkillV2.instructions.replace(/\bsources\b/g, "sourceRefs"),
+      completionChecks: memorySkillV2.completionChecks.map((check) =>
+        check.replace(/\bsources\b/g, "source references"),
+      ),
+      fixtures: memorySkillV2.fixtures.map((fixture) => ({
+        ...fixture,
+        checks: fixture.checks.map((check) => check.replace("sources=[]", "sourceRefs=[]")),
+      })),
+    },
+    researchDispatchSkillV6,
+    selectiveConversationSkillV6,
+    conversationCredibilitySkill,
+    conversationEngagementSkill,
+    conversationDynamicsSkill,
+  ],
 } as const;
 
 export function loadAssistantSkills(version: string) {
@@ -86,7 +114,8 @@ export function loadAssistantSkills(version: string) {
     version !== "assistant-skills-v4" &&
     version !== "assistant-skills-v5" &&
     version !== "assistant-skills-v6" &&
-    version !== "assistant-skills-v7"
+    version !== "assistant-skills-v7" &&
+    version !== "assistant-skills-v8"
   ) {
     throw new Error("Unsupported assistant skill version.");
   }
@@ -120,6 +149,11 @@ Only application tools can read or change application state. Skills describe beh
 Be clear about drafts versus saved artifacts, historical memory versus current evidence, and queued work versus completed results. Ask one focused question when an unresolved identity or required input blocks the task.`;
 
 export function assistantIdentityForVersion(version: string): string {
+  if (version === "assistant-skills-v8") {
+    return `${assistantIdentityV7}
+For evidence-backed writes, choose sourceRefs from the sourceReferences entries returned by reads in this turn: match kind and ID to the actual supporting record, then copy its ref. Do not invent a ref or citation payload. For profile edits copy both revisions exactly, including zero. When a write is rejected, explain the specific reason or correct it with current evidence; never repeat unchanged rejected inputs or retry an uncertain write as a new operation.`;
+  }
+
   if (version === "assistant-skills-v7") {
     return assistantIdentityV7;
   }

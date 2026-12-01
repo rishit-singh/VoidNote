@@ -10,6 +10,7 @@ export const assistantPolicySchema = z.object({
     "assistant-skills-v5",
     "assistant-skills-v6",
     "assistant-skills-v7",
+    "assistant-skills-v8",
   ]),
   // Omitted on historical turns: retain their text-only history projection.
   historyVersion: z.enum(["receipts-v1"]).optional(),
@@ -51,7 +52,7 @@ export function readAssistantPolicy(env: AssistantPolicyEnvironment): AssistantP
 
   const result = assistantPolicySchema.safeParse({
     version: "assistant-v1",
-    skillVersion: "assistant-skills-v7",
+    skillVersion: "assistant-skills-v8",
     historyVersion: "receipts-v1",
     // Leave a final tool-free synthesis step after skill activation and paging.
     maxSteps: 8,

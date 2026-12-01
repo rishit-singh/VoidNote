@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, desc, eq, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import type { AssistantExecution } from "../../ai/assistant";
@@ -114,22 +114,47 @@ async function existingAdmission(
   return { turn, receipt };
 }
 
-async function requireIdleThread(tx: Transaction, workspaceId: string, threadId: string) {
-  const [pending] = await tx
-    .select({ id: assistantTurns.id })
-    .from(assistantTurns)
-    .where(
-      and(
-        eq(assistantTurns.workspaceId, workspaceId),
-        eq(assistantTurns.threadId, threadId),
-        inArray(assistantTurns.status, ["queued", "running"]),
-      ),
-    )
-    .limit(1);
+async function admissionSnapshot(
+  tx: Transaction,
+  workspaceId: string,
+  threadId: string,
+  turnId: string,
+) {
+  const [snapshot] = await tx.execute<{
+    turnExists: boolean;
+    pendingTurnId: string | null;
+    predecessorId: string | null;
+    predecessorSequence: number | null;
+  }>(sql`
+    select
+      exists (
+        select 1 from assistant_turns t
+        where t.workspace_id = ${workspaceId}::uuid and t.id = ${turnId}::uuid
+      ) as "turnExists",
+      (
+        select t.id from assistant_turns t
+        where t.workspace_id = ${workspaceId}::uuid
+          and t.thread_id = ${threadId}::uuid
+          and t.status in ('queued', 'running')
+        limit 1
+      ) as "pendingTurnId",
+      tail.id as "predecessorId",
+      tail.sequence as "predecessorSequence"
+    from (select 1) singleton
+    left join lateral (
+      select m.id, m.sequence from assistant_messages m
+      where m.workspace_id = ${workspaceId}::uuid
+        and m.thread_id = ${threadId}::uuid
+      order by m.sequence desc
+      limit 1
+    ) tail on true
+  `);
 
-  if (pending) {
-    throw new WorkspaceError("conflict", "Wait for the active assistant turn");
+  if (!snapshot) {
+    throw new Error("Locked conversation snapshot is unavailable");
   }
+
+  return snapshot;
 }
 
 function immutableAdmission(receipt: AssistantSendReceipt) {
@@ -170,9 +195,15 @@ export function createAdmissionOperations(db: Database) {
         throw new WorkspaceError("command_reused", "Conversation scope changed");
       }
 
-      const previous = await existingAdmission(tx, principal, input, hash);
+      const snapshot = await admissionSnapshot(tx, workspaceId, threadId, turnId);
 
-      if (previous) {
+      if (snapshot.turnExists) {
+        const previous = await existingAdmission(tx, principal, input, hash);
+
+        if (!previous) {
+          throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
+        }
+
         if (
           pinned &&
           (fingerprint(immutableAdmission(previous.receipt)) !==
@@ -202,15 +233,21 @@ export function createAdmissionOperations(db: Database) {
 
       const pinnedPolicy = policySchema.parse(policy);
 
-      await requireIdleThread(tx, workspaceId, threadId);
-      const predecessor = await latestMessage(tx, workspaceId, threadId);
+      if (snapshot.pendingTurnId) {
+        throw new WorkspaceError("conflict", "Wait for the active assistant turn");
+      }
 
-      const sequence = (predecessor?.sequence ?? 0) + 1;
+      const predecessor = {
+        id: snapshot.predecessorId,
+        sequence: snapshot.predecessorSequence,
+      };
+
+      const sequence = (predecessor.sequence ?? 0) + 1;
 
       if (
         pinned &&
         (pinned.receipt.acceptanceSequence !== sequence ||
-          pinned.receipt.previousMessageId !== (predecessor?.id ?? null))
+          pinned.receipt.previousMessageId !== (predecessor.id ?? null))
       ) {
         throw new AdmissionExportRejectedError("order_changed");
       }
@@ -271,7 +308,7 @@ export function createAdmissionOperations(db: Database) {
         ...publicTurn(turn),
         userMessage: publicMessage(message!),
         acceptanceSequence: message!.sequence,
-        previousMessageId: predecessor?.id ?? null,
+        previousMessageId: predecessor.id ?? null,
         replayed: false,
       });
     });
@@ -331,41 +368,7 @@ export function createAdmissionOperations(db: Database) {
           throw new WorkspaceError("not_found", "Conversation not found");
         }
 
-        const [snapshot] = await tx
-          .select({
-            turnExists: sql<boolean>`exists (
-              select 1 from assistant_turns t
-              where t.workspace_id = ${workspaceId}::uuid and t.id = ${turnId}::uuid
-            )`,
-            pendingTurnId: sql<string | null>`(
-              select t.id from assistant_turns t
-              where t.workspace_id = ${workspaceId}::uuid
-                and t.thread_id = ${threadId}::uuid
-                and t.status in ('queued', 'running')
-              limit 1
-            )`,
-            predecessorId: sql<string | null>`(
-              select m.id from assistant_messages m
-              where m.workspace_id = ${workspaceId}::uuid
-                and m.thread_id = ${threadId}::uuid
-              order by m.sequence desc limit 1
-            )`,
-            predecessorSequence: sql<number | null>`(
-              select m.sequence from assistant_messages m
-              where m.workspace_id = ${workspaceId}::uuid
-                and m.thread_id = ${threadId}::uuid
-              order by m.sequence desc limit 1
-            )`,
-          })
-          .from(assistantThreads)
-          .where(
-            and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
-          )
-          .limit(1);
-
-        if (!snapshot) {
-          throw new Error("Locked conversation snapshot is unavailable");
-        }
+        const snapshot = await admissionSnapshot(tx, workspaceId, threadId, turnId);
 
         if (snapshot.turnExists) {
           const previous = await existingAdmission(tx, principal, input, hash);

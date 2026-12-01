@@ -124,6 +124,22 @@ void describe("assistant profile persistence", () => {
     };
 
     await assert.rejects(
+      assistant.updateProfile(
+        f.principal,
+        f.workspaceId,
+        { ...args, operationId: randomUUID(), fields: { organization: "JPL", role: "Lead" } },
+        f.context,
+      ),
+      code("conflict"),
+    );
+    const [unchanged] = await db
+      .select()
+      .from(contactDetails)
+      .where(eq(contactDetails.personId, manual.id));
+    assert.equal(unchanged?.organization, "NASA", "mixed patches must not partially overwrite");
+    assert.equal(unchanged?.role, "Mathematician");
+
+    await assert.rejects(
       assistant.updateProfile(f.principal, f.workspaceId, args, f.context),
       code("conflict"),
     );

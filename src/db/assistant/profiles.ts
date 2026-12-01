@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { assistantSourceSchema } from "../../contracts/assistant";
@@ -129,32 +129,46 @@ async function currentProfile(tx: Transaction, workspaceId: string, personId: st
   };
 }
 
-async function latestFieldOwner(
+async function latestFieldOwners(
   tx: Transaction,
   workspaceId: string,
   personId: string,
-  field: keyof ContactFields,
-) {
-  const [change] = await tx
-    .select()
-    .from(assistantProfileChanges)
-    .where(
-      and(
-        eq(assistantProfileChanges.workspaceId, workspaceId),
-        eq(assistantProfileChanges.personId, personId),
-        sql`${assistantProfileChanges.fields} ? ${field}`,
-      ),
-    )
-    .orderBy(desc(assistantProfileChanges.contactRevision), desc(assistantProfileChanges.createdAt))
-    .limit(1);
+  fields: (keyof ContactFields)[],
+): Promise<Map<keyof ContactFields, Pick<ProfileChangeRow, "executor" | "fields"> | undefined>> {
+  if (fields.length === 0) {
+    return new Map();
+  }
 
-  return change;
+  const rows = await tx.execute<{
+    field: keyof ContactFields;
+    change: Pick<ProfileChangeRow, "executor" | "fields"> | null;
+  }>(sql`
+    select requested.field, owner.change
+    from (values ${sql.join(
+      fields.map((field) => sql`(${field})`),
+      sql`, `,
+    )}) as requested(field)
+    left join lateral (
+      select jsonb_build_object(
+        'executor', change_row.executor,
+        'fields', change_row.fields
+      ) as change
+      from assistant_profile_changes change_row
+      where change_row.workspace_id = ${workspaceId}::uuid
+        and change_row.person_id = ${personId}::uuid
+        and change_row.fields ? requested.field
+      order by change_row.contact_revision desc, change_row.created_at desc
+      limit 1
+    ) owner on true
+  `);
+
+  return new Map(rows.map(({ field, change }) => [field, change ?? undefined]));
 }
 
 function assertAgentOwnedField(
   field: keyof ContactFields,
   current: ContactFields[keyof ContactFields],
-  owner: ProfileChangeRow | undefined,
+  owner: Pick<ProfileChangeRow, "executor" | "fields"> | undefined,
 ) {
   if (owner?.executor === "user") {
     throw new WorkspaceError("conflict", `The ${field} field is user-authored.`);
@@ -507,8 +521,12 @@ export function createAssistantProfileRepository(db: Database) {
           );
         }
 
-        for (const field of Object.keys(input.fields) as (keyof ContactFields)[]) {
-          const owner = await latestFieldOwner(tx, workspaceId, input.personId, field);
+        const fields = Object.keys(input.fields) as (keyof ContactFields)[];
+
+        const owners = await latestFieldOwners(tx, workspaceId, input.personId, fields);
+
+        for (const field of fields) {
+          const owner = owners.get(field);
 
           assertAgentOwnedField(field, current.contactRecord[field], owner);
         }

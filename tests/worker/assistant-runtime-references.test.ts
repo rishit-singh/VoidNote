@@ -12,6 +12,7 @@ import {
 import type { AssistantSource } from "../../src/contracts/assistant/index.ts";
 import {
   assistantToolSchemaForVersion,
+  assistantToolSchemasV3,
   assistantToolsForVersion,
 } from "../../src/ai/assistant/tools.ts";
 
@@ -49,7 +50,7 @@ const source: AssistantSource = {
 
 void test("near-budget v7 requests reserve one artifact save only when step and tool budgets leave room", () => {
   const nearLimit = {
-    version: "assistant-skills-v7",
+    sourceReferences: true,
     contextLimited: true,
     requestBytes: 80_000,
     maxContextBytes: 96_000,
@@ -64,7 +65,7 @@ void test("near-budget v7 requests reserve one artifact save only when step and 
   assert.equal(canReserveArtifactSave({ ...nearLimit, toolCalls: 10 }), false);
   assert.equal(canReserveArtifactSave({ ...nearLimit, requestBytes: 96_001 }), false);
   assert.equal(canReserveArtifactSave({ ...nearLimit, contextLimited: false }), false);
-  assert.equal(canReserveArtifactSave({ ...nearLimit, version: "assistant-skills-v6" }), false);
+  assert.equal(canReserveArtifactSave({ ...nearLimit, sourceReferences: false }), false);
 });
 
 void test("v7 uses sourceRefs and short cursors without changing historical schemas", () => {
@@ -94,6 +95,120 @@ void test("v7 uses sourceRefs and short cursors without changing historical sche
   assert.ok(v7.artifact_create);
 });
 
+void test("v8 keeps every tool and validates source handle bounds for evidence-backed writes", () => {
+  const tools = assistantToolsForVersion("assistant-skills-v8");
+  const profileId = "10000000-0000-4000-8000-000000000001";
+  const sourceRef = "turn-source-ref";
+  const refs = (count: number) =>
+    Array.from({ length: count }, (_, index) => `${sourceRef}-${index}`);
+  const common = {
+    kind: "claim",
+    content: "Evidence-backed",
+    provenance: "source-supported",
+    expiresAt: null,
+    subjectId: null,
+  };
+
+  assert.deepEqual(
+    Object.keys(tools.schemas).sort(),
+    Object.keys(assistantToolsForVersion("assistant-skills-v7").schemas).sort(),
+  );
+
+  const artifactBase = {
+    kind: "file",
+    noteId: null,
+    name: "Evidence",
+    mediaType: "text/plain",
+    content: "Text",
+  };
+  assert.equal(
+    tools.schemas.artifact_create.safeParse({ ...artifactBase, sourceRefs: [] }).success,
+    true,
+  );
+  assert.equal(
+    tools.schemas.artifact_create.safeParse({ ...artifactBase, sourceRefs: refs(30) }).success,
+    true,
+  );
+  assert.equal(
+    tools.schemas.artifact_create.safeParse({ ...artifactBase, sourceRefs: refs(31) }).success,
+    false,
+  );
+
+  const create = { displayName: "Test Person", fields: {} };
+  assert.equal(
+    tools.schemas.contacts_create.safeParse({ ...create, sourceRefs: [] }).success,
+    false,
+  );
+  assert.equal(
+    tools.schemas.contacts_create.safeParse({ ...create, sourceRefs: refs(30) }).success,
+    true,
+  );
+  assert.equal(
+    tools.schemas.contacts_create.safeParse({ ...create, sourceRefs: refs(31) }).success,
+    false,
+  );
+
+  const update = {
+    personId: profileId,
+    expectedPersonRevision: 2,
+    expectedContactRevision: 4,
+    fields: { role: "Engineer" },
+  };
+  assert.equal(
+    tools.schemas.contacts_update.safeParse({ ...update, sourceRefs: [] }).success,
+    false,
+  );
+  assert.equal(
+    tools.schemas.contacts_update.safeParse({ ...update, sourceRefs: refs(30) }).success,
+    true,
+  );
+
+  const remember = { ...common, kind: "preference" };
+  assert.equal(
+    tools.schemas.memory_remember.safeParse({ ...remember, sourceRefs: [] }).success,
+    false,
+  );
+  assert.equal(
+    tools.schemas.memory_remember.safeParse({
+      ...remember,
+      provenance: "user-stated",
+      sourceRefs: [],
+    }).success,
+    true,
+  );
+  assert.equal(
+    tools.schemas.memory_remember.safeParse({ ...remember, sourceRefs: refs(30) }).success,
+    true,
+  );
+  assert.equal(
+    tools.schemas.memory_remember.safeParse({ ...remember, sourceRefs: refs(31) }).success,
+    false,
+  );
+
+  const revise = {
+    memoryId: profileId,
+    expectedRevision: 1,
+    content: "Updated",
+    reason: "Correction",
+  };
+  assert.equal(tools.schemas.memory_revise.safeParse({ ...revise, sourceRefs: [] }).success, true);
+  assert.equal(
+    tools.schemas.memory_revise.safeParse({ ...revise, sourceRefs: refs(30) }).success,
+    true,
+  );
+  assert.equal(
+    tools.schemas.memory_revise.safeParse({ ...revise, sourceRefs: refs(31) }).success,
+    false,
+  );
+
+  // After handle resolution the shared domain validator rejects self-support.
+  const resolvedUpdate = {
+    ...update,
+    sources: [{ kind: "person", id: profileId, label: "Test Person" }],
+  };
+  assert.equal(assistantToolSchemasV3.contacts_update.safeParse(resolvedUpdate).success, false);
+});
+
 void test("v7 source handles resolve only for their persisted turn scope", async () => {
   const db = storage();
   const [ref] = await storeSourceReferences(db, scope, [source]);
@@ -108,6 +223,14 @@ void test("v7 source handles resolve only for their persisted turn scope", async
     resolveSourceReferences(db, scope, ["unknown"]),
     (error: { code?: string }) => error.code === "invalid_cursor",
   );
+  const key = `assistant-v7:${scope.turnId}:source:${ref}`;
+  await db.put(key, {
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    turnId: scope.turnId,
+    source: { kind: "unknown", id: "bad" },
+  });
+  await assert.rejects(resolveSourceReferences(db, scope, [ref]));
 });
 
 void test("v7 transcript cursors retain their exact database cursor and filters", async () => {

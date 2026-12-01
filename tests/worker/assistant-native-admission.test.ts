@@ -711,84 +711,86 @@ void test(
   },
 );
 
-void test(
-  "v7 warm thread history carries the completed answer into the next model request without SQL history",
-  { timeout: 15_000 },
-  async (t) => {
-    const worker = fixture(t);
-    const firstCommand = { ...command, policy: nativeHistoryPolicy };
-    await worker.dispatch("/accept", firstCommand);
-    await bounded(worker.modelStarted, "first model");
-    worker.send("First exact answer.");
-    await worker.armContextSnapshot();
-    worker.finish();
-    await worker.until((state) => state.state.active === null);
-    const snapshot = await bounded(worker.waitContextSnapshot(), "persisted warm snapshot");
-    assert.equal(snapshot.messages.at(-1)?.text, "First exact answer.");
-    worker.failHistory();
-    assert.equal(worker.historyReads.length, 1);
+for (const skillVersion of ["assistant-skills-v7", "assistant-skills-v8"] as const) {
+  void test(
+    `${skillVersion} warm thread history carries the completed answer into the next model request without SQL history`,
+    { timeout: 15_000 },
+    async (t) => {
+      const worker = fixture(t);
+      const firstCommand = { ...command, policy: { ...nativeHistoryPolicy, skillVersion } };
+      await worker.dispatch("/accept", firstCommand);
+      await bounded(worker.modelStarted, "first model");
+      worker.send("First exact answer.");
+      await worker.armContextSnapshot();
+      worker.finish();
+      await worker.until((state) => state.state.active === null);
+      const snapshot = await bounded(worker.waitContextSnapshot(), "persisted warm snapshot");
+      assert.equal(snapshot.messages.at(-1)?.text, "First exact answer.");
+      worker.failHistory();
+      assert.equal(worker.historyReads.length, 1);
 
-    const secondCommand = {
-      ...firstCommand,
-      turnId: "10000000-0000-4000-8000-000000000008",
-      text: "Continue from that.",
-    };
-    await worker.dispatch("/accept", secondCommand);
-    await worker.until(() => worker.models.length === 2);
-    const serialized = JSON.stringify(worker.models[1]);
-    assert.match(serialized, /First exact answer\./);
-    assert.equal(serialized.match(/First exact answer\./g)?.length, 1);
-    assert.equal(worker.historyReads.length, 1, "A warm cache must avoid SQL history.");
-    worker.send("Second exact answer.");
-    worker.finish();
-    await worker.until((state) => state.state.active === null);
-  },
-);
+      const secondCommand = {
+        ...firstCommand,
+        turnId: "10000000-0000-4000-8000-000000000008",
+        text: "Continue from that.",
+      };
+      await worker.dispatch("/accept", secondCommand);
+      await worker.until(() => worker.models.length === 2);
+      const serialized = JSON.stringify(worker.models[1]);
+      assert.match(serialized, /First exact answer\./);
+      assert.equal(serialized.match(/First exact answer\./g)?.length, 1);
+      assert.equal(worker.historyReads.length, 1, "A warm cache must avoid SQL history.");
+      worker.send("Second exact answer.");
+      worker.finish();
+      await worker.until((state) => state.state.active === null);
+    },
+  );
 
-void test(
-  "v7 cache survives object eviction and a changed history tail forces a SQL reload",
-  { timeout: 15_000 },
-  async (t) => {
-    const worker = fixture(t);
-    const firstCommand = { ...command, policy: nativeHistoryPolicy };
-    await worker.dispatch("/accept", firstCommand);
-    await bounded(worker.modelStarted, "first model");
-    worker.send("Persisted answer.");
-    await worker.armContextSnapshot();
-    worker.finish();
-    await worker.until((state) => state.state.active === null);
-    await bounded(worker.waitContextSnapshot(), "persisted snapshot before eviction");
-    await worker.restart();
+  void test(
+    `${skillVersion} cache survives object eviction and a changed history tail forces a SQL reload`,
+    { timeout: 15_000 },
+    async (t) => {
+      const worker = fixture(t);
+      const firstCommand = { ...command, policy: { ...nativeHistoryPolicy, skillVersion } };
+      await worker.dispatch("/accept", firstCommand);
+      await bounded(worker.modelStarted, "first model");
+      worker.send("Persisted answer.");
+      await worker.armContextSnapshot();
+      worker.finish();
+      await worker.until((state) => state.state.active === null);
+      await bounded(worker.waitContextSnapshot(), "persisted snapshot before eviction");
+      await worker.restart();
 
-    const secondCommand = {
-      ...firstCommand,
-      turnId: "10000000-0000-4000-8000-000000000008",
-      text: "Second question.",
-    };
-    await worker.dispatch("/accept", secondCommand);
-    await worker.until(() => worker.models.length === 2);
-    assert.match(JSON.stringify(worker.models[1]), /Persisted answer\./);
-    worker.send("Second answer.");
-    await worker.armContextSnapshot();
-    worker.finish();
-    await worker.until((state) => state.state.active === null);
-    await bounded(worker.waitContextSnapshot(), "persisted second-turn snapshot");
+      const secondCommand = {
+        ...firstCommand,
+        turnId: "10000000-0000-4000-8000-000000000008",
+        text: "Second question.",
+      };
+      await worker.dispatch("/accept", secondCommand);
+      await worker.until(() => worker.models.length === 2);
+      assert.match(JSON.stringify(worker.models[1]), /Persisted answer\./);
+      worker.send("Second answer.");
+      await worker.armContextSnapshot();
+      worker.finish();
+      await worker.until((state) => state.state.active === null);
+      await bounded(worker.waitContextSnapshot(), "persisted second-turn snapshot");
 
-    worker.changeHistoricalTail();
-    const thirdCommand = {
-      ...firstCommand,
-      turnId: "10000000-0000-4000-8000-000000000009",
-      text: "Third question.",
-    };
-    await worker.dispatch("/accept", thirdCommand);
-    await worker.until(() => worker.models.length === 3);
-    assert.ok(worker.historyReads.length >= 2, "A stale tail must reload authorized history.");
-    assert.match(JSON.stringify(worker.models[2]), /Changed by another writer\./);
-    worker.send("Third answer.");
-    worker.finish();
-    await worker.until((state) => state.state.active === null);
-  },
-);
+      worker.changeHistoricalTail();
+      const thirdCommand = {
+        ...firstCommand,
+        turnId: "10000000-0000-4000-8000-000000000009",
+        text: "Third question.",
+      };
+      await worker.dispatch("/accept", thirdCommand);
+      await worker.until(() => worker.models.length === 3);
+      assert.ok(worker.historyReads.length >= 2, "A stale tail must reload authorized history.");
+      assert.match(JSON.stringify(worker.models[2]), /Changed by another writer\./);
+      worker.send("Third answer.");
+      worker.finish();
+      await worker.until((state) => state.state.active === null);
+    },
+  );
+}
 
 void test(
   "native acceptance and provisional output proceed while SQL projection is held; exact retries do not infer twice",

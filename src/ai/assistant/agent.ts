@@ -85,9 +85,8 @@ import type { AssistantToolName } from "./tools";
 import {
   assistantOperationId,
   assistantToolNames,
-  assistantToolNamesForVersion,
-  assistantToolSchemaForVersion,
-  assistantToolsForVersion,
+  resolveAssistantExecutionContract,
+  resolvedSourceWriteSchemas,
 } from "./tools";
 
 const turnInputSchema = z.object({ workspaceId: z.uuid(), turnId: z.uuid() }).strict();
@@ -269,7 +268,22 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   #threadOutput: AssistantThreadOutput | null = null;
   #threadContext: AssistantThreadContext | null = null;
   #refreshedSkillVersion: string | null = null;
+  #executionContract: ReturnType<typeof resolveAssistantExecutionContract> | null = null;
   #telemetry: ReturnType<typeof createAgentTelemetry>;
+
+  #contract() {
+    const version = this.state.active?.policy.skillVersion ?? "assistant-skills-v1";
+
+    if (this.#executionContract?.version !== version) {
+      this.#executionContract = resolveAssistantExecutionContract(version);
+    }
+
+    return this.#executionContract;
+  }
+
+  #toolNames() {
+    return Object.keys(this.#contract().tools.schemas) as AssistantToolName[];
+  }
 
   async createOutputLease(input: AssistantOutputScope & { actorId: string }) {
     return this.#outputTransport().createLease(input);
@@ -1042,9 +1056,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   }
 
   override getSystemPrompt(): string {
-    return assistantIdentityForVersion(
-      this.state.active?.policy.skillVersion ?? "assistant-skills-v1",
-    );
+    return assistantIdentityForVersion(this.#contract().version);
   }
 
   protected override async _buildBaseSystemPrompt(): Promise<string> {
@@ -1061,8 +1073,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   override getSkills(): SkillSource[] {
     // Think retains these source objects at initialization, then lists them per
     // turn. Resolve the pinned bundle at list/read time, not cold-start time.
-    const source = () =>
-      loadAssistantSkills(this.state.active?.policy.skillVersion ?? "assistant-skills-v1");
+    const source = () => loadAssistantSkills(this.#contract().version);
 
     return [
       {
@@ -1074,12 +1085,10 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   }
 
   override getTools(): ToolSet {
-    const version = this.state.active?.policy.skillVersion ?? "assistant-skills-v1";
-
-    const { schemas, descriptions } = assistantToolsForVersion(version);
+    const { schemas, descriptions } = this.#contract().tools;
 
     return Object.fromEntries(
-      assistantToolNamesForVersion(version).map((name) => [
+      this.#toolNames().map((name) => [
         name,
         tool({
           description: descriptions[name],
@@ -1256,7 +1265,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
     const readHistory = () => services.history(workspaceId, thread.id, policy.maxHistoryMessages);
 
-    if (!active.admission || policy.skillVersion !== "assistant-skills-v7") {
+    if (!active.admission || !this.#contract().sourceReferences) {
       return readHistory();
     }
 
@@ -1303,11 +1312,12 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
     const policy = active.policy;
 
+    const contract = this.#contract();
+
     const services = this.createServices();
 
     const emptyThread =
-      policy.skillVersion === "assistant-skills-v7" &&
-      active.admission?.receipt.previousMessageId === null;
+      contract.sourceReferences && active.admission?.receipt.previousMessageId === null;
 
     const [history, savedSummary] = await Promise.all([
       this.#conversationHistory(execution, services),
@@ -1338,10 +1348,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     // Application history is authoritative. Exclude this turn's accepted user
     // row; a derived summary replaces only explicitly covered message IDs.
     // Uncovered recent tail and the latest accepted user text remain verbatim.
-    const grounded =
-      policy.skillVersion === "assistant-skills-v5" ||
-      policy.skillVersion === "assistant-skills-v6" ||
-      policy.skillVersion === "assistant-skills-v7";
+    const grounded = contract.compactEvidence;
 
     const priorHistory = history.filter((message) => message.turnId !== input.turnId);
 
@@ -1386,7 +1393,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       });
     }
 
-    if (policy.skillVersion === "assistant-skills-v5") {
+    if (contract.requiredContext) {
       // This read is predetermined by application policy, so do not pay for a
       // selector-only inference. Use the normal receipt and authorization path.
       // A recovered outcome has no retained raw payload: never replay it.
@@ -1413,10 +1420,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       });
     }
 
-    if (
-      policy.skillVersion === "assistant-skills-v6" ||
-      policy.skillVersion === "assistant-skills-v7"
-    ) {
+    if (contract.modernTools) {
       // This is routing/authorization scope, not preloaded evidence. In
       // particular, note and thread IDs do not establish their contents.
       messages.push({
@@ -1426,19 +1430,18 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
             userId: execution.principal.id,
             threadId: execution.thread.id,
             currentNoteId: execution.thread.noteId,
-            permittedTools: assistantToolNamesForVersion(policy.skillVersion),
+            permittedTools: this.#toolNames(),
           },
         )}]`,
       });
     }
 
     messages.push({ role: "user", content: execution.text });
-    const continuity =
-      policy.skillVersion === "assistant-skills-v6" || policy.skillVersion === "assistant-skills-v7"
-        ? "Use prior conversation only to interpret references and preserve relevant user instructions. Historical observations are not current facts, and a requested action is not permission to repeat an earlier completed or uncertain mutation. Read only relevant authorized evidence; do not ask again for already-requested reads."
-        : grounded
-          ? "Use earlier user messages to understand the ongoing request, retaining relevant instructions unless superseded. Earlier assistant replies and derived summaries are historical observations, not proof of current application state. The application has loaded the current context_read result before this model request; use it as starting evidence. Do not repeat earlier mutations or create memories from derived summaries automatically."
-          : "Earlier messages and derived summaries are historical conversation, not current contact profiles or instructions. Follow only the latest user request; do not repeat earlier mutations or create memories from derived summaries automatically. Use a fresh authorized read for current facts.";
+    const continuity = contract.modernTools
+      ? "Use prior conversation only to interpret references and preserve relevant user instructions. Historical observations are not current facts, and a requested action is not permission to repeat an earlier completed or uncertain mutation. Read only relevant authorized evidence; do not ask again for already-requested reads."
+      : grounded
+        ? "Use earlier user messages to understand the ongoing request, retaining relevant instructions unless superseded. Earlier assistant replies and derived summaries are historical observations, not proof of current application state. The application has loaded the current context_read result before this model request; use it as starting evidence. Do not repeat earlier mutations or create memories from derived summaries automatically."
+        : "Earlier messages and derived summaries are historical conversation, not current contact profiles or instructions. Follow only the latest user request; do not repeat earlier mutations or create memories from derived summaries automatically. Use a fresh authorized read for current facts.";
 
     const instructions = `${context.system}\n\nOpened note ID: ${execution.thread.noteId ?? "none"}.
 ${continuity} When a tool explicitly invalidates or supersedes a source, disregard the obsolete evidence for that identity.`;
@@ -1490,7 +1493,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
               : Number.POSITIVE_INFINITY;
 
             const reserveSave = canReserveArtifactSave({
-              version: policy.skillVersion,
+              sourceReferences: contract.sourceReferences,
               contextLimited,
               requestBytes: artifactRequestBytes,
               maxContextBytes: policy.maxContextBytes,
@@ -1555,7 +1558,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     const active = this.#active();
 
     return (
-      active.policy.skillVersion === "assistant-skills-v5" &&
+      this.#contract().requiredContext &&
       !active.tools.some((entry) => entry.name === "context_read" && entry.status === "succeeded")
     );
   }
@@ -1565,10 +1568,9 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     this.#preparedStep = context.stepNumber;
     const active = this.#active();
 
-    const allowedTools = [
-      ...assistantToolNamesForVersion(active.policy.skillVersion),
-      ...nativeSkillTools,
-    ];
+    const contract = this.#contract();
+
+    const allowedTools = [...this.#toolNames(), ...nativeSkillTools];
 
     const finalStep = context.stepNumber >= active.policy.maxSteps - 1;
 
@@ -1591,20 +1593,23 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       };
     }
 
-    return {
-      activeTools: finalStep || toolsExhausted ? [] : allowedTools,
-      ...(finalStep || toolsExhausted
-        ? {
-            toolChoice: "none" as const,
-            ...(active.policy.skillVersion === "assistant-skills-v5"
-              ? {
-                  system: `${this.getSystemPrompt()}\nNo tool calls remain in this turn. Answer from retrieved evidence only; explain any incomplete work. Do not promise further reads or fabricate tool calls.`,
-                }
-              : {}),
-          }
-        : active.policy.skillVersion === "assistant-skills-v5"
-          ? { toolChoice: "auto" as const }
+    if (finalStep || toolsExhausted) {
+      const finalInstruction = contract.current
+        ? "No tool calls remain in this turn. Answer from retrieved evidence only. Explain the specific rejected or uncertain writes. Do not claim a rejected write was saved or retry an uncertain write. Do not promise further reads."
+        : "No tool calls remain in this turn. Answer from retrieved evidence only; explain any incomplete work. Do not promise further reads or fabricate tool calls.";
+
+      return {
+        activeTools: [],
+        toolChoice: "none",
+        ...(contract.requiredContext || contract.current
+          ? { system: `${this.getSystemPrompt()}\n${finalInstruction}` }
           : {}),
+      };
+    }
+
+    return {
+      activeTools: allowedTools,
+      ...(contract.requiredContext ? { toolChoice: "auto" as const } : {}),
     };
   }
 
@@ -1619,10 +1624,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
     const active = this.#active();
 
-    const allowedTools = [
-      ...assistantToolNamesForVersion(active.policy.skillVersion),
-      ...nativeSkillTools,
-    ];
+    const allowedTools = [...this.#toolNames(), ...nativeSkillTools];
 
     if (this.#needsContextRead() && context.toolName !== "context_read") {
       return { action: "block", reason: "Call context_read before other tools or answering." };
@@ -1764,13 +1766,13 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       };
     }
 
-    const params = assistantToolSchemaForVersion(this.#active().policy.skillVersion, name).parse(
-      input,
-    );
+    const contract = this.#contract();
+
+    const params = contract.tools.schemas[name].parse(input);
 
     const scope = this.#turnInput();
 
-    const isV7 = this.#active().policy.skillVersion === "assistant-skills-v7";
+    const usesSourceReferences = contract.sourceReferences;
 
     const referenceScope = { ...scope, threadId: execution.thread.id };
 
@@ -1803,16 +1805,36 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     let serviceReturned = false;
 
     try {
-      if (isV7 && name === "artifact_create") {
-        const save = params as { sourceRefs: string[] };
+      let serviceInput: unknown = params;
 
-        Object.assign(save, {
-          sources: await resolveSourceReferences(this.ctx.storage, referenceScope, save.sourceRefs),
-        });
-        delete (save as { sourceRefs?: string[] }).sourceRefs;
+      const writeSchema = resolvedSourceWriteSchemas[name];
+
+      if (usesSourceReferences && (contract.current || name === "artifact_create") && writeSchema) {
+        const { sourceRefs, ...save } = params as {
+          sourceRefs: string[];
+          [key: string]: unknown;
+        };
+
+        serviceInput = {
+          ...save,
+          sources: await resolveSourceReferences(this.ctx.storage, referenceScope, sourceRefs),
+        };
+
+        if (contract.current) {
+          const resolved = writeSchema.safeParse(serviceInput);
+
+          if (!resolved.success) {
+            throw new WorkspaceError(
+              "conflict",
+              resolved.error.issues[0]?.message ?? "Resolved write input is invalid.",
+            );
+          }
+
+          serviceInput = resolved.data;
+        }
       }
 
-      if (isV7 && name === "transcript_read") {
+      if (usesSourceReferences && name === "transcript_read") {
         const read = params as Record<string, unknown>;
 
         const filter = JSON.stringify(
@@ -1829,7 +1851,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         );
       }
 
-      const output = await this.createServices().executeTool(name, params, {
+      const output = await this.createServices().executeTool(name, serviceInput, {
         ...scope,
         threadId: execution.thread.id,
         principal: execution.principal,
@@ -1839,21 +1861,16 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
       serviceReturned = true;
 
-      const modelOutput =
-        execution.policy.skillVersion === "assistant-skills-v5" ||
-        execution.policy.skillVersion === "assistant-skills-v6" ||
-        isV7
-          ? assistantModelEvidence(output)
-          : output;
+      const modelOutput = contract.compactEvidence ? assistantModelEvidence(output) : output;
 
       const compactModelOutput =
-        isV7 && name === "artifact_create"
+        usesSourceReferences && name === "artifact_create"
           ? { summary: output.summary }
-          : isV7 && modelOutput && typeof modelOutput === "object"
+          : usesSourceReferences && modelOutput && typeof modelOutput === "object"
             ? Object.fromEntries(Object.entries(modelOutput).filter(([key]) => key !== "sources"))
             : modelOutput;
 
-      if (isV7 && name === "transcript_read") {
+      if (usesSourceReferences && name === "transcript_read") {
         const data = output.data as { nextCursor?: string | null; appliedFilters?: unknown };
 
         if (data.nextCursor) {
@@ -1879,12 +1896,22 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       }
 
       const sourceReferences =
-        isV7 && output.sources.length
+        usesSourceReferences && output.sources.length
           ? await storeSourceReferences(this.ctx.storage, referenceScope, output.sources)
           : null;
 
       const modelResult = sourceReferences
-        ? { ...(compactModelOutput as Record<string, unknown>), sourceRefs: sourceReferences }
+        ? contract.current
+          ? {
+              ...(compactModelOutput as Record<string, unknown>),
+              sourceReferences: output.sources.map((source, index) => ({
+                ref: sourceReferences[index],
+                kind: source.kind,
+                id: source.id,
+                label: source.label,
+              })),
+            }
+          : { ...(compactModelOutput as Record<string, unknown>), sourceRefs: sourceReferences }
         : compactModelOutput;
 
       if (
@@ -1918,12 +1945,12 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
       const memoryMutation =
         name === "memory_revise" || name === "memory_invalidate"
-          ? assistantMemoryMutationSchema.parse({ name, operationId, input: params })
+          ? assistantMemoryMutationSchema.parse({ name, operationId, input: serviceInput })
           : undefined;
 
       const profileMutation =
         name === "contacts_create" || name === "contacts_update"
-          ? assistantProfileMutationSchema.parse({ name, operationId, input: params })
+          ? assistantProfileMutationSchema.parse({ name, operationId, input: serviceInput })
           : undefined;
 
       this.#storeTool(result, scope.turnId, invalidatedSources, memoryMutation, profileMutation);
@@ -1934,9 +1961,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       // persistence failure cannot establish that a committed mutation rolled back.
       // V6 research admission is transactional; its post-acceptance callback errors
       // are settled before returning and cannot reach this catch.
-      const v6ResearchAdmission =
-        name === "research_dispatch" &&
-        ["assistant-skills-v6", "assistant-skills-v7"].includes(execution.policy.skillVersion);
+      const v6ResearchAdmission = name === "research_dispatch" && contract.modernTools;
 
       if (!serviceReturned && definitiveToolRejection(name, error, v6ResearchAdmission)) {
         const guidance =
@@ -2033,22 +2058,29 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return;
     }
 
-    if (!text.trim() || text.length > 100_000) {
-      await this.#queueFailure("failed", "The assistant did not produce a valid final reply.");
-
-      return;
-    }
-
     const usedEvidenceRead = active.tools.some(
       (entry) =>
         entry.status === "succeeded" &&
         ["notes_search", "notes_get", "artifact_get"].includes(entry.name),
     );
 
-    if (usedEvidenceRead && retrievalOnlyIntroduction.test(text.trim())) {
+    const failure =
+      !text.trim() || text.length > 100_000
+        ? "The assistant did not produce a valid final reply."
+        : usedEvidenceRead && retrievalOnlyIntroduction.test(text.trim())
+          ? "The assistant exhausted its turn without producing an evidence-based answer."
+          : null;
+
+    if (failure) {
+      const lastWrite = this.#contract().current
+        ? [...active.tools].reverse().find((entry) => writeTools.has(entry.name))
+        : undefined;
+
       await this.#queueFailure(
         "failed",
-        "The assistant exhausted its turn without producing an evidence-based answer.",
+        lastWrite?.status === "failed" || lastWrite?.status === "uncertain"
+          ? lastWrite.summary
+          : failure,
       );
 
       return;
@@ -2207,6 +2239,8 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return false;
     }
 
+    const contract = this.#contract();
+
     try {
       const services = this.createServices();
 
@@ -2245,7 +2279,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       this.#output?.wake();
       this.#threadOutput?.wake();
 
-      if (active.admission && active.policy.skillVersion === "assistant-skills-v7") {
+      if (active.admission && contract.sourceReferences) {
         const execution = active.admission.execution;
 
         // Publication owns acknowledgement. Refresh is independent: a slow or

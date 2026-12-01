@@ -155,4 +155,4 @@ State exact blockers rather than redefining success.
 
 Update authorized plans/notes to actual evidence. Respect Plan mode and file
 permissions: explaining a plan does not authorize file edits, deployment, or
-spending. Keep material guidance changes in the adjacent changelog.
+spending. Update current guidance directly; Git retains its history.

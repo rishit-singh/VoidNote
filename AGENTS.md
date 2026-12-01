@@ -63,7 +63,7 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
   transition/recovery checks in `change-with-confidence`.
 - Review verified lessons at the end of a substantive slice and before major
   refactors/runtime upgrades. Update the owning canonical skill only when evidence
-  warrants it; record material changes in its changelog. Product decisions and
+  warrants it. Product decisions and
   deployment evidence belong in project instructions and implementation notes.
 - Unexpected failures must reach their identified owner or reporter with enough
   structured evidence to diagnose and recover. An intentionally handled outcome

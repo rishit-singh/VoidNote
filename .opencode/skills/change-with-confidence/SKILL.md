@@ -163,8 +163,7 @@ Use the relevant checks, rather than mechanically adding state machinery everywh
   and verification method. Amend the existing rule; remove or explicitly supersede
   obsolete guidance. Keep tentative findings labeled until verified. Do not turn a
   one-off workaround into a universal rule or weaken a rule simply to pass a check.
-- Maintain a short dated [change log](CHANGELOG.md). Record material rule changes
-  and their reason, not task transcripts, private data or every code edit.
+- Update current guidance directly; Git retains its history.
 - Edit only the canonical skill location allowed in the current mode/scope. Once
   installed, the project skill is canonical; the plan draft becomes a handoff record.
   Report proposed out-of-scope guidance changes rather than silently changing global

@@ -2,10 +2,15 @@ import { manifest } from "agents/skills";
 
 import { contactsSkill } from "./contacts.v1";
 import { conversationSkillV4 } from "./conversation.v4";
+import { conversationCredibilitySkill } from "./conversation-credibility.v1";
+import { conversationDynamicsSkill } from "./conversation-dynamics.v1";
+import { conversationEngagementSkill } from "./conversation-engagement.v1";
 import { creationSkill } from "./creation.v1";
 import { creationSkill as creationSkillV2 } from "./creation.v2";
 import { creationSkill as creationSkillV3 } from "./creation.v3";
+import { creationSkillV4 } from "./creation.v4";
 import { groundedAssistantIdentity, groundedConversationSkill } from "./grounding.v5";
+import { assistantIdentityV7 } from "./identity.v7";
 import { meetingEvidenceSkill } from "./meeting-evidence.v1";
 import { meetingEvidenceSkillV3 } from "./meeting-evidence.v3";
 import { memorySkill } from "./memory.v1";
@@ -60,6 +65,17 @@ export const assistantSkillVersions = {
     researchDispatchSkillV6,
     selectiveConversationSkillV6,
   ],
+  "assistant-skills-v7": [
+    meetingEvidenceSkillV3,
+    contactsSkill,
+    creationSkillV4,
+    memorySkillV2,
+    researchDispatchSkillV6,
+    selectiveConversationSkillV6,
+    conversationCredibilitySkill,
+    conversationEngagementSkill,
+    conversationDynamicsSkill,
+  ],
 } as const;
 
 export function loadAssistantSkills(version: string) {
@@ -69,7 +85,8 @@ export function loadAssistantSkills(version: string) {
     version !== "assistant-skills-v3" &&
     version !== "assistant-skills-v4" &&
     version !== "assistant-skills-v5" &&
-    version !== "assistant-skills-v6"
+    version !== "assistant-skills-v6" &&
+    version !== "assistant-skills-v7"
   ) {
     throw new Error("Unsupported assistant skill version.");
   }
@@ -103,6 +120,10 @@ Only application tools can read or change application state. Skills describe beh
 Be clear about drafts versus saved artifacts, historical memory versus current evidence, and queued work versus completed results. Ask one focused question when an unresolved identity or required input blocks the task.`;
 
 export function assistantIdentityForVersion(version: string): string {
+  if (version === "assistant-skills-v7") {
+    return assistantIdentityV7;
+  }
+
   if (version === "assistant-skills-v5") {
     return groundedAssistantIdentity;
   }

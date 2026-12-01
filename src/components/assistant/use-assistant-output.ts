@@ -266,7 +266,7 @@ export function useAssistantOutput({
   disabled,
 }: {
   workspaceId: string;
-  noteId: string;
+  noteId: string | null;
   threadId: string;
   activeTurn: AssistantTurn | null | undefined;
   disabled: boolean;

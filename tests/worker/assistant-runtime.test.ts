@@ -1253,6 +1253,133 @@ void test(
 );
 
 void test(
+  "v7 preserves a bounded artifact save after near-context evidence reads and runs it once",
+  { timeout: 30_000 },
+  async (t) => {
+    const reads = Array.from({ length: 4 }, (_, index) => [
+      {
+        name: "notes_get",
+        input: { noteId, section: "transcript", ...(index ? { cursor: `cursor-${index}` } : {}) },
+      },
+    ]);
+    const outputs = Array.from({ length: 4 }, () => ({
+      summary: "Read transcript evidence.",
+      data: { text: "x".repeat(15_000) },
+      sources: [{ kind: "note" as const, id: noteId, label: "Meeting", revision: 1 }],
+    }));
+    const worker = fixture(t, {
+      skillVersion: "assistant-skills-v7",
+      maxSteps: 8,
+      userText: "Save these questions as a note.",
+      toolSteps: [
+        ...reads,
+        [
+          {
+            name: "artifact_create",
+            input: {
+              kind: "note",
+              noteId: null,
+              name: "Questions",
+              mediaType: "text/plain",
+              content: "Question one?",
+              sourceRefs: [],
+            },
+          },
+        ],
+        [],
+      ],
+      toolOutputs: [
+        ...outputs,
+        {
+          summary: "Saved note: Questions.",
+          data: { id: noteId },
+          sources: [{ kind: "artifact", id: noteId, label: "Questions", revision: 1 }],
+        },
+      ],
+      finalText: "Saved the questions as a note.",
+    });
+    await worker.dispatch("/start");
+    await worker.settled();
+
+    assert.equal(worker.status(), "succeeded");
+    assert.equal(
+      worker.toolCalls.filter((call) => z.array(z.unknown()).parse(call)[0] === "artifact_create")
+        .length,
+      1,
+      JSON.stringify({
+        toolCalls: worker.toolCalls,
+        modelCalls: worker.modelCalls.length,
+        lastTools: (worker.modelCalls[4] as { tools?: unknown[] } | undefined)?.tools?.map(
+          (entry) => (entry as { function?: { name: string } }).function?.name,
+        ),
+        failures: worker.failures,
+        lastRequestBytes: new TextEncoder().encode(JSON.stringify(worker.modelCalls[4])).byteLength,
+      }),
+    );
+    assert.equal(worker.modelCalls.length, 6, "one final acknowledgement step remains");
+    const saveRequest = z
+      .object({
+        tools: z.array(z.object({ function: z.object({ name: z.string() }) })),
+      })
+      .parse(worker.modelCalls[4]);
+    assert.deepEqual(
+      saveRequest.tools.map((entry) => entry.function.name),
+      ["artifact_create"],
+    );
+  },
+);
+
+void test(
+  "v7 rejects an unknown sourceRef before write dispatch and permits a later valid save",
+  { timeout: 30_000 },
+  async (t) => {
+    const artifact = {
+      kind: "note",
+      noteId: null,
+      name: "Questions",
+      mediaType: "text/plain",
+      content: "Question one?",
+    };
+    const worker = fixture(t, {
+      skillVersion: "assistant-skills-v7",
+      toolSteps: [
+        [
+          {
+            name: "artifact_create",
+            input: { ...artifact, sourceRefs: ["unknown-source-ref"] },
+          },
+          { name: "artifact_create", input: { ...artifact, sourceRefs: [] } },
+        ],
+        [],
+      ],
+      toolOutputs: [
+        {
+          summary: "Saved note: Questions.",
+          data: { id: noteId },
+          sources: [{ kind: "artifact", id: noteId, label: "Questions", revision: 1 }],
+        },
+      ],
+      finalText: "Saved the questions as a note.",
+    });
+    await worker.dispatch("/start");
+    await worker.settled();
+
+    assert.equal(worker.status(), "succeeded");
+    assert.equal(
+      worker.toolCalls.filter((call) => z.array(z.unknown()).parse(call)[0] === "artifact_create")
+        .length,
+      1,
+      "the invalid reference is rejected before reaching the service",
+    );
+    const completion = z
+      .object({ tools: z.array(assistantToolResultSchema) })
+      .parse(worker.completions[0]);
+    assert.equal(completion.tools[0]?.status, "failed");
+    assert.equal(completion.tools[1]?.status, "succeeded");
+  },
+);
+
+void test(
   "evidence reads followed only by an investigation introduction fail instead of publishing as an answer",
   { timeout: 30_000 },
   async (t) => {

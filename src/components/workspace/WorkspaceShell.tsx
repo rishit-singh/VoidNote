@@ -3,7 +3,14 @@
 import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { ExitIcon, GearIcon, HomeIcon, PersonIcon, PlusIcon } from "@radix-ui/react-icons";
+import {
+  ExitIcon,
+  GearIcon,
+  HomeIcon,
+  PersonIcon,
+  PlusIcon,
+  ChatBubbleIcon,
+} from "@radix-ui/react-icons";
 
 import { SignIn } from "@/components/SignIn";
 import { LandingPage } from "@/components/landing/LandingPage";
@@ -30,6 +37,7 @@ import { ActivityCenter } from "@/components/activity/ActivityCenter";
 const navigation = [
   { href: "/", label: "Home", icon: HomeIcon },
   { href: "/profiles", label: "Profiles", icon: PersonIcon },
+  { href: "/ask", label: "Ask", icon: ChatBubbleIcon },
   { href: "/settings", label: "Settings", icon: GearIcon },
 ] as const;
 
@@ -37,6 +45,7 @@ function activeSection(path: string) {
   if (path.startsWith("/my-profile")) return "/my-profile";
   if (path.startsWith("/profiles")) return "/profiles";
   if (path.startsWith("/settings")) return "/settings";
+  if (path.startsWith("/ask")) return "/ask";
   return "/";
 }
 
@@ -269,11 +278,13 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
               ? "My profile"
               : pathname.startsWith("/notes/")
                 ? "Note editor"
-                : selectedSection === "/profiles"
-                  ? "Profiles"
-                  : selectedSection === "/settings"
-                    ? "Settings"
-                    : "Notes"
+                : pathname.startsWith("/ask")
+                  ? "Ask"
+                  : selectedSection === "/profiles"
+                    ? "Profiles"
+                    : selectedSection === "/settings"
+                      ? "Settings"
+                      : "Notes"
           }
         >
           <div className="max-h-[20dvh] shrink-0 overflow-y-auto [@media(min-width:761px)]:pr-48">

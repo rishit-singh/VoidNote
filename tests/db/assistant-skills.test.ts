@@ -72,7 +72,48 @@ void test("activation requires an enabled model but ignores obsolete allowance c
       ASSISTANT_BUDGET_ID: "10000000-0000-4000-8000-000000000001",
       ASSISTANT_RATE_VERSION_ID: "10000000-0000-4000-8000-000000000006",
     })?.skillVersion,
-    "assistant-skills-v6",
+    "assistant-skills-v7",
+  );
+});
+
+void test("v7 publishes native analysis skills and source-reference creation without changing v6", async () => {
+  const listing = await loadAssistantSkills("assistant-skills-v7").list();
+  assert.ok(listing.ok);
+  assert.deepEqual(listing.value.invalid, []);
+  const names = listing.value.skills.map((entry) => entry.skill.name);
+  for (const name of [
+    "conversation-credibility",
+    "conversation-engagement",
+    "conversation-dynamics",
+  ]) {
+    const entry = listing.value.skills.find((item) => item.skill.name === name)!;
+    assert.ok(entry, `Native catalog exposes ${name}`);
+    const fixture = entry.resources.find((resource) => resource.path === "evals/fixtures.json");
+    assert.ok(fixture);
+    const resource = await loadAssistantSkills("assistant-skills-v7").readResource(
+      entry.skill.name,
+      fixture.path,
+    );
+    assert.ok(resource.ok);
+    assert.equal(resource.value.encoding, "text");
+    const declared = assistantSkillVersions["assistant-skills-v7"].find(
+      (skill) => skill.name === name,
+    )!;
+    assert.deepEqual(JSON.parse(resource.value.content), declared.fixtures);
+  }
+  for (const skill of assistantSkillVersions["assistant-skills-v7"]) {
+    for (const name of skill.allowedTools) {
+      assert.ok(assistantToolNames.includes(name), `${skill.name} uses registered tool ${name}`);
+    }
+  }
+  assert.equal(new Set(names).size, names.length);
+  assert.equal(assistantSkillVersions["assistant-skills-v6"].length, 6);
+  assert.equal(assistantSkillVersions["assistant-skills-v6"][2].version, "3.0.0");
+  assert.equal(assistantSkillVersions["assistant-skills-v7"][2].version, "4.0.0");
+  assert.match(assistantIdentityForVersion("assistant-skills-v7"), /automatically activate/);
+  assert.doesNotMatch(
+    assistantIdentityForVersion("assistant-skills-v6"),
+    /conversation-credibility/,
   );
 });
 

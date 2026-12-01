@@ -32,7 +32,11 @@ import {
 } from "./workspace-fixture";
 
 /** Mocked client recovery/UI acceptance only; no model or live provider is contacted. */
-async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
+async function assistantFixture(
+  page: Page,
+  workspace: WorkspaceFixture,
+  { standalone = false }: { standalone?: boolean } = {},
+) {
   const note = workspace.seedNote({ title: "Assistant acceptance" });
   const state = {
     thread: null as AssistantThread | null,
@@ -137,21 +141,22 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
           reason: state.enabled ? null : "Assistant isn’t enabled for this workspace.",
         });
       case "/api/assistant.threads":
-        assistantScopeSchema.extend({ noteId: z.uuid().optional() }).strict().parse(raw);
+        assistantScopeSchema.extend({ noteId: z.uuid().nullable().optional() }).strict().parse(raw);
         return ok(owner && state.thread ? [state.thread] : []);
       case "/api/assistant.open": {
         const input = openAssistantThreadSchema.strict().parse(raw);
         expect(owner).toBe(true);
         state.opens.push(input);
-        if (state.thread) expect(input.threadId).toBe(state.thread.id);
-        else
+        if (state.thread?.id !== input.threadId) {
           state.thread = {
             id: input.threadId,
             noteId: input.noteId,
-            title: "Assistant acceptance",
+            title: `Assistant acceptance ${state.opens.length}`,
             createdAt: timestamp,
             updatedAt: timestamp,
           };
+          state.turn = null;
+        }
         return ok(state.thread);
       }
       case "/api/assistant.history": {
@@ -168,7 +173,9 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         state.historyReads++;
         return ok({
           thread: state.thread,
-          messages: input.cursor ? state.earlierMessages : state.messages,
+          messages: (input.cursor ? state.earlierMessages : state.messages).filter(
+            (message) => message.threadId === state.thread?.id,
+          ),
           activeTurn:
             state.turn && ["queued", "running"].includes(state.turn.status) ? state.turn : null,
           latestTurn: state.turn,
@@ -235,7 +242,7 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         return ok(state.turn);
       }
       case "/api/assistant.artifacts":
-        assistantScopeSchema.extend({ noteId: z.uuid().optional() }).strict().parse(raw);
+        assistantScopeSchema.extend({ noteId: z.uuid().nullable().optional() }).strict().parse(raw);
         state.artifactListReads++;
         return ok(
           owner
@@ -253,12 +260,17 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
     }
   });
   const open = async () => {
-    await page.goto(`/notes/${note.id}`);
+    await page.goto(standalone ? "/ask" : `/notes/${note.id}`);
     const panel = page.getByRole("region", { name: "Assistant", exact: true });
-    if (!(await panel.isVisible())) {
-      await page.getByRole("button", { name: "Ask", exact: true }).click();
+    if (standalone) {
+      await expect(panel).toBeVisible();
+    } else {
+      const trigger = page.getByRole("button", { name: "Ask", exact: true });
+      await expect(panel.or(trigger)).toBeVisible();
+      if (!(await panel.isVisible())) {
+        await trigger.click();
+      }
     }
-    await expect(panel).toBeVisible();
     return panel;
   };
   const finish = () => {
@@ -320,6 +332,50 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
   };
   return { state, note, open, finish };
 }
+
+test("standalone Ask opens a null-note thread, sends, reloads, and stops it", async ({
+  page,
+  workspace,
+}) => {
+  const { state, open } = await assistantFixture(page, workspace, { standalone: true });
+  const panel = await open();
+
+  await expect(panel.getByText("Workspace · notes by name")).toBeVisible();
+  await panel.getByRole("button", { name: "New conversation" }).click();
+  const conversationPicker = panel.getByRole("combobox", { name: "Select conversation" });
+  await expect(conversationPicker).toHaveValue("__new__");
+  await panel
+    .getByRole("textbox", { name: "Message Assistant" })
+    .fill("Find notes about the launch.");
+  await panel.getByRole("button", { name: "Send" }).click();
+  await expect.poll(() => state.commands.length).toBe(1);
+  expect(state.opens[0]?.noteId).toBeNull();
+  expect(state.commands[0]?.threadId).toBe(state.thread?.id);
+
+  await conversationPicker.selectOption("__new__");
+  await expect(conversationPicker).toHaveValue("__new__");
+  await panel
+    .getByRole("textbox", { name: "Message Assistant" })
+    .fill("Start a separate workspace conversation.");
+  await conversationPicker.selectOption(state.commands[0]!.threadId);
+  await panel
+    .getByRole("textbox", { name: "Message Assistant" })
+    .fill("Keep this draft on the first thread.");
+  await conversationPicker.selectOption({ label: "Draft conversation" });
+  await expect(panel.getByRole("textbox", { name: "Message Assistant" })).toHaveValue(
+    "Start a separate workspace conversation.",
+  );
+  await panel.getByRole("button", { name: "Send" }).click();
+  await expect.poll(() => state.commands.length).toBe(2);
+  expect(state.opens[1]?.noteId).toBeNull();
+  expect(state.commands[1]?.threadId).not.toBe(state.commands[0]?.threadId);
+
+  await page.reload();
+  await expect(page.getByRole("region", { name: "Assistant", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect.poll(() => state.turn?.status).toBe("cancelled");
+});
 
 test("Ask opens beside the desktop note and keeps its draft in the mobile panel", async ({
   page,

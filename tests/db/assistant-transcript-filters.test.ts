@@ -188,3 +188,100 @@ void it("applies transcript filters before pagination and binds cursors to scope
     (error: { code?: string }) => error.code === "forbidden",
   );
 });
+
+void it("fits bounded byte pages, advances after the last returned passage, and flags truncated text", async () => {
+  const owner = await workspace();
+  const saved = await repository.saveNote(owner.principal, owner.workspaceId, note());
+  const recordings = createRecordingRepository(db);
+  const recordingId = crypto.randomUUID();
+
+  await recordings.initialize(owner.principal, owner.workspaceId, saved.id, {
+    id: recordingId,
+    sha256: "d".repeat(64),
+    bytes: 20,
+    durationSeconds: 60,
+    mimeType: "audio/webm",
+  });
+  await recordings.acknowledge(owner.principal, owner.workspaceId, saved.id, recordingId, 20);
+
+  const run = await recordings.requestProcessing(
+    owner.principal,
+    owner.workspaceId,
+    saved.id,
+    recordingId,
+    crypto.randomUUID(),
+  );
+  await recordings.claimSubmission(owner.workspaceId, run.id);
+  await recordings.bindJob(owner.workspaceId, run.id, crypto.randomUUID());
+  await recordings.publish(owner.workspaceId, run.id, "private/transcript-byte-pages.json", [
+    { start: 0, end: 3, speaker: "SPEAKER_01", text: "a".repeat(900) },
+    { start: 5, end: 8, speaker: "SPEAKER_01", text: "b".repeat(900) },
+    { start: 10, end: 13, speaker: "SPEAKER_01", text: "long " + "c".repeat(8_000) },
+    { start: 15, end: 18, speaker: "SPEAKER_01", text: "d".repeat(900) },
+  ]);
+
+  const input = { noteId: saved.id, runId: run.id, speakerLabel: "SPEAKER_01", limit: 10 };
+  const complete = await readAssistantTranscriptEvidence(
+    db,
+    owner.principal,
+    owner.workspaceId,
+    input,
+  );
+  const expectedIds = complete.passages.map((passage) => passage.id);
+  const byteLimit = 3_000;
+  const collected: string[] = [];
+  let cursor: string | null = null;
+  let firstCursor: string | null = null;
+  let firstPageSize = 0;
+
+  do {
+    const page = await readAssistantTranscriptEvidence(
+      db,
+      owner.principal,
+      owner.workspaceId,
+      { ...input, limit: cursor ? 3 : input.limit, ...(cursor ? { cursor } : {}) },
+      byteLimit,
+    );
+    const serializedBytes = new TextEncoder().encode(JSON.stringify(page)).byteLength;
+
+    assert.ok(serializedBytes <= byteLimit, `page was ${serializedBytes} bytes`);
+    assert.ok(page.passages.length > 0, "bounded pagination makes forward progress");
+
+    if (!collected.length) {
+      firstPageSize = page.passages.length;
+      assert.ok(page.nextCursor);
+      firstCursor = page.nextCursor;
+    } else if (collected.length === firstPageSize) {
+      assert.equal(
+        page.passages[0]?.id,
+        expectedIds[firstPageSize],
+        "the cursor resumes immediately after the last passage returned",
+      );
+    }
+
+    collected.push(...page.passages.map((passage) => passage.id));
+
+    const longPassage = page.passages.find((passage) => passage.id === expectedIds[2]);
+
+    if (longPassage) {
+      assert.equal(longPassage.truncated, true);
+      assert.ok(longPassage.text.length < 3_000);
+    }
+
+    cursor = page.nextCursor ?? null;
+  } while (cursor);
+
+  assert.deepEqual(collected, expectedIds);
+  assert.equal(new Set(collected).size, expectedIds.length);
+
+  await assert.rejects(
+    readAssistantTranscriptEvidence(
+      db,
+      owner.principal,
+      owner.workspaceId,
+      { ...input, speakerLabel: "SPEAKER_02", cursor: firstCursor! },
+      byteLimit,
+    ),
+    (error: { code?: string }) => error.code === "invalid_cursor",
+  );
+});

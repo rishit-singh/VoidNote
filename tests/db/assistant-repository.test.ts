@@ -82,6 +82,40 @@ function artifactInput(overrides: Partial<CreateAssistantArtifact> = {}): Create
 }
 
 void describe("assistant persistence and execution fences", () => {
+  void it("distinguishes standalone null filters from note filters and omitted filters", async () => {
+    const f = await fixture();
+    const standalone = await assistant.openThread(f.principal, f.workspaceId, randomUUID(), null);
+    const standaloneArtifact = await assistant.createArtifact(
+      f.principal,
+      f.workspaceId,
+      artifactInput(),
+    );
+    const noteArtifact = await assistant.createArtifact(
+      f.principal,
+      f.workspaceId,
+      artifactInput({ noteId: f.note.id }),
+    );
+
+    assert.deepEqual(
+      (await assistant.listThreads(f.principal, f.workspaceId, null)).map((item) => item.id),
+      [standalone.id],
+    );
+    assert.deepEqual(
+      (await assistant.listThreads(f.principal, f.workspaceId, f.note.id)).map((item) => item.id),
+      [f.thread.id],
+    );
+    assert.equal((await assistant.listThreads(f.principal, f.workspaceId)).length, 2);
+    assert.deepEqual(
+      (await assistant.listArtifacts(f.principal, f.workspaceId, null)).map((item) => item.id),
+      [standaloneArtifact.id],
+    );
+    assert.deepEqual(
+      (await assistant.listArtifacts(f.principal, f.workspaceId, f.note.id)).map((item) => item.id),
+      [noteArtifact.id],
+    );
+    assert.equal((await assistant.listArtifacts(f.principal, f.workspaceId)).length, 2);
+  });
+
   void it("thread output follows acceptance sequence across clock regression and enforces live membership", async () => {
     const f = await fixture();
     assert.deepEqual(await assistant.outputThread(f.principal, f.workspaceId, f.thread.id), {

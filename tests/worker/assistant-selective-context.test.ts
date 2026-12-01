@@ -9,14 +9,14 @@ import {
 } from "../../src/ai/assistant/skills";
 import { assistantToolSchemaForVersion } from "../../src/ai/assistant/tools";
 
-void it("pins new admissions to v6 while retaining historical v5 bundle behavior", () => {
+void it("pins new admissions to v7 while retaining historical v5 bundle behavior", () => {
   const environment = {
     ASSISTANT_ENABLED: "true",
     ASSISTANT_MODEL: "@cf/test/model",
     ASSISTANT_BUDGET_ID: crypto.randomUUID(),
     ASSISTANT_RATE_VERSION_ID: crypto.randomUUID(),
   };
-  assert.equal(readAssistantPolicy(environment)?.skillVersion, "assistant-skills-v6");
+  assert.equal(readAssistantPolicy(environment)?.skillVersion, "assistant-skills-v7");
   assert.doesNotThrow(() =>
     assistantPolicySchema.parse({
       ...environment,

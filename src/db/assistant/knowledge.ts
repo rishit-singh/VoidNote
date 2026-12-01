@@ -704,7 +704,7 @@ export function createKnowledgeOperations(db: Database | Transaction) {
     async listArtifacts(
       principal: Principal,
       workspaceId: string,
-      noteId?: string,
+      noteId?: string | null,
     ): Promise<AssistantArtifactListItem[]> {
       if (noteId) {
         idSchema.parse(noteId);
@@ -737,7 +737,11 @@ export function createKnowledgeOperations(db: Database | Transaction) {
             and(
               eq(assistantArtifacts.workspaceId, workspaceId),
               eq(assistantArtifacts.actorId, principal.id),
-              noteId ? eq(assistantArtifacts.noteId, noteId) : undefined,
+              noteId === undefined
+                ? undefined
+                : noteId === null
+                  ? isNull(assistantArtifacts.noteId)
+                  : eq(assistantArtifacts.noteId, noteId),
               or(isNull(assistantArtifacts.noteId), isNull(notes.deletedAt)),
             ),
           )

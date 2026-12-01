@@ -1,7 +1,7 @@
 "use client";
 
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowUp, Maximize2, Minimize2, Square, X } from "lucide-react";
+import { ArrowUp, Maximize2, Minimize2, Plus, Square, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -40,6 +40,7 @@ import {
 import { assistantRejectedAdmissionsQueryOptions } from "@/queries/assistant-admissions";
 import {
   pendingAssistant,
+  standaloneRecoveryThreadIds,
   type AssistantRecoveryScope,
   type PendingAssistantTurn,
 } from "@/stores/pending-assistant";
@@ -80,7 +81,7 @@ export function AssistantPanel({
   scrollPosition,
 }: {
   workspaceId: string;
-  noteId: string;
+  noteId: string | null;
   onClose?: () => void;
   onComposerReady?: RefCallback<HTMLTextAreaElement>;
   expanded?: boolean;
@@ -124,8 +125,48 @@ function ScopedAssistantPanel({
   scrollPosition?: RefObject<AssistantScrollPosition | null>;
   scrollScope: string;
 }) {
+  const availability = useQuery(assistantAvailabilityQueryOptions(workspaceId));
+  const threads = useQuery(assistantThreadsQueryOptions(workspaceId, noteId));
+  const latestThread = [...(threads.data ?? [])].sort((left, right) =>
+    right.updatedAt.localeCompare(left.updatedAt),
+  )[0];
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [newThreadId, setNewThreadId] = useState<string | null>(null);
+  let localRecoveryThreadIds: string[] = [];
+  let recoveryDiscoveryError: Error | null = null;
+  if (noteId === null) {
+    try {
+      localRecoveryThreadIds = standaloneRecoveryThreadIds({ userId, workspaceId });
+    } catch (failure) {
+      recoveryDiscoveryError =
+        failure instanceof Error ? failure : new Error("Saved Ask recovery is unavailable.");
+    }
+  }
+  const recoveryDiscoveryFailed = recoveryDiscoveryError !== null;
+  const candidateThreadId =
+    noteId === null
+      ? (newThreadId ?? selectedThreadId ?? latestThread?.id ?? "")
+      : (latestThread?.id ?? "");
+  const autoThreadId = useMemo(
+    () =>
+      noteId === null && threads.isSuccess && !candidateThreadId && !recoveryDiscoveryFailed
+        ? crypto.randomUUID()
+        : "",
+    [candidateThreadId, noteId, recoveryDiscoveryFailed, threads.isSuccess],
+  );
+  const recoveryThreadId = candidateThreadId || autoThreadId;
   const scope = useMemo(() => ({ userId, workspaceId, noteId }), [userId, workspaceId, noteId]);
-  const recovery = useMemo(() => pendingAssistant(scope), [scope]);
+  const recoveryScope = useMemo(
+    () =>
+      noteId === null
+        ? {
+            ...scope,
+            threadId: recoveryThreadId || "00000000-0000-4000-8000-000000000000",
+          }
+        : scope,
+    [noteId, recoveryThreadId, scope],
+  );
+  const recovery = useMemo(() => pendingAssistant(recoveryScope), [recoveryScope]);
   const local = useSyncExternalStore(
     recovery.subscribe,
     recovery.snapshot,
@@ -139,6 +180,11 @@ function ScopedAssistantPanel({
   );
   const [localError, setLocalError] = useState<string | null>(null);
   const [artifactId, setArtifactId] = useState<string | null>(null);
+  const startNewConversation = useCallback(() => {
+    setSelectedThreadId(null);
+    setNewThreadId(crypto.randomUUID());
+    setArtifactId(null);
+  }, [setArtifactId, setNewThreadId, setSelectedThreadId]);
   const composerId = useId();
   const preserveHistoryPosition = useRef<(() => void) | null>(null);
   const messageScrollRef = useCallback(
@@ -287,13 +333,10 @@ function ScopedAssistantPanel({
   );
   const pending = local.saved?.pending;
   const cancellation = local.saved?.cancellation;
-  const availability = useQuery(assistantAvailabilityQueryOptions(workspaceId));
-  const threads = useQuery(assistantThreadsQueryOptions(workspaceId, noteId));
-  const latestThread = [...(threads.data ?? [])].sort((left, right) =>
-    right.updatedAt.localeCompare(left.updatedAt),
-  )[0];
-  const threadId = pending?.threadId ?? cancellation?.threadId ?? latestThread?.id ?? "";
-  const verifiedThread = !!threadId && !!threads.data?.some((thread) => thread.id === threadId);
+  const threadId = pending?.threadId ?? cancellation?.threadId ?? recoveryThreadId;
+  const verifiedThread =
+    !!threadId &&
+    !!threads.data?.some((thread) => thread.id === threadId && thread.noteId === noteId);
   const history = useInfiniteQuery({
     ...assistantHistoryQueryOptions(workspaceId, threadId),
     enabled: verifiedThread,
@@ -334,12 +377,18 @@ function ScopedAssistantPanel({
   });
   const { mutate: stop, ...stopping } = useMutation({
     mutationFn: (command: { threadId: string; turnId: string }) =>
-      cancelAssistantTurn(scope, command),
+      cancelAssistantTurn(recoveryScope, command),
   });
   const preparing = useMutation({
-    mutationFn: () =>
-      recovery.prepare(threadId || crypto.randomUUID(), recovery.read().draft.generation),
+    mutationFn: (input: { threadId: string; draftGeneration: string }) =>
+      recovery.prepare(input.threadId, input.draftGeneration),
   });
+  const sendingForThread = Boolean(threadId && sending.variables?.threadId === threadId);
+  const stoppingForThread = Boolean(threadId && stopping.variables?.threadId === threadId);
+  const preparingForThread = Boolean(
+    preparing.variables &&
+    (preparing.variables.threadId === threadId || (!threadId && noteId !== null)),
+  );
   const pendingId = pending?.turnId;
   const pendingStatus = pending?.status;
   const cancellationId = cancellation?.turnId;
@@ -350,12 +399,13 @@ function ScopedAssistantPanel({
     activeTurn,
     disabled:
       !!cancellation ||
-      stopping.isPending ||
-      (!!activeTurn && stopping.data?.id === activeTurn.id) ||
+      (stoppingForThread && stopping.isPending) ||
+      (!!activeTurn && stoppingForThread && stopping.data?.id === activeTurn.id) ||
       history.isError ||
       messages.some((message) => message.turnId === activeTurn?.id && message.role === "assistant"),
   });
   const awaitingSnapshot =
+    sendingForThread &&
     sending.isSuccess &&
     isAssistantTurnActive(sending.data) &&
     !messages.some((message) => message.turnId === sending.data.id) &&
@@ -376,20 +426,31 @@ function ScopedAssistantPanel({
     }
   }, [cancellationId, recovery, stop]);
 
-  const error = local.error ?? preparing.error ?? localError;
-  const readError = availability.error ?? threads.error ?? history.error;
+  const error =
+    local.error ??
+    (preparingForThread ? preparing.error : null) ??
+    (sendingForThread ? sending.error : null) ??
+    localError;
+  const readError = availability.error ?? threads.error ?? history.error ?? recoveryDiscoveryError;
   const canSend =
     local.status === "ready" &&
+    !recoveryDiscoveryError &&
     !!local.saved.draft.text.trim() &&
     availability.data?.enabled &&
     threads.isSuccess &&
-    (!threadId || history.isSuccess) &&
+    (!verifiedThread || history.isSuccess) &&
     !active &&
     !pending &&
     !cancellation &&
     !awaitingSnapshot &&
-    !preparing.isPending &&
-    !sending.isPending;
+    !(preparingForThread && preparing.isPending) &&
+    !(sendingForThread && sending.isPending);
+  const prepareCurrentDraft = () => {
+    preparing.mutate({
+      threadId: threadId || crypto.randomUUID(),
+      draftGeneration: recovery.read().draft.generation,
+    });
+  };
   const retryRead = () => {
     void availability.refetch();
     void threads.refetch();
@@ -401,10 +462,16 @@ function ScopedAssistantPanel({
       aria-label="Assistant"
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 [overflow-wrap:anywhere]"
     >
-      <header className="flex shrink-0 items-center justify-between gap-3 pr-6">
+      <header
+        className={`flex shrink-0 items-center justify-between gap-3 ${
+          noteId === null ? "flex-wrap pr-6 sm:flex-nowrap sm:pr-32" : "pr-6"
+        }`}
+      >
         <div className="flex items-center gap-2.5">
           <h2 className="text-sm font-medium">Ask</h2>
-          <p className="text-xs text-muted-foreground">This note</p>
+          <p className="text-xs text-muted-foreground">
+            {noteId === null ? "Workspace · notes by name" : "This note"}
+          </p>
         </div>
         {turn && turn.status !== "succeeded" && (
           <Badge variant={turn.status === "failed" ? "destructive" : "secondary"}>
@@ -412,6 +479,50 @@ function ScopedAssistantPanel({
           </Badge>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1">
+          {noteId === null && (
+            <>
+              <label className="sr-only" htmlFor="assistant-conversation">
+                Select conversation
+              </label>
+              <select
+                id="assistant-conversation"
+                aria-label="Select conversation"
+                className="max-w-48 rounded border bg-background px-2 py-1 text-xs"
+                value={newThreadId ? "__new__" : verifiedThread ? threadId : ""}
+                onChange={(event) => {
+                  if (event.target.value === "__new__") {
+                    startNewConversation();
+                  } else {
+                    setNewThreadId(null);
+                    setSelectedThreadId(event.target.value || null);
+                  }
+                }}
+              >
+                <option value="">Select conversation</option>
+                <option value="__new__">New conversation</option>
+                {(threads.data ?? []).map((thread) => (
+                  <option key={thread.id} value={thread.id}>
+                    {thread.title || "New conversation"}
+                  </option>
+                ))}
+                {localRecoveryThreadIds
+                  .filter((id) => !threads.data?.some((thread) => thread.id === id))
+                  .map((id) => (
+                    <option key={id} value={id}>
+                      Draft conversation
+                    </option>
+                  ))}
+              </select>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="New conversation"
+                onClick={startNewConversation}
+              >
+                <Plus />
+              </Button>
+            </>
+          )}
           {onToggleExpanded && (
             <Button
               variant="ghost"
@@ -530,11 +641,13 @@ function ScopedAssistantPanel({
             <div role="status" aria-live="polite" className="text-xs text-muted-foreground">
               {local.status === "loading" ? "Restoring your saved draft…" : null}
               {active ? "Working in the background. You can close this panel." : null}
-              {sending.isPending ? "Sending your saved message…" : null}
+              {sendingForThread && sending.isPending ? "Sending your saved message…" : null}
               {awaitingSnapshot ? "Message accepted. Checking saved progress…" : null}
-              {stopping.isPending ? "Requesting stop…" : null}
+              {stoppingForThread && stopping.isPending ? "Requesting stop…" : null}
               {turn?.error && !rejectedTurnIds.has(turn.id) && <p>{turn.error}</p>}
-              {stopping.data?.status === "cancelled" && !active ? "Stopped." : null}
+              {stoppingForThread && stopping.data?.status === "cancelled" && !active
+                ? "Stopped."
+                : null}
             </div>
             {verifiedThread && (rejectedAdmissions.length > 0 || rejectedHistory.isError) && (
               <section
@@ -607,7 +720,7 @@ function ScopedAssistantPanel({
                 )}
               </section>
             )}
-            {pending && !sending.isPending && (
+            {pending && !(sendingForThread && sending.isPending) && (
               <Alert variant={pending.status === "rejected" ? "destructive" : "default"}>
                 <AlertDescription>
                   <p>
@@ -632,7 +745,7 @@ function ScopedAssistantPanel({
                 </AlertDescription>
               </Alert>
             )}
-            {stopping.error && (
+            {stoppingForThread && stopping.error && (
               <Alert>
                 <AlertDescription>
                   Stop is not confirmed. Your stop request is saved.
@@ -681,7 +794,7 @@ function ScopedAssistantPanel({
         className="shrink-0"
         onSubmit={(event) => {
           event.preventDefault();
-          if (canSend) preparing.mutate();
+          if (canSend) prepareCurrentDraft();
         }}
       >
         <FieldGroup>
@@ -693,11 +806,11 @@ function ScopedAssistantPanel({
               ref={composerRef}
               id={composerId}
               value={local.saved?.draft.text ?? ""}
-              placeholder="Ask about this note…"
+              placeholder={noteId === null ? "Ask about your workspace…" : "Ask about this note…"}
               maxLength={16_000}
               rows={2}
               className="max-h-32 resize-none"
-              disabled={local.status !== "ready"}
+              disabled={local.status !== "ready" || (noteId === null && !threadId)}
               onChange={(event) => {
                 try {
                   recovery.setDraft(event.target.value);
@@ -713,7 +826,7 @@ function ScopedAssistantPanel({
                   !event.nativeEvent.isComposing
                 ) {
                   event.preventDefault();
-                  if (canSend) preparing.mutate();
+                  if (canSend) prepareCurrentDraft();
                 }
               }}
             />
@@ -725,7 +838,7 @@ function ScopedAssistantPanel({
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={stopping.isPending}
+                    disabled={stoppingForThread && stopping.isPending}
                     onClick={() => stop({ threadId, turnId: turn.id })}
                   >
                     <Square data-icon="inline-start" />

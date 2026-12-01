@@ -149,7 +149,7 @@ export function createTurnOperations(db: Database) {
     async listThreads(
       principal: Principal,
       workspaceId: string,
-      noteId?: string,
+      noteId?: string | null,
     ): Promise<AssistantThread[]> {
       if (noteId) {
         idSchema.parse(noteId);
@@ -173,7 +173,11 @@ export function createTurnOperations(db: Database) {
             and(
               eq(assistantThreads.workspaceId, workspaceId),
               eq(assistantThreads.actorId, principal.id),
-              noteId ? eq(assistantThreads.noteId, noteId) : undefined,
+              noteId === undefined
+                ? undefined
+                : noteId === null
+                  ? isNull(assistantThreads.noteId)
+                  : eq(assistantThreads.noteId, noteId),
               or(isNull(assistantThreads.noteId), isNull(notes.deletedAt)),
             ),
           )

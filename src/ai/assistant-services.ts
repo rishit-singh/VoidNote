@@ -152,7 +152,9 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
       const readers = createAssistantReaders(env, current.principal, context.workspaceId);
 
-      const usesV6AssistantTools = current.policy.skillVersion === "assistant-skills-v6";
+      const usesV6AssistantTools = ["assistant-skills-v6", "assistant-skills-v7"].includes(
+        current.policy.skillVersion,
+      );
 
       if (!assistantToolNamesForVersion(current.policy.skillVersion).includes(name)) {
         throw new WorkspaceError("forbidden", "Tool is not available to this pinned turn.");
@@ -190,28 +192,15 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
         case "transcript_read": {
           const input = assistantToolSchemasV6.transcript_read.parse(value);
 
-          let limit = input.limit;
-
-          let result;
-
-          do {
-            result = await withJobDatabase(env, (db) =>
-              readAssistantTranscriptEvidence(db, current.principal, context.workspaceId, {
-                ...input,
-                limit,
-              }),
-            );
-
-            if (
-              new TextEncoder().encode(JSON.stringify(result)).byteLength <=
-                current.policy.maxToolResultBytes / 2 ||
-              limit === 1
-            ) {
-              break;
-            }
-
-            limit = Math.max(1, Math.floor(limit / 2));
-          } while (limit >= 1);
+          const result = await withJobDatabase(env, (db) =>
+            readAssistantTranscriptEvidence(
+              db,
+              current.principal,
+              context.workspaceId,
+              input,
+              current.policy.maxToolResultBytes / 2,
+            ),
+          );
 
           return {
             summary: `Read ${result.passages.length} passages in the requested transcript scope.`,
@@ -317,7 +306,10 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
         case "research_get":
         case "research_status": {
-          if (name === "research_status" && current.policy.skillVersion !== "assistant-skills-v6") {
+          if (
+            name === "research_status" &&
+            !["assistant-skills-v6", "assistant-skills-v7"].includes(current.policy.skillVersion)
+          ) {
             const input = assistantToolSchemas.research_status.parse(value);
 
             const batch = await withJobDatabase(env, (db) =>

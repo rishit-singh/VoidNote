@@ -100,7 +100,7 @@ const changeSchema = z.object({
   ]),
   workspaceId: z.uuid(),
   id: z.uuid().optional(),
-  noteId: z.uuid().optional(),
+  noteId: z.uuid().nullable().optional(),
   runId: z.uuid().optional(),
   kind: z.literal("turn-accepted").optional(),
 });

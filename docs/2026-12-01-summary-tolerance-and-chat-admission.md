@@ -11,8 +11,8 @@ new provider calls, or replay of uncertain operations.
 The subsequent user instruction authorizes staging delivery. Production promotion
 remains unauthorized. The staging rollout starts from `b79a5ea` with
 `ASSISTANT_NATIVE_ACCEPTANCE` false in every environment.
-Native acceptance is therefore **not yet enabled or accepted in the deployed
-product**. Tests with controlled providers do not establish hosted latency.
+Native acceptance was subsequently enabled in staging by phase two below.
+Tests with controlled providers do not establish hosted latency.
 
 Local implementation and scoped verification are complete. Independent final
 review cleared all identified blockers, including pagination-safe lost-ACK
@@ -162,8 +162,8 @@ cache correction are complete. The final built-preview run passed all 19 Ask,
 layout and archive scenarios. These browser checks use controlled API fixtures,
 not hosted authentication or model providers.
 
-No hosted native-admission acceptance, new provider call, deployment, or
-first-visible-text measurement has been performed for this revision.
+The local checks above did not perform hosted model acceptance or measure
+first-visible-text latency. Subsequent staging delivery is recorded below.
 
 Staging delivery is now authorized through the existing staging CI workflow:
 first deploy the compatible gateway with native acceptance off, then enable it
@@ -178,6 +178,15 @@ CI run `46618247012` deployed commit
 Cloudflare reports 100% on that version. Authenticated reads of existing threads,
 history and the rejection archive passed, with no model turn submitted.
 
-Phase two now selects native acceptance only in `env.staging`. The base,
-development and production flags remain false. Its CI deployment and post-cutover
-authenticated read checks are pending.
+### Staging phase two
+
+CI run `46619674025` deployed commit
+`b7d253b7e3f909f4d6cc4d5f355c790d20ee2c5a` as Cloudflare version
+`1f1d1df9-af91-4758-a04b-b4749ceaff1e`. Its delivery artifact confirms successful
+deployment and health smoke; all CI gates passed. Native acceptance is selected
+only in `env.staging`; the base, development and production flags remain false.
+Dedicated post-cutover authenticated read checks remain pending.
+
+Later user-originated Sales Call turns exposed retrieval exhausting the context
+allowance before artifact creation. The new standalone Ask slice records this
+separate failure and acceptance work in `2026-12-01-standalone-ask.md`.

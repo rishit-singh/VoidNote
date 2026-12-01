@@ -1,5 +1,3 @@
-import { Buffer } from "node:buffer";
-
 import { and, asc, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 
@@ -58,7 +56,11 @@ function normalizedFilter(value: Input, workspaceId: string, selectedRunId: stri
 }
 
 function encodeCursor(filter: string, cursor: Cursor): string {
-  return Buffer.from(JSON.stringify({ filter, ...cursor })).toString("base64url");
+  const bytes = new TextEncoder().encode(JSON.stringify({ filter, ...cursor }));
+
+  const binary = String.fromCharCode(...bytes);
+
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
 function decodeCursor(value: string | undefined, filter: string): Cursor | undefined {
@@ -71,7 +73,15 @@ function decodeCursor(value: string | undefined, filter: string): Cursor | undef
       throw new Error();
     }
 
-    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as {
+    const base64 = value.replaceAll("-", "+").replaceAll("_", "/");
+
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+
+    const binary = atob(padded);
+
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
       filter: string;
       sequence: number;
       orderKey: string;
@@ -104,6 +114,7 @@ export async function readAssistantTranscriptEvidence(
   principal: Principal,
   workspaceId: string,
   rawInput: unknown,
+  maxBytes = Number.POSITIVE_INFINITY,
 ) {
   const input = inputSchema.parse(rawInput);
 
@@ -263,8 +274,6 @@ export async function readAssistantTranscriptEvidence(
 
     const page = rows.slice(0, input.limit);
 
-    const last = page.at(-1);
-
     const [after] = await tx
       .select({ generation: processingRuns.transcriptGeneration })
       .from(processingRuns)
@@ -290,6 +299,101 @@ export async function readAssistantTranscriptEvidence(
       sourceUtteranceId: item.sourceUtteranceId,
     }));
 
+    const passages = page.map((item) => ({
+      id: item.id,
+      sourceUtteranceId: item.sourceUtteranceId,
+      personId: item.personId,
+      speakerLabel: item.speakerLabel,
+      personName: item.personName,
+      revision: item.revision,
+      attributionRevision: item.attributionRevision,
+      startSeconds: item.startSeconds,
+      endSeconds: item.endSeconds,
+      text: item.text.slice(0, 3000),
+      truncated: item.text.length > 3000,
+    }));
+
+    const cursors = page.map((item) =>
+      encodeCursor(filterIdentity, {
+        sequence: item.sequence,
+        orderKey: item.orderKey,
+        id: item.id,
+        generation: run.generation,
+      }),
+    );
+
+    let count = page.length;
+
+    while (count > 1) {
+      const candidate = {
+        appliedFilters: {
+          noteId: input.noteId,
+          runId: run.id,
+          ...(input.startSeconds !== undefined ? { startSeconds: input.startSeconds } : {}),
+          ...(input.endSeconds !== undefined ? { endSeconds: input.endSeconds } : {}),
+          ...(input.personId ? { personId: input.personId } : {}),
+          ...(input.speakerLabel ? { speakerLabel: input.speakerLabel } : {}),
+        },
+        generation: run.generation,
+        passages: passages.slice(0, count),
+        sources: sources.slice(0, count),
+        coverage: "partial-page" as const,
+        nextCursor: cursors[count - 1],
+      };
+
+      if (new TextEncoder().encode(JSON.stringify(candidate)).byteLength <= maxBytes) {
+        break;
+      }
+
+      count = Math.max(1, Math.floor(count / 2));
+    }
+
+    if (count === 1 && Number.isFinite(maxBytes)) {
+      const firstPassage = passages[0]!;
+
+      let low = 0;
+
+      let high = firstPassage.text.length;
+
+      while (low < high) {
+        const length = Math.ceil((low + high) / 2);
+
+        const candidate = {
+          appliedFilters: {
+            noteId: input.noteId,
+            runId: run.id,
+            ...(input.startSeconds !== undefined ? { startSeconds: input.startSeconds } : {}),
+            ...(input.endSeconds !== undefined ? { endSeconds: input.endSeconds } : {}),
+            ...(input.personId ? { personId: input.personId } : {}),
+            ...(input.speakerLabel ? { speakerLabel: input.speakerLabel } : {}),
+          },
+          generation: run.generation,
+          passages: [
+            { ...firstPassage, text: firstPassage.text.slice(0, length), truncated: true },
+          ],
+          sources: sources.slice(0, 1),
+          coverage: "partial-page" as const,
+          nextCursor: cursors[0],
+        };
+
+        if (new TextEncoder().encode(JSON.stringify(candidate)).byteLength <= maxBytes) {
+          low = length;
+        } else {
+          high = length - 1;
+        }
+      }
+
+      if (low < firstPassage.text.length) {
+        passages[0] = {
+          ...firstPassage,
+          text: firstPassage.text.slice(0, low),
+          truncated: true,
+        };
+      }
+    }
+
+    const hasMore = rows.length > input.limit || count < page.length;
+
     return {
       appliedFilters: {
         noteId: input.noteId,
@@ -300,30 +404,10 @@ export async function readAssistantTranscriptEvidence(
         ...(input.speakerLabel ? { speakerLabel: input.speakerLabel } : {}),
       },
       generation: run.generation,
-      passages: page.map((item) => ({
-        id: item.id,
-        sourceUtteranceId: item.sourceUtteranceId,
-        personId: item.personId,
-        speakerLabel: item.speakerLabel,
-        personName: item.personName,
-        revision: item.revision,
-        attributionRevision: item.attributionRevision,
-        startSeconds: item.startSeconds,
-        endSeconds: item.endSeconds,
-        text: item.text.slice(0, 3000),
-        truncated: item.text.length > 3000,
-      })),
-      sources,
-      coverage: rows.length > input.limit ? "partial-page" : cursor ? "final-page" : "complete",
-      nextCursor:
-        rows.length > input.limit && last
-          ? encodeCursor(filterIdentity, {
-              sequence: last.sequence,
-              orderKey: last.orderKey,
-              id: last.id,
-              generation: run.generation,
-            })
-          : null,
+      passages: passages.slice(0, count),
+      sources: sources.slice(0, count),
+      coverage: hasMore ? "partial-page" : cursor ? "final-page" : "complete",
+      nextCursor: hasMore ? cursors[count - 1] : null,
     };
   });
 }

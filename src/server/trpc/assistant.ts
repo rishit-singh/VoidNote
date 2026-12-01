@@ -131,7 +131,7 @@ export const assistantRouter = router({
       });
     }),
   threads: procedure
-    .input(assistantScopeSchema.extend({ noteId: z.uuid().optional() }))
+    .input(assistantScopeSchema.extend({ noteId: z.uuid().nullable().optional() }))
     .output(z.array(assistantThreadSchema))
     .query(({ ctx, input }) =>
       repository((repo) => repo.listThreads(ctx.principal, input.workspaceId, input.noteId)),
@@ -230,7 +230,7 @@ export const assistantRouter = router({
       return turn;
     }),
   artifacts: procedure
-    .input(assistantScopeSchema.extend({ noteId: z.uuid().optional() }))
+    .input(assistantScopeSchema.extend({ noteId: z.uuid().nullable().optional() }))
     .output(z.array(assistantArtifactListItemSchema))
     .query(({ ctx, input }) =>
       repository((repo) => repo.listArtifacts(ctx.principal, input.workspaceId, input.noteId)),

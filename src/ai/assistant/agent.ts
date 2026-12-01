@@ -64,6 +64,14 @@ import {
   readAssistantOutputRange,
   readAssistantOutputText,
 } from "./output";
+import {
+  canReserveArtifactSave,
+  clearTurnReferences,
+  resolveSourceReferences,
+  resolveTranscriptCursor,
+  storeSourceReferences,
+  storeTranscriptCursor,
+} from "./runtime-references";
 import type {
   AssistantCompletion,
   AssistantExecution,
@@ -1280,7 +1288,8 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     // Uncovered recent tail and the latest accepted user text remain verbatim.
     const grounded =
       policy.skillVersion === "assistant-skills-v5" ||
-      policy.skillVersion === "assistant-skills-v6";
+      policy.skillVersion === "assistant-skills-v6" ||
+      policy.skillVersion === "assistant-skills-v7";
 
     const priorHistory = history.filter((message) => message.turnId !== input.turnId);
 
@@ -1352,7 +1361,10 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       });
     }
 
-    if (policy.skillVersion === "assistant-skills-v6") {
+    if (
+      policy.skillVersion === "assistant-skills-v6" ||
+      policy.skillVersion === "assistant-skills-v7"
+    ) {
       // This is routing/authorization scope, not preloaded evidence. In
       // particular, note and thread IDs do not establish their contents.
       messages.push({
@@ -1370,7 +1382,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
     messages.push({ role: "user", content: execution.text });
     const continuity =
-      policy.skillVersion === "assistant-skills-v6"
+      policy.skillVersion === "assistant-skills-v6" || policy.skillVersion === "assistant-skills-v7"
         ? "Use prior conversation only to interpret references and preserve relevant user instructions. Historical observations are not current facts, and a requested action is not permission to repeat an earlier completed or uncertain mutation. Read only relevant authorized evidence; do not ask again for already-requested reads."
         : grounded
           ? "Use earlier user messages to understand the ongoing request, retaining relevant instructions unless superseded. Earlier assistant replies and derived summaries are historical observations, not proof of current application state. The application has loaded the current context_read result before this model request; use it as starting evidence. Do not repeat earlier mutations or create memories from derived summaries automatically."
@@ -1413,31 +1425,61 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
               Boolean(params.tools?.length) &&
               requestBytes + policy.maxToolResultBytes > policy.maxContextBytes;
 
+            const artifactRequestBytes = params.tools?.some(
+              (entry) => entry.name === "artifact_create",
+            )
+              ? new TextEncoder().encode(
+                  JSON.stringify({
+                    ...params,
+                    tools: params.tools.filter((entry) => entry.name === "artifact_create"),
+                    toolChoice: { type: "auto" },
+                  }),
+                ).byteLength
+              : Number.POSITIVE_INFINITY;
+
+            const reserveSave = canReserveArtifactSave({
+              version: policy.skillVersion,
+              contextLimited,
+              requestBytes: artifactRequestBytes,
+              maxContextBytes: policy.maxContextBytes,
+              step: this.#preparedStep,
+              maxSteps: policy.maxSteps,
+              toolCalls: this.#active().toolCalls,
+              maxToolCalls: policy.maxToolCalls,
+              availableTools: params.tools?.map((entry) => entry.name) ?? [],
+            });
+
             if (contextLimited && this.#needsContextRead()) {
               throw new Error("Context is too large for the required grounding read.");
             }
 
-            const request = contextLimited
+            const request = reserveSave
               ? {
                   ...params,
-                  tools: [],
-                  toolChoice: { type: "none" as const },
-                  ...(grounded
-                    ? {
-                        prompt: [
-                          ...params.prompt,
-                          {
-                            role: "system" as const,
-                            content:
-                              "No tools remain available in this step because the context limit was reached. Answer only from evidence already read. State any missing evidence and incomplete work. Do not promise additional reads or print pretend tool calls.",
-                          },
-                        ],
-                      }
-                    : {}),
+                  tools: params.tools!.filter((entry) => entry.name === "artifact_create"),
+                  toolChoice: { type: "auto" as const },
                 }
-              : params;
+              : contextLimited
+                ? {
+                    ...params,
+                    tools: [],
+                    toolChoice: { type: "none" as const },
+                    ...(grounded
+                      ? {
+                          prompt: [
+                            ...params.prompt,
+                            {
+                              role: "system" as const,
+                              content:
+                                "No tools remain available in this step because the context limit was reached. Answer only from evidence already read. State any missing evidence and incomplete work. Do not promise additional reads or print pretend tool calls.",
+                            },
+                          ],
+                        }
+                      : {}),
+                  }
+                : params;
 
-            this.#contextLimitedStep = contextLimited ? this.#preparedStep : -1;
+            this.#contextLimitedStep = contextLimited && !reserveSave ? this.#preparedStep : -1;
 
             await this.#admitRequest(input.turnId, this.#preparedStep, request);
 
@@ -1676,6 +1718,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
     const scope = this.#turnInput();
 
+    const isV7 = this.#active().policy.skillVersion === "assistant-skills-v7";
+
+    const referenceScope = { ...scope, threadId: execution.thread.id };
+
     const operationId = await assistantOperationId({
       ...scope,
       threadId: execution.thread.id,
@@ -1705,6 +1751,32 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     let serviceReturned = false;
 
     try {
+      if (isV7 && name === "artifact_create") {
+        const save = params as { sourceRefs: string[] };
+
+        Object.assign(save, {
+          sources: await resolveSourceReferences(this.ctx.storage, referenceScope, save.sourceRefs),
+        });
+        delete (save as { sourceRefs?: string[] }).sourceRefs;
+      }
+
+      if (isV7 && name === "transcript_read") {
+        const read = params as Record<string, unknown>;
+
+        const filter = JSON.stringify(
+          Object.fromEntries(
+            Object.entries(read).filter(([key]) => key !== "cursor" && key !== "limit"),
+          ),
+        );
+
+        read.cursor = await resolveTranscriptCursor(
+          this.ctx.storage,
+          referenceScope,
+          typeof read.cursor === "string" ? read.cursor : undefined,
+          filter,
+        );
+      }
+
       const output = await this.createServices().executeTool(name, params, {
         ...scope,
         threadId: execution.thread.id,
@@ -1717,12 +1789,54 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
       const modelOutput =
         execution.policy.skillVersion === "assistant-skills-v5" ||
-        execution.policy.skillVersion === "assistant-skills-v6"
+        execution.policy.skillVersion === "assistant-skills-v6" ||
+        isV7
           ? assistantModelEvidence(output)
           : output;
 
+      const compactModelOutput =
+        isV7 && name === "artifact_create"
+          ? { summary: output.summary }
+          : isV7 && modelOutput && typeof modelOutput === "object"
+            ? Object.fromEntries(Object.entries(modelOutput).filter(([key]) => key !== "sources"))
+            : modelOutput;
+
+      if (isV7 && name === "transcript_read") {
+        const data = output.data as { nextCursor?: string | null; appliedFilters?: unknown };
+
+        if (data.nextCursor) {
+          const filter = JSON.stringify(
+            Object.fromEntries(
+              Object.entries(params as Record<string, unknown>).filter(
+                ([key]) => key !== "cursor" && key !== "limit",
+              ),
+            ),
+          );
+
+          const shortCursor = await storeTranscriptCursor(
+            this.ctx.storage,
+            referenceScope,
+            filter,
+            data.nextCursor,
+          );
+
+          if (modelOutput && typeof modelOutput === "object" && "data" in modelOutput) {
+            Object.assign((modelOutput as { data: object }).data, { nextCursor: shortCursor });
+          }
+        }
+      }
+
+      const sourceReferences =
+        isV7 && output.sources.length
+          ? await storeSourceReferences(this.ctx.storage, referenceScope, output.sources)
+          : null;
+
+      const modelResult = sourceReferences
+        ? { ...(compactModelOutput as Record<string, unknown>), sourceRefs: sourceReferences }
+        : compactModelOutput;
+
       if (
-        new TextEncoder().encode(JSON.stringify(modelOutput)).byteLength >
+        new TextEncoder().encode(JSON.stringify(modelResult)).byteLength >
         execution.policy.maxToolResultBytes
       ) {
         if (readTools.has(name)) {
@@ -1762,14 +1876,15 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
       this.#storeTool(result, scope.turnId, invalidatedSources, memoryMutation, profileMutation);
 
-      return modelOutput;
+      return modelResult;
     } catch (error) {
       // Once the service returned, a malformed/oversized acknowledgement or local
       // persistence failure cannot establish that a committed mutation rolled back.
       // V6 research admission is transactional; its post-acceptance callback errors
       // are settled before returning and cannot reach this catch.
       const v6ResearchAdmission =
-        name === "research_dispatch" && execution.policy.skillVersion === "assistant-skills-v6";
+        name === "research_dispatch" &&
+        ["assistant-skills-v6", "assistant-skills-v7"].includes(execution.policy.skillVersion);
 
       if (!serviceReturned && definitiveToolRejection(name, error, v6ResearchAdmission)) {
         const guidance =
@@ -1981,6 +2096,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     if (cancellation.outcome === "not_found" && this.state.active?.turnId === params.turnId) {
       // The application cancellation already committed. No native hook will
       // arrive to clean up a turn that was cancelled before submitMessages.
+      await clearTurnReferences(this.ctx.storage, params.turnId);
       this.setState({ ...this.state, active: null });
     }
   }
@@ -2066,6 +2182,8 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       } else {
         await services.failTurn(params.workspaceId, params.turnId, pending.status, pending.error);
       }
+
+      await clearTurnReferences(this.ctx.storage, params.turnId);
 
       // Another turn cannot start while this export remains pending.
       if (this.state.active?.turnId === params.turnId) {

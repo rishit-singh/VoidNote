@@ -305,6 +305,16 @@ export const assistantToolSchemasV6 = {
     .strict(),
 };
 
+export const assistantToolSchemasV7 = {
+  ...assistantToolSchemasV6,
+  artifact_create: assistantToolSchemasV6.artifact_create
+    .omit({ sources: true })
+    .safeExtend({ sourceRefs: z.array(z.string().min(1).max(80)).max(100) }),
+  transcript_read: transcriptReadInputSchema.safeExtend({
+    cursor: z.string().max(80).optional(),
+  }),
+};
+
 /** Pinned turns retain their original instructions; descriptions never rewrite inputs. */
 export function assistantToolsForVersion(version: string): {
   schemas: Record<AssistantToolName, z.ZodType>;
@@ -363,6 +373,19 @@ export function assistantToolsForVersion(version: string): {
           "Cancel a requested general research run. Stops future work while preserving saved evidence and accounting for already-submitted calls. A cancellation acknowledgement is not proof an external call was stopped.",
         work_list:
           "Find this conversation's research work and outcomes, optionally narrowing to a note or lifecycle status. Use when asked what happened to prior research; do not poll repeatedly within a turn.",
+      },
+    };
+  }
+
+  if (version === "assistant-skills-v7") {
+    return {
+      schemas: assistantToolSchemasV7,
+      descriptions: {
+        ...assistantToolsForVersion("assistant-skills-v6").descriptions,
+        artifact_create:
+          "Save a requested artifact. Cite only source handles returned by this turn's reads.",
+        transcript_read:
+          "Read a bounded transcript range. Follow the short cursor with identical filters; report scoped coverage honestly.",
       },
     };
   }

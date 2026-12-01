@@ -84,7 +84,7 @@ export async function requestAssistantThreadOutputLease(
 /** Socket terminal hints refresh SQL-backed records; they never publish text. */
 export async function refreshAssistantOutput(
   scope: AssistantOutputScope & {
-    noteId: string;
+    noteId: string | null;
     status: "succeeded" | "failed" | "cancelled" | "interrupted";
   },
   runtime = getQueryRuntime(),
@@ -328,7 +328,7 @@ export function assistantAvailabilityQueryOptions(workspaceId: string) {
   );
 }
 
-export function assistantThreadsQueryOptions(workspaceId: string, noteId: string) {
+export function assistantThreadsQueryOptions(workspaceId: string, noteId: string | null) {
   return getQueryRuntime().trpc.assistant.threads.queryOptions(
     { workspaceId, noteId },
     { staleTime: 0, trpc: { abortOnUnmount: true } },
@@ -438,7 +438,7 @@ export function assistantHistoryQueryOptions(workspaceId: string, threadId: stri
   };
 }
 
-export function assistantArtifactsQueryOptions(workspaceId: string, noteId: string) {
+export function assistantArtifactsQueryOptions(workspaceId: string, noteId: string | null) {
   return getQueryRuntime().trpc.assistant.artifacts.queryOptions(
     { workspaceId, noteId },
     {

@@ -26,7 +26,7 @@ import {
   requestAssistantTurn,
 } from "../../src/queries/assistant";
 import { runResearchCommand } from "../../src/queries/research";
-import { pendingAssistant } from "../../src/stores/pending-assistant";
+import { pendingAssistant, standaloneRecoveryThreadIds } from "../../src/stores/pending-assistant";
 import { pendingResearch } from "../../src/stores/pending-research";
 
 function fixture() {
@@ -42,6 +42,10 @@ function fixture() {
       setItem: (key: string, value: string) => {
         values.set(key, value);
       },
+      get length() {
+        return values.size;
+      },
+      key: (index: number) => [...values.keys()][index] ?? null,
     },
   });
   Object.defineProperty(globalThis, "sessionStorage", {
@@ -161,6 +165,174 @@ void it("lost acceptance replays the exact persisted payload after reload and pr
     await reloaded.acknowledge(command);
     assert.equal(reloaded.read().pending?.turnId, next.turnId);
     assert.deepEqual(await reloaded.prepare(f.thread.id, "old-generation"), next);
+  } finally {
+    f.restore();
+  }
+});
+
+void it("standalone recovery is isolated from note v1 drafts and retains exact thread commands", async () => {
+  const f = fixture();
+  try {
+    f.recovery.setDraft("Note-specific draft");
+    const standaloneScope = {
+      userId: f.scope.userId,
+      workspaceId: f.scope.workspaceId,
+      noteId: null,
+      threadId: randomUUID(),
+    };
+    const standalone = pendingAssistant(standaloneScope);
+    standalone.setDraft("Ask about the workspace");
+    const command = await standalone.prepare(
+      standaloneScope.threadId,
+      standalone.read().draft.generation,
+    );
+
+    const reloadedStandalone = pendingAssistant(standaloneScope);
+    assert.deepEqual(reloadedStandalone.read().pending, command);
+    assert.equal(reloadedStandalone.read().pending?.noteId, null);
+    assert.equal(pendingAssistant(f.scope).read().draft.text, "Note-specific draft");
+  } finally {
+    f.restore();
+  }
+});
+
+void it("switching standalone threads preserves independent drafts and exact pending IDs", async () => {
+  const f = fixture();
+  try {
+    const workspaceScope = {
+      userId: f.scope.userId,
+      workspaceId: f.scope.workspaceId,
+      noteId: null,
+    };
+    const firstThreadId = randomUUID();
+    const secondThreadId = randomUUID();
+    const first = pendingAssistant({ ...workspaceScope, threadId: firstThreadId });
+    const second = pendingAssistant({ ...workspaceScope, threadId: secondThreadId });
+
+    first.setDraft("Draft for first thread");
+    second.setDraft("Draft for second thread");
+    assert.equal(
+      pendingAssistant({ ...workspaceScope, threadId: firstThreadId }).read().draft.text,
+      "Draft for first thread",
+    );
+    assert.equal(
+      pendingAssistant({ ...workspaceScope, threadId: secondThreadId }).read().draft.text,
+      "Draft for second thread",
+    );
+    const firstCommand = await first.prepare(firstThreadId, first.read().draft.generation);
+    const secondCommand = await second.prepare(secondThreadId, second.read().draft.generation);
+
+    const reloadedFirst = pendingAssistant({ ...workspaceScope, threadId: firstThreadId });
+    const reloadedSecond = pendingAssistant({ ...workspaceScope, threadId: secondThreadId });
+    assert.deepEqual(reloadedFirst.read().pending, firstCommand);
+    assert.deepEqual(reloadedSecond.read().pending, secondCommand);
+    assert.notEqual(reloadedFirst.read().pending?.turnId, reloadedSecond.read().pending?.turnId);
+
+    await reloadedFirst.acknowledge(firstCommand);
+    reloadedFirst.setDraft("Edited first thread");
+    assert.equal(reloadedSecond.read().pending?.turnId, secondCommand.turnId);
+    assert.equal(reloadedSecond.read().draft.text, "");
+    assert.equal(reloadedFirst.read().draft.text, "Edited first thread");
+  } finally {
+    f.restore();
+  }
+});
+
+void it("rejects commands that target a different standalone recovery thread", async () => {
+  const f = fixture();
+  try {
+    const workspaceScope = {
+      userId: f.scope.userId,
+      workspaceId: f.scope.workspaceId,
+      noteId: null,
+    };
+    const threadId = randomUUID();
+    const recovery = pendingAssistant({ ...workspaceScope, threadId });
+    recovery.setDraft("Thread-specific draft");
+
+    await assert.rejects(
+      recovery.prepare(randomUUID(), recovery.read().draft.generation),
+      /different conversation/,
+    );
+    assert.equal(recovery.read().pending, null);
+    assert.throws(
+      () =>
+        recovery.prepareCancellation({
+          threadId: randomUUID(),
+          turnId: randomUUID(),
+        }),
+      /different conversation/,
+    );
+    assert.equal(recovery.read().draft.text, "Thread-specific draft");
+  } finally {
+    f.restore();
+  }
+});
+
+void it("blocks recovery discovery on corrupt per-thread data without deleting the record", () => {
+  const f = fixture();
+  try {
+    const threadId = randomUUID();
+    const key = `voidnote:assistant:v2:${f.scope.userId}:${f.scope.workspaceId}:${threadId}`;
+    const corruptRecord = "{malformed";
+    f.values.set(key, corruptRecord);
+
+    assert.throws(
+      () =>
+        standaloneRecoveryThreadIds({
+          userId: f.scope.userId,
+          workspaceId: f.scope.workspaceId,
+        }),
+      /local data was kept/,
+    );
+    assert.equal(f.values.get(key), corruptRecord);
+  } finally {
+    f.restore();
+  }
+});
+
+void it("rejects persisted pending commands whose thread differs from their recovery key", () => {
+  const f = fixture();
+  try {
+    const threadId = randomUUID();
+    const key = `voidnote:assistant:v2:${f.scope.userId}:${f.scope.workspaceId}:${threadId}`;
+    const raw = JSON.stringify({
+      userId: f.scope.userId,
+      workspaceId: f.scope.workspaceId,
+      noteId: null,
+      version: 2,
+      threadId,
+      draft: { text: "", generation: "" },
+      pending: {
+        userId: f.scope.userId,
+        workspaceId: f.scope.workspaceId,
+        noteId: null,
+        threadId: randomUUID(),
+        turnId: randomUUID(),
+        text: "Do not replay from another thread",
+        status: "pending",
+        rejection: null,
+      },
+      cancellation: null,
+    });
+    f.values.set(key, raw);
+
+    const recovery = pendingAssistant({
+      userId: f.scope.userId,
+      workspaceId: f.scope.workspaceId,
+      noteId: null,
+      threadId,
+    });
+    assert.throws(() => recovery.read(), /could not be restored/);
+    assert.throws(
+      () =>
+        standaloneRecoveryThreadIds({
+          userId: f.scope.userId,
+          workspaceId: f.scope.workspaceId,
+        }),
+      /local data was kept/,
+    );
+    assert.equal(f.values.get(key), raw);
   } finally {
     f.restore();
   }

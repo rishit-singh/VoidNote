@@ -169,3 +169,15 @@ Staging delivery is now authorized through the existing staging CI workflow:
 first deploy the compatible gateway with native acceptance off, then enable it
 only for staging after that deployment converges and old requests drain. This
 does not authorize new model turns or regeneration of the failed Summary.
+
+### Staging phase one
+
+CI run `46618247012` deployed commit
+`a3762a00996af635038f39e31459cea421159074` as Cloudflare version
+`b91b6174-6ee8-4f56-95bc-a8446377d22f`. All staging CI gates and health smoke passed;
+Cloudflare reports 100% on that version. Authenticated reads of existing threads,
+history and the rejection archive passed, with no model turn submitted.
+
+Phase two now selects native acceptance only in `env.staging`. The base,
+development and production flags remain false. Its CI deployment and post-cutover
+authenticated read checks are pending.

@@ -233,7 +233,7 @@
         "SUMMARY_MODEL": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
         "SUMMARY_REASONING_EFFORT": "none",
         "ASSISTANT_ENABLED": "true",
-        "ASSISTANT_NATIVE_ACCEPTANCE": "false",
+        "ASSISTANT_NATIVE_ACCEPTANCE": "true",
         "ASSISTANT_MODEL": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
         "RESEARCH_ENABLED": "true",
         "RESEARCH_AUTO_ENABLED": "true",

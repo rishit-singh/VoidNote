@@ -37,6 +37,11 @@ const policy = assistantPolicySchema.parse({
   timeoutMs: 10_000,
 });
 const command = { workspaceId, threadId, turnId, actorId, text: "Hello!", policy };
+const nativeHistoryPolicy = assistantPolicySchema.parse({
+  ...policy,
+  skillVersion: "assistant-skills-v7",
+  maxHistoryMessages: 20,
+});
 const timestamp = new Date(0).toISOString();
 const thread = {
   id: threadId,
@@ -124,6 +129,9 @@ function fixture(
     skipTerminalHooks?: boolean;
     exportRejection?: AdmissionExportRejectionReason;
     holdCompletion?: boolean;
+    holdHistory?: boolean;
+    holdHistoryReads?: number[];
+    historyFailure?: boolean;
   } = {},
 ) {
   const calls: string[] = [];
@@ -140,6 +148,17 @@ function fixture(
   const releaseReceipt = Promise.withResolvers<void>();
   const completionStarted = Promise.withResolvers<void>();
   const releaseCompletion = Promise.withResolvers<void>();
+  const historyStarted = Promise.withResolvers<void>();
+  const historyFinished = Promise.withResolvers<void>();
+  const releaseHistory = Promise.withResolvers<void>();
+  const historyReadSignals = new Map<number, PromiseWithResolvers<void>>();
+  const historyFinishSignals = new Map<number, PromiseWithResolvers<void>>();
+  const historyReadGates = new Map<number, PromiseWithResolvers<void>>();
+  for (const readNumber of options.holdHistoryReads ?? []) {
+    historyReadGates.set(readNumber, Promise.withResolvers<void>());
+    historyReadSignals.set(readNumber, Promise.withResolvers<void>());
+    historyFinishSignals.set(readNumber, Promise.withResolvers<void>());
+  }
   const savedAdmissions = new Map<string, AssistantSendReceipt>();
   const outputReaders: Array<ReadableStreamDefaultReader<Uint8Array>> = [];
   let exportOutage = options.exportOutage ?? false;
@@ -147,11 +166,19 @@ function fixture(
   let beforeSubmitFailure = options.beforeSubmitFailure ?? false;
   let afterSubmitFailure = options.afterSubmitFailure ?? false;
   let revoked = false;
+  let historyFailure = options.historyFailure ?? false;
+  let historicalTailChanged = false;
+  const historyReads: Array<{ threadId: string; limit: number }> = [];
+  const historyByThread = new Map<
+    string,
+    import("../../src/contracts/assistant").AssistantMessage[]
+  >();
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   if (!options.holdExport) releaseExport.resolve();
   if (!options.holdNativeReceipt) releaseReceipt.resolve();
   if (!options.holdPrepare) releasePrepare.resolve();
   if (!options.holdCompletion) releaseCompletion.resolve();
+  if (!options.holdHistory) releaseHistory.resolve();
 
   function savedTurn(id: unknown) {
     const saved = savedAdmissions.get(z.uuid().parse(id));
@@ -175,6 +202,18 @@ function fixture(
         await releasePrepare.promise;
         if (revoked) return new Response("Revoked", { status: 403 });
         const input = sendAssistantTurnSchema.parse(args[1]);
+        if (historicalTailChanged) {
+          const rows = historyByThread.get(input.threadId) ?? [];
+          const tail = rows.at(-1);
+          if (tail)
+            rows[rows.length - 1] = {
+              ...tail,
+              id: "10000000-0000-4000-8000-000000000010",
+              text: "Changed by another writer.",
+            };
+          historyByThread.set(input.threadId, rows);
+          historicalTailChanged = false;
+        }
         const existing = savedAdmissions.get(input.turnId);
         if (
           existing &&
@@ -190,7 +229,7 @@ function fixture(
           thread: { ...thread, id: input.threadId },
           existing: existing ? { ...existing, replayed: true } : null,
           acceptanceSequence: savedAdmissions.size + 1,
-          previousMessageId: [...savedAdmissions.values()].at(-1)?.userMessage.id ?? null,
+          previousMessageId: historyByThread.get(input.threadId)?.at(-1)?.id ?? null,
           userMessageId: input.turnId,
         });
       }
@@ -231,7 +270,27 @@ function fixture(
         await releaseReceipt.promise;
 
         return Response.json(null);
-      case "/history":
+      case "/history": {
+        const requestedThreadId = String(args[1]);
+        const limit = Number(args[2]);
+        const readNumber = historyReads.length + 1;
+        historyReads.push({ threadId: requestedThreadId, limit });
+        historyReadSignals.get(readNumber)?.resolve();
+        historyStarted.resolve();
+        await Promise.all([
+          ...(options.holdHistory ? [releaseHistory.promise] : []),
+          ...(historyReadGates.has(readNumber) ? [historyReadGates.get(readNumber)!.promise] : []),
+        ]);
+        if (historyFailure) {
+          historyFinishSignals.get(readNumber)?.resolve();
+          historyFinished.resolve();
+          return new Response("History unavailable", { status: 503 });
+        }
+        const rows = historyByThread.get(requestedThreadId) ?? [];
+        historyFinishSignals.get(readNumber)?.resolve();
+        historyFinished.resolve();
+        return Response.json(rows.slice(-limit));
+      }
       case "/researchCommandAcknowledgements":
         return Response.json([]);
       case "/model":
@@ -256,6 +315,22 @@ function fixture(
         completions.push(args[2]);
         const saved = savedTurn(args[1]);
         if (saved.status !== "cancelled") saved.status = "succeeded";
+        const completion = args[2] as { text: string };
+        const receipt = savedAdmissions.get(saved.id);
+        assert.ok(receipt);
+        const rows = historyByThread.get(receipt.threadId) ?? [];
+        rows.push(receipt.userMessage);
+        rows.push({
+          id: `10000000-0000-4000-8000-${String(rows.length + 1).padStart(12, "0")}`,
+          threadId: receipt.threadId,
+          turnId: saved.id,
+          role: "assistant",
+          text: completion.text,
+          tools: [],
+          sources: [],
+          createdAt: new Date(Date.parse(timestamp) + rows.length + 1).toISOString(),
+        });
+        historyByThread.set(receipt.threadId, rows);
         // Simulate a committed SQL completion whose acknowledgement is delayed.
         completionStarted.resolve();
         await releaseCompletion.promise;
@@ -414,6 +489,55 @@ function fixture(
     calls,
     models,
     completions,
+    historyReads,
+    historyStarted: historyStarted.promise,
+    historyFinished: historyFinished.promise,
+    historyRead: (readNumber: number) => {
+      let signal = historyReadSignals.get(readNumber);
+      if (!signal) {
+        signal = Promise.withResolvers<void>();
+        historyReadSignals.set(readNumber, signal);
+        if (historyReads.length >= readNumber) signal.resolve();
+      }
+      return signal.promise;
+    },
+    historyReadFinished: (readNumber: number) => {
+      let signal = historyFinishSignals.get(readNumber);
+      if (!signal) {
+        signal = Promise.withResolvers<void>();
+        historyFinishSignals.set(readNumber, signal);
+        if (historyReads.length >= readNumber && !historyReadGates.has(readNumber)) {
+          signal.resolve();
+        }
+      }
+      return signal.promise;
+    },
+    armContextSnapshot: () => dispatch("/arm-context-snapshot"),
+    waitContextSnapshot: () =>
+      dispatch("/wait-context-snapshot").then((value) =>
+        z
+          .object({
+            version: z.literal(1),
+            actorId: z.string(),
+            threadId: z.string(),
+            throughMessageId: z.string().nullable(),
+            messages: z.array(z.object({ id: z.string(), text: z.string() })),
+          })
+          .parse(value),
+      ),
+    releaseHistoryRead: (readNumber: number) => {
+      historyReadGates.get(readNumber)?.resolve();
+    },
+    releaseHistory: () => releaseHistory.resolve(),
+    failHistory: () => {
+      historyFailure = true;
+    },
+    restoreHistory: () => {
+      historyFailure = false;
+    },
+    changeHistoricalTail: () => {
+      historicalTailChanged = true;
+    },
     exports,
     savedAdmissions,
     modelStarted: modelStarted.promise,
@@ -452,6 +576,219 @@ function fixture(
       }),
   };
 }
+
+void test(
+  "v7 malformed and scope-mismatched snapshots fall back to authorized history",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("History survives bad snapshots.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    await bounded(worker.waitContextSnapshot(), "initial persisted snapshot");
+
+    await worker.dispatch("/mutate-context", { action: "actor-mismatch" });
+    const secondCommand = {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000008",
+      text: "Different scoped reader.",
+    };
+    await worker.armContextSnapshot();
+    await worker.dispatch("/accept", secondCommand);
+    await bounded(worker.historyRead(2), "scope-mismatch history fallback");
+    await worker.until(() => worker.models.length === 2);
+    assert.match(JSON.stringify(worker.models[1]), /History survives bad snapshots\./);
+    await bounded(worker.waitContextSnapshot(), "persisted scope fallback snapshot");
+    worker.send("Second response.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    await bounded(worker.waitContextSnapshot(), "persisted latest-tail snapshot");
+
+    await worker.dispatch("/mutate-context", { action: "corrupt" });
+    const thirdCommand = {
+      ...secondCommand,
+      turnId: "10000000-0000-4000-8000-000000000009",
+      text: "Corrupt snapshot reader.",
+    };
+    await worker.armContextSnapshot();
+    await worker.dispatch("/accept", thirdCommand);
+    await bounded(worker.historyRead(3), "corrupt snapshot history fallback");
+    await worker.until(() => worker.models.length === 3);
+    assert.match(JSON.stringify(worker.models[2]), /Second response\./);
+    await bounded(worker.waitContextSnapshot(), "persisted corruption fallback");
+    worker.send("Third response.");
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+  },
+);
+
+void test(
+  "v7 background history failure does not block retirement and the next turn can cold-read",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t, { historyFailure: true });
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("Published before failed refresh.");
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    await bounded(worker.historyFinished, "failed background refresh");
+    worker.restoreHistory();
+
+    const next = worker.dispatch("/accept", {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000008",
+      text: "Reload history now.",
+    });
+    await bounded(next, "cold-read admission");
+    await worker.until(() => worker.models.length === 2);
+    assert.equal(worker.historyReads.length, 2);
+    worker.send("Done.");
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+  },
+);
+
+void test(
+  "v7 refresh failure and hold never retain the terminal turn; a cold next turn may read history",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t, { holdHistory: true });
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("Terminal despite history.");
+    worker.finish();
+    await bounded(worker.historyStarted, "held background refresh");
+    assert.equal((await worker.inspect()).state.active, null);
+    const nextCommand = {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000008",
+      text: "Cold history turn.",
+    };
+    const next = worker.dispatch("/accept", nextCommand);
+    await bounded(worker.historyStarted, "cold history read");
+    worker.releaseHistory();
+    await bounded(next, "next turn admission");
+    await worker.until(() => worker.models.length === 2);
+    worker.send("Completed.");
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+  },
+);
+
+void test(
+  "v7 warm cache never bypasses live thread authorization",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("Authorized answer.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    await bounded(worker.waitContextSnapshot(), "persisted authorized snapshot");
+    worker.revoke();
+    const next = await worker.dispatch(
+      "/accept",
+      {
+        ...firstCommand,
+        turnId: "10000000-0000-4000-8000-000000000008",
+        text: "Must reject.",
+      },
+      500,
+    );
+    assert.match(JSON.stringify(next), /revoked|forbidden/i);
+    assert.equal(worker.models.length, 1);
+  },
+);
+
+void test(
+  "v7 warm thread history carries the completed answer into the next model request without SQL history",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("First exact answer.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    const snapshot = await bounded(worker.waitContextSnapshot(), "persisted warm snapshot");
+    assert.equal(snapshot.messages.at(-1)?.text, "First exact answer.");
+    worker.failHistory();
+    assert.equal(worker.historyReads.length, 1);
+
+    const secondCommand = {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000008",
+      text: "Continue from that.",
+    };
+    await worker.dispatch("/accept", secondCommand);
+    await worker.until(() => worker.models.length === 2);
+    const serialized = JSON.stringify(worker.models[1]);
+    assert.match(serialized, /First exact answer\./);
+    assert.equal(serialized.match(/First exact answer\./g)?.length, 1);
+    assert.equal(worker.historyReads.length, 1, "A warm cache must avoid SQL history.");
+    worker.send("Second exact answer.");
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+  },
+);
+
+void test(
+  "v7 cache survives object eviction and a changed history tail forces a SQL reload",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("Persisted answer.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    await bounded(worker.waitContextSnapshot(), "persisted snapshot before eviction");
+    await worker.restart();
+
+    const secondCommand = {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000008",
+      text: "Second question.",
+    };
+    await worker.dispatch("/accept", secondCommand);
+    await worker.until(() => worker.models.length === 2);
+    assert.match(JSON.stringify(worker.models[1]), /Persisted answer\./);
+    worker.send("Second answer.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    await bounded(worker.waitContextSnapshot(), "persisted second-turn snapshot");
+
+    worker.changeHistoricalTail();
+    const thirdCommand = {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000009",
+      text: "Third question.",
+    };
+    await worker.dispatch("/accept", thirdCommand);
+    await worker.until(() => worker.models.length === 3);
+    assert.ok(worker.historyReads.length >= 2, "A stale tail must reload authorized history.");
+    assert.match(JSON.stringify(worker.models[2]), /Changed by another writer\./);
+    worker.send("Third answer.");
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+  },
+);
 
 void test(
   "native acceptance and provisional output proceed while SQL projection is held; exact retries do not infer twice",

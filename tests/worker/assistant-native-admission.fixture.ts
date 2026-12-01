@@ -46,6 +46,43 @@ export class AssistantAgent extends RuntimeFixture {
   readonly instanceId = crypto.randomUUID();
   #skipTerminalHooks = Reflect.get(this.env, "FIXTURE_SKIP_TERMINAL_HOOKS") === "true";
   #skippedTerminalHooks = 0;
+  #contextSnapshotWaiters: Array<PromiseWithResolvers<void>> = [];
+  #observingContextWrites = false;
+
+  armContextSnapshotFixture(): void {
+    this.#contextSnapshotWaiters.push(Promise.withResolvers<void>());
+    this.#observeContextWrites();
+  }
+
+  async waitForContextSnapshotFixture(): Promise<unknown> {
+    const waiter = this.#contextSnapshotWaiters[0];
+    if (!waiter) throw new Error("Thread context snapshot waiter is not armed.");
+    await waiter.promise;
+    this.#contextSnapshotWaiters.shift();
+
+    return this.ctx.storage.get<unknown>("assistant-thread-context:v1");
+  }
+
+  #observeContextWrites() {
+    if (this.#observingContextWrites) return;
+    this.#observingContextWrites = true;
+    const storage = this.ctx.storage;
+    const originalPut = storage.put.bind(storage);
+
+    Reflect.set(storage, "put", async (key: string | Record<string, unknown>, value?: unknown) => {
+      const result =
+        typeof key === "string" ? await originalPut(key, value) : await originalPut(key);
+      const snapshotKey =
+        typeof key === "string"
+          ? key
+          : Object.keys(key).find((entry) => entry === "assistant-thread-context:v1");
+      if (snapshotKey === "assistant-thread-context:v1") {
+        this.#contextSnapshotWaiters[0]?.resolve();
+      }
+
+      return result;
+    });
+  }
 
   override async onChatResponse(result: ChatResponseResult): Promise<void> {
     if (this.#skipTerminalHooks) {
@@ -144,6 +181,23 @@ export class AssistantAgent extends RuntimeFixture {
       skippedTerminalHooks: this.#skippedTerminalHooks,
     });
   }
+
+  async mutateThreadContextFixture(action: "corrupt" | "actor-mismatch") {
+    const key = "assistant-thread-context:v1";
+    const snapshot = await this.ctx.storage.get<Record<string, unknown>>(key);
+
+    if (!snapshot) throw new Error("Thread context snapshot is missing.");
+    if (action === "corrupt") {
+      await this.ctx.storage.put(key, { ...snapshot, messages: "invalid" });
+    } else {
+      await this.ctx.storage.put(key, {
+        ...snapshot,
+        actorId: "10000000-0000-4000-8000-000000000099",
+      });
+    }
+
+    return null;
+  }
 }
 
 type Environment = { ASSISTANT_AGENT: DurableObjectNamespace<AssistantAgent> };
@@ -174,6 +228,20 @@ export default {
           return new Response(await agent.inspectNativeFixture(), {
             headers: { "content-type": "application/json" },
           });
+        case "/arm-context-snapshot":
+          await agent.armContextSnapshotFixture();
+
+          return Response.json(null);
+        case "/wait-context-snapshot":
+          return Response.json(await Promise.resolve(agent.waitForContextSnapshotFixture()));
+        case "/mutate-context":
+          return Response.json(
+            await agent.mutateThreadContextFixture(
+              z
+                .enum(["corrupt", "actor-mismatch"])
+                .parse(z.object({ action: z.string() }).parse(await request.json()).action),
+            ),
+          );
         case "/reconcile":
           await agent.reconcileAssistantAdmission();
 

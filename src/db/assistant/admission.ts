@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import type { AssistantExecution } from "../../ai/assistant";
@@ -10,7 +10,7 @@ import {
   sendAssistantTurnSchema,
 } from "../../contracts/assistant";
 import { AdmissionExportRejectedError } from "../../contracts/assistant/admission";
-import { type Principal, WorkspaceError } from "../../contracts/workspace";
+import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
 import { captureTraceContext, type TraceCarrier, withTraceContext } from "../../telemetry/context";
 import { assistantMessages, assistantThreads, assistantTurns } from "../assistant-schema";
 import type { Database } from "../repository";
@@ -283,6 +283,10 @@ export function createAdmissionOperations(db: Database) {
       workspaceId: string,
       threadId: string,
     ): Promise<void> {
+      idSchema.parse(principal.id);
+      idSchema.parse(workspaceId);
+      idSchema.parse(threadId);
+
       await db.transaction(async (tx) => {
         await authorize(tx, principal, workspaceId);
         await requireThread(tx, principal, workspaceId, threadId);
@@ -305,11 +309,16 @@ export function createAdmissionOperations(db: Database) {
 
       const hash = fingerprint({ actorId: principal.id, ...input });
 
+      idSchema.parse(principal.id);
+      idSchema.parse(workspaceId);
+      idSchema.parse(threadId);
+
       return db.transaction(async (tx) => {
         await authorize(tx, principal, workspaceId);
         await requireThread(tx, principal, workspaceId, threadId);
-        // Read-only preparation uses the same lifecycle lock order as acceptance.
-        // A shared thread lock keeps the tail and active-turn reads consistent.
+
+        // Keep the lifecycle order and shared thread fence used by acceptance.
+        // Revocation/deletion cannot pass these locks while preparation is live.
         const [thread] = await tx
           .select()
           .from(assistantThreads)
@@ -318,11 +327,55 @@ export function createAdmissionOperations(db: Database) {
           )
           .for("share");
 
-        const previous = await existingAdmission(tx, principal, input, hash);
+        if (!thread) {
+          throw new WorkspaceError("not_found", "Conversation not found");
+        }
 
-        if (previous) {
+        const [snapshot] = await tx
+          .select({
+            turnExists: sql<boolean>`exists (
+              select 1 from assistant_turns t
+              where t.workspace_id = ${workspaceId}::uuid and t.id = ${turnId}::uuid
+            )`,
+            pendingTurnId: sql<string | null>`(
+              select t.id from assistant_turns t
+              where t.workspace_id = ${workspaceId}::uuid
+                and t.thread_id = ${threadId}::uuid
+                and t.status in ('queued', 'running')
+              limit 1
+            )`,
+            predecessorId: sql<string | null>`(
+              select m.id from assistant_messages m
+              where m.workspace_id = ${workspaceId}::uuid
+                and m.thread_id = ${threadId}::uuid
+              order by m.sequence desc limit 1
+            )`,
+            predecessorSequence: sql<number | null>`(
+              select m.sequence from assistant_messages m
+              where m.workspace_id = ${workspaceId}::uuid
+                and m.thread_id = ${threadId}::uuid
+              order by m.sequence desc limit 1
+            )`,
+          })
+          .from(assistantThreads)
+          .where(
+            and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
+          )
+          .limit(1);
+
+        if (!snapshot) {
+          throw new Error("Locked conversation snapshot is unavailable");
+        }
+
+        if (snapshot.turnExists) {
+          const previous = await existingAdmission(tx, principal, input, hash);
+
+          if (!previous) {
+            throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
+          }
+
           return {
-            thread: publicThread(thread!),
+            thread: publicThread(thread),
             existing: previous.receipt,
             previousMessageId: previous.receipt.previousMessageId,
             acceptanceSequence: previous.receipt.acceptanceSequence,
@@ -330,14 +383,15 @@ export function createAdmissionOperations(db: Database) {
           };
         }
 
-        await requireIdleThread(tx, workspaceId, threadId);
-        const predecessor = await latestMessage(tx, workspaceId, threadId);
+        if (snapshot.pendingTurnId) {
+          throw new WorkspaceError("conflict", "Wait for the active assistant turn");
+        }
 
         return {
-          thread: publicThread(thread!),
+          thread: publicThread(thread),
           existing: null,
-          previousMessageId: predecessor?.id ?? null,
-          acceptanceSequence: (predecessor?.sequence ?? 0) + 1,
+          previousMessageId: snapshot.predecessorId,
+          acceptanceSequence: (snapshot.predecessorSequence ?? 0) + 1,
           userMessageId: deterministicId(workspaceId, turnId, "user-message"),
         };
       });

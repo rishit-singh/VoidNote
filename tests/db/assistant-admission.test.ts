@@ -17,7 +17,7 @@ import {
 import { WorkspaceError } from "../../src/contracts/workspace";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { assistantMessages, assistantTurns } from "../../src/db/assistant-schema";
-import { workspaceMemberships } from "../../src/db/schema";
+import { workspaceMemberships, workspaces } from "../../src/db/schema";
 import { db, note, repository, setupDatabase, sql, teardownDatabase, workspace } from "./fixture";
 
 before(setupDatabase);
@@ -407,6 +407,22 @@ void describe("DO admission SQL projection", () => {
         assert.equal((await savedTurns(f.workspaceId)).length, exported ? 1 : 0);
       }
     }
+  });
+
+  void it("rejects preparation and authorization after workspace deletion", async () => {
+    const f = await fixture();
+    const a = await admission(f);
+
+    await db
+      .update(workspaces)
+      .set({ deletedAt: new Date() })
+      .where(eq(workspaces.id, f.workspaceId));
+
+    await assert.rejects(assistant.prepareAdmission(f.principal, a.input), code("forbidden"));
+    await assert.rejects(
+      assistant.authorizeThread(f.principal, f.workspaceId, f.thread.id),
+      code("forbidden"),
+    );
   });
 
   void it("waits for concurrent revocation/deletion and rejects its newly stale preparation and export", async () => {

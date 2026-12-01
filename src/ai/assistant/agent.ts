@@ -18,6 +18,7 @@ import { z } from "zod";
 import type { AssistantPolicy } from "../../config/assistant";
 import { assistantPolicySchema, readAssistantPolicy } from "../../config/assistant";
 import type {
+  AssistantMessage,
   AssistantSendReceipt,
   AssistantSource,
   AssistantToolResult,
@@ -79,6 +80,7 @@ import type {
   AssistantTurnInput,
 } from "./services";
 import { assistantIdentityForVersion, loadAssistantSkills } from "./skills";
+import { AssistantThreadContext } from "./thread-context";
 import type { AssistantToolName } from "./tools";
 import {
   assistantOperationId,
@@ -265,6 +267,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   #projecting: Promise<void> | null = null;
   #output: AssistantOutput | null = null;
   #threadOutput: AssistantThreadOutput | null = null;
+  #threadContext: AssistantThreadContext | null = null;
   #refreshedSkillVersion: string | null = null;
   #telemetry: ReturnType<typeof createAgentTelemetry>;
 
@@ -1237,6 +1240,49 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     );
   }
 
+  #contextCache() {
+    this.#threadContext ??= new AssistantThreadContext(this.ctx.storage);
+
+    return this.#threadContext;
+  }
+
+  async #conversationHistory(
+    execution: AssistantExecution,
+    services: AssistantServices,
+  ): Promise<AssistantMessage[]> {
+    const active = this.#active();
+
+    const { workspaceId, principal, thread, policy } = execution;
+
+    const readHistory = () => services.history(workspaceId, thread.id, policy.maxHistoryMessages);
+
+    if (!active.admission || policy.skillVersion !== "assistant-skills-v7") {
+      return readHistory();
+    }
+
+    const previousMessageId = active.admission.receipt.previousMessageId;
+
+    // Admission observed an empty canonical thread. There is no history or
+    // derived conversation summary to fetch before its first model request.
+    if (previousMessageId === null) {
+      return [];
+    }
+
+    const scope = { workspaceId, threadId: thread.id, actorId: principal.id };
+
+    const cached = await this.#contextCache().read(
+      scope,
+      policy.maxHistoryMessages,
+      previousMessageId,
+    );
+
+    if (cached !== null) {
+      return cached;
+    }
+
+    return this.#contextCache().load(scope, policy.maxHistoryMessages, readHistory, active.turnId);
+  }
+
   async #prepareTurn(context: TurnContext): Promise<TurnConfig> {
     const input = this.#turnInput();
 
@@ -1259,9 +1305,15 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
     const services = this.createServices();
 
+    const emptyThread =
+      policy.skillVersion === "assistant-skills-v7" &&
+      active.admission?.receipt.previousMessageId === null;
+
     const [history, savedSummary] = await Promise.all([
-      services.history(input.workspaceId, execution.thread.id, policy.maxHistoryMessages),
-      services.contextSummary?.(input.workspaceId, execution.thread.id) ?? null,
+      this.#conversationHistory(execution, services),
+      emptyThread
+        ? null
+        : (services.contextSummary?.(input.workspaceId, execution.thread.id) ?? null),
     ]);
 
     await this.#checkActive(input.turnId);
@@ -2192,6 +2244,29 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
       this.#output?.wake();
       this.#threadOutput?.wake();
+
+      if (active.admission && active.policy.skillVersion === "assistant-skills-v7") {
+        const execution = active.admission.execution;
+
+        // Publication owns acknowledgement. Refresh is independent: a slow or
+        // failed read cannot hold the active slot or undo a committed answer.
+        this.ctx.waitUntil(
+          this.#contextCache().refresh(
+            {
+              workspaceId: params.workspaceId,
+              actorId: execution.principal.id,
+              threadId: execution.thread.id,
+            },
+            active.policy.maxHistoryMessages,
+            () =>
+              services.history(
+                params.workspaceId,
+                execution.thread.id,
+                active.policy.maxHistoryMessages,
+              ),
+          ),
+        );
+      }
 
       return true;
     } catch (error) {

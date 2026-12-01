@@ -106,8 +106,8 @@ export interface AssistantServices {
   cancelTurn(workspaceId: string, turnId: string): Promise<unknown>;
   isCancelled(workspaceId: string, turnId: string): Promise<boolean>;
   authorize(execution: AssistantExecution, scope: AssistantTurnInput): Promise<void>;
-  /** Chronological authorized history, excluding assistant replies whose source
-   * dependencies are stale, invalidated, expired or no longer accessible.
+  /** Chronological authorized conversation context. Prior replies are historical
+   * observations; their metadata does not establish current source evidence.
    */
   history(workspaceId: string, threadId: string, limit: number): Promise<AssistantMessage[]>;
   researchCommandAcknowledgements(

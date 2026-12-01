@@ -19,9 +19,13 @@ export async function invalidateResearchRunQueries(
   const scope = { workspaceId };
   const filters: QueryFilters[] = [
     trpc.researchRuns.list.queryFilter(scope),
+    trpc.researchRuns.listItems.queryFilter(scope),
     ...(runIds
-      ? [...new Set(runIds)].map((runId) => trpc.researchRuns.get.queryFilter({ ...scope, runId }))
-      : [trpc.researchRuns.get.queryFilter(scope)]),
+      ? [...new Set(runIds)].flatMap((runId) => [
+          trpc.researchRuns.get.queryFilter({ ...scope, runId }),
+          trpc.researchRuns.status.queryFilter({ ...scope, runId }),
+        ])
+      : [trpc.researchRuns.get.queryFilter(scope), trpc.researchRuns.status.queryFilter(scope)]),
   ];
 
   await Promise.all(filters.map((filter) => queryClient.cancelQueries(filter)));

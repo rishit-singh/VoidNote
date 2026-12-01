@@ -13,6 +13,7 @@ import {
   assistantOutputScopeSchema,
   assistantOutputThreadScopeSchema,
   assistantScopeSchema,
+  assistantSendReceiptSchema,
   assistantThreadSchema,
   assistantTurnSchema,
   openAssistantThreadSchema,
@@ -116,7 +117,7 @@ export const assistantRouter = router({
     ),
   send: procedure
     .input(sendAssistantTurnSchema)
-    .output(assistantTurnSchema)
+    .output(assistantSendReceiptSchema)
     .mutation(async ({ ctx, input }) => {
       enrichOperation({ "voidnote.request.input": input });
       const policy = assistantPolicy();
@@ -125,7 +126,7 @@ export const assistantRouter = router({
         // Exact retry remains a read of the accepted command even after a flag
         // changes. The repository rejects a new acceptance without a policy.
         return repository((repo) =>
-          repo.requestTurn(
+          repo.requestTurnReceipt(
             ctx.principal,
             input.workspaceId,
             input.threadId,
@@ -137,7 +138,7 @@ export const assistantRouter = router({
       }
 
       const turn = await repository((repo) =>
-        repo.requestTurn(
+        repo.requestTurnReceipt(
           ctx.principal,
           input.workspaceId,
           input.threadId,

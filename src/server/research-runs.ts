@@ -51,6 +51,18 @@ export function readResearchRun(principal: Principal, workspaceId: string, runId
   return repository((repo) => repo.get(principal, workspaceId, runId));
 }
 
+export function readResearchRunStatus(principal: Principal, workspaceId: string, runId: string) {
+  return repository((repo) => repo.status(principal, workspaceId, runId));
+}
+
+export function listResearchRunItems(
+  principal: Principal,
+  workspaceId: string,
+  input: ResearchRunListInput,
+) {
+  return repository((repo) => repo.listItems(principal, workspaceId, input));
+}
+
 export function listResearchRuns(
   principal: Principal,
   workspaceId: string,

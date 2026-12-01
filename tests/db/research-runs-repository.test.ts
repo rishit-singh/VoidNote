@@ -3,15 +3,18 @@ import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 
 import { researchPolicySchema } from "../../src/config/research";
 import { pinResearchRunPolicy } from "../../src/config/research-runs";
 import type { ResearchRunDetail, RequestResearchRun } from "../../src/contracts/research/runs";
+import { researchRunListItem } from "../../src/contracts/research/runs";
 import { createResearchRunsRepository } from "../../src/db/research/runs";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { applicationEvents, eventDeliveries } from "../../src/db/activity-schema";
 import { researchRunCommands } from "../../src/db/research-runs-schema";
 import { workspaceMemberships } from "../../src/db/schema";
+import * as schema from "../../src/db/schema";
 import {
   db,
   note,
@@ -93,6 +96,69 @@ before(setupDatabase);
 after(teardownDatabase);
 
 void describe("research-run repository persistence", () => {
+  void it("projects browser lists/status without report evidence in two scoped selects", async () => {
+    const fixture = await acceptedRun();
+    await runs.claim(fixture.key);
+    await runs.finish(fixture.key, {
+      status: "completed",
+      report: report("Saved narrative ".repeat(2_000)),
+    });
+    const detail = await runs.get(fixture.principal, fixture.workspaceId, fixture.accepted.id);
+    const statements: string[] = [];
+    const measured = createResearchRunsRepository(
+      drizzle(sql, {
+        schema,
+        logger: {
+          logQuery: (query) => {
+            statements.push(query);
+          },
+        },
+      }),
+    );
+    const filters = { status: "all" as const, limit: 20 };
+    const items = await measured.listItems(fixture.principal, fixture.workspaceId, filters);
+    assert.deepEqual(items, [researchRunListItem(detail)]);
+    assert.equal(statements.filter((query) => query.startsWith("select ")).length, 2);
+    assert.ok(statements.every((query) => !query.includes("research_run_findings")));
+    assert.ok(statements.every((query) => !query.includes("research_run_questions")));
+    assert.ok(JSON.stringify(items).length < JSON.stringify(detail).length / 10);
+    assert.equal("report" in items[0]!, false);
+    assert.equal("findings" in items[0]!, false);
+    assert.equal(items[0]!.status, "completed");
+    assert.equal(items[0]!.quality, "insufficient-evidence");
+
+    statements.length = 0;
+    assert.deepEqual(
+      await measured.status(fixture.principal, fixture.workspaceId, fixture.accepted.id),
+      items[0],
+    );
+    assert.equal(statements.filter((query) => query.startsWith("select ")).length, 2);
+    assert.deepEqual(
+      await runs.list(fixture.principal, fixture.workspaceId, filters),
+      [detail],
+      "Legacy list still includes the complete saved report.",
+    );
+    const stranger = await workspace();
+    for (const read of [
+      () => measured.listItems(stranger.principal, fixture.workspaceId, filters),
+      () => measured.status(stranger.principal, fixture.workspaceId, fixture.accepted.id),
+    ]) {
+      await assert.rejects(read, (error: { code?: string }) => error.code === "forbidden");
+    }
+    await assert.rejects(
+      measured.status(fixture.principal, fixture.workspaceId, randomUUID()),
+      (error: { code?: string }) => error.code === "not_found",
+    );
+    await db
+      .update(workspaceMemberships)
+      .set({ revokedAt: new Date() })
+      .where(eq(workspaceMemberships.userId, fixture.principal.id));
+    await assert.rejects(
+      measured.status(fixture.principal, fixture.workspaceId, fixture.accepted.id),
+      (error: { code?: string }) => error.code === "forbidden",
+    );
+  });
+
   void it("replays exact command receipts and rejects command-ID payload reuse", async () => {
     const historical = pinResearchRunPolicy(directPolicy, "research-workflow-v3");
     const current = pinResearchRunPolicy({
@@ -259,6 +325,14 @@ void describe("research-run repository persistence", () => {
         status: "active",
         limit: 6,
       });
+      assert.deepEqual(
+        await runs.listItems(scope.principal, scope.workspaceId, {
+          threadId: thread.id,
+          status: "active",
+          limit: 6,
+        }),
+        tasks.map(researchRunListItem),
+      );
       assert.deepEqual(
         compactTasks.map(({ id, question, status, stage, gaps, error, updatedAt }) => ({
           id,

@@ -2,11 +2,18 @@ import "server-only";
 
 import { z } from "zod";
 
-import { requestResearchRunSchema, researchRunDetailSchema } from "@/contracts/research/runs";
+import {
+  requestResearchRunSchema,
+  researchRunDetailSchema,
+  researchRunListInputSchema,
+  researchRunListItemSchema,
+} from "@/contracts/research/runs";
 import {
   cancelResearchRun,
+  listResearchRunItems,
   listResearchRuns,
   readResearchRun,
+  readResearchRunStatus,
   requestResearchRun,
   researchRunAvailability,
 } from "@/server/research-runs";
@@ -14,6 +21,11 @@ import {
 import { authenticatedProcedure as procedure, router } from "./init";
 
 const scope = z.object({ workspaceId: z.uuid(), runId: z.uuid() }).strict();
+const listInput = researchRunListInputSchema.extend({
+  workspaceId: z.uuid(),
+  status: z.enum(["active", "finished", "all"]).default("active"),
+  limit: z.number().int().min(1).max(20).default(6),
+});
 
 export const researchRunsRouter = router({
   availability: procedure
@@ -33,19 +45,20 @@ export const researchRunsRouter = router({
     .input(scope)
     .output(researchRunDetailSchema)
     .query(({ ctx, input }) => readResearchRun(ctx.principal, input.workspaceId, input.runId)),
+  status: procedure
+    .input(scope)
+    .output(researchRunListItemSchema)
+    .query(({ ctx, input }) =>
+      readResearchRunStatus(ctx.principal, input.workspaceId, input.runId),
+    ),
+  listItems: procedure
+    .input(listInput)
+    .output(z.array(researchRunListItemSchema))
+    .query(({ ctx, input: { workspaceId, ...filters } }) =>
+      listResearchRunItems(ctx.principal, workspaceId, filters),
+    ),
   list: procedure
-    .input(
-      z
-        .object({
-          workspaceId: z.uuid(),
-          personId: z.uuid().optional(),
-          noteId: z.uuid().optional(),
-          threadId: z.uuid().optional(),
-          status: z.enum(["active", "finished", "all"]).default("active"),
-          limit: z.number().int().min(1).max(20).default(6),
-        })
-        .strict(),
-    )
+    .input(listInput)
     .output(z.array(researchRunDetailSchema))
     .query(({ ctx, input: { workspaceId, ...filters } }) =>
       listResearchRuns(ctx.principal, workspaceId, filters),

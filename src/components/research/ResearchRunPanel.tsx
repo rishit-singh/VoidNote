@@ -9,13 +9,18 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { ResearchRunDetail, ResearchRunStatus } from "@/contracts/research/runs";
+import type {
+  ResearchRunDetail,
+  ResearchRunListItem,
+  ResearchRunStatus,
+} from "@/contracts/research/runs";
 import { asApiError } from "@/lib/api-error";
 import {
   cancelResearchRun,
   isResearchRunActive,
   researchRunListQueryOptions,
   researchRunQueryOptions,
+  researchRunStatusQueryOptions,
 } from "@/queries/research-runs";
 import { useNoteStore } from "@/stores/use-note-store";
 
@@ -61,8 +66,12 @@ function safeCitationHref(rawUrl: string) {
   }
 }
 
-export function RunStatus({ run }: { run: ResearchRunDetail }) {
-  const quality = run.quality ?? run.report?.quality ?? null;
+export function RunStatus({
+  run,
+}: {
+  run: Pick<ResearchRunListItem, "status" | "stage" | "quality">;
+}) {
+  const quality = run.quality;
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -168,13 +177,18 @@ export function WorkspaceResearchRunPage({ runId }: { runId: string }) {
 
 function ScopedResearchRunPanel({ workspaceId, runId }: { workspaceId: string; runId: string }) {
   const query = useQuery(researchRunQueryOptions(workspaceId, runId));
+  const status = useQuery(researchRunStatusQueryOptions(workspaceId, runId, query.data));
   const cancel = useMutation({
     mutationFn: () => cancelResearchRun(workspaceId, runId),
   });
   const run = query.data;
   const findings = run?.report?.findings ?? run?.findings ?? [];
   const gaps = run?.report?.gaps ?? run?.gaps ?? [];
-  const readError = query.error;
+  const readError = query.error ?? status.error;
+  const retry = () => {
+    void query.refetch();
+    void status.refetch();
+  };
 
   if (query.isPending && !run) {
     return (
@@ -193,7 +207,7 @@ function ScopedResearchRunPanel({ workspaceId, runId }: { workspaceId: string; r
           <AlertTitle>Research could not be loaded</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
             <span>{asApiError(readError).message}</span>
-            <Button variant="outline" size="sm" onClick={() => void query.refetch()}>
+            <Button variant="outline" size="sm" onClick={retry}>
               Retry loading
             </Button>
           </AlertDescription>
@@ -202,7 +216,11 @@ function ScopedResearchRunPanel({ workspaceId, runId }: { workspaceId: string; r
     );
   }
 
-  const date = new Date(run.updatedAt);
+  const current =
+    status.data && Date.parse(status.data.updatedAt) > Date.parse(run.updatedAt)
+      ? status.data
+      : run;
+  const date = new Date(current.updatedAt);
 
   return (
     <main className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-8 sm:px-6">
@@ -219,12 +237,12 @@ function ScopedResearchRunPanel({ workspaceId, runId }: { workspaceId: string; r
             <p className="text-base leading-7">{run.question}</p>
             <p className="text-sm text-muted-foreground">
               Updated{" "}
-              <time dateTime={run.updatedAt}>
-                {Number.isNaN(date.getTime()) ? run.updatedAt : date.toLocaleString()}
+              <time dateTime={current.updatedAt}>
+                {Number.isNaN(date.getTime()) ? current.updatedAt : date.toLocaleString()}
               </time>
             </p>
           </div>
-          {isResearchRunActive(run.status) && (
+          {isResearchRunActive(current.status) && (
             <Button
               variant="outline"
               size="sm"
@@ -235,7 +253,7 @@ function ScopedResearchRunPanel({ workspaceId, runId }: { workspaceId: string; r
             </Button>
           )}
         </div>
-        <RunStatus run={run} />
+        <RunStatus run={current} />
       </header>
 
       {readError && (
@@ -243,11 +261,16 @@ function ScopedResearchRunPanel({ workspaceId, runId }: { workspaceId: string; r
           <AlertTitle>Showing the last saved research</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
             <span>Refresh failed: {asApiError(readError).message}</span>
-            <Button variant="outline" size="sm" onClick={() => void query.refetch()}>
+            <Button variant="outline" size="sm" onClick={retry}>
               Retry loading
             </Button>
           </AlertDescription>
         </Alert>
+      )}
+      {current.updatedAt !== run.updatedAt && !readError && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Loading the latest saved research…
+        </p>
       )}
       {cancel.error && (
         <Alert variant="destructive">
@@ -302,20 +325,24 @@ function ScopedResearchRunPanel({ workspaceId, runId }: { workspaceId: string; r
         </section>
       )}
 
-      {run.error && (
+      {current.error && (
         <Alert variant="destructive">
           <AlertTitle>Research stopped before completion</AlertTitle>
-          <AlertDescription>{run.error}</AlertDescription>
+          <AlertDescription>{current.error}</AlertDescription>
         </Alert>
       )}
-      {!run.report && !findings.length && isResearchRunActive(run.status) && (
+      {!run.report && !findings.length && isResearchRunActive(current.status) && (
         <p className="text-sm text-muted-foreground">
           Your report will appear here when research is saved.
         </p>
       )}
-      {!run.report && !findings.length && !isResearchRunActive(run.status) && !run.error && (
-        <p className="text-sm text-muted-foreground">No validated findings were saved.</p>
-      )}
+      {!run.report &&
+        !findings.length &&
+        !isResearchRunActive(current.status) &&
+        current.updatedAt === run.updatedAt &&
+        !current.error && (
+          <p className="text-sm text-muted-foreground">No validated findings were saved.</p>
+        )}
     </main>
   );
 }
@@ -371,11 +398,6 @@ export function ResearchRunTasks({
             >
               <span className="flex min-w-0 flex-col gap-1">
                 <span className="line-clamp-2 text-sm font-medium">{run.question}</span>
-                {run.report?.answer && (
-                  <span className="line-clamp-2 text-xs text-muted-foreground">
-                    {run.report.answer}
-                  </span>
-                )}
               </span>
               <Badge
                 variant={run.status === "failed" ? "destructive" : "secondary"}

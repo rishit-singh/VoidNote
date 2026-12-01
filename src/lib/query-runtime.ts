@@ -102,6 +102,7 @@ const changeSchema = z.object({
   id: z.uuid().optional(),
   noteId: z.uuid().optional(),
   runId: z.uuid().optional(),
+  kind: z.literal("turn-accepted").optional(),
 });
 
 type Change = z.infer<typeof changeSchema>;
@@ -164,22 +165,30 @@ function invalidate(runtime: QueryRuntime, change: Change, detailUpdated = false
               ...scope,
               ...(change.noteId ? { noteId: change.noteId } : {}),
             }),
-            trpc.assistant.history.queryFilter({
-              ...scope,
-              ...(change.id ? { threadId: change.id } : {}),
-            }),
-            trpc.assistant.history.infiniteQueryFilter({
-              ...scope,
-              ...(change.id ? { threadId: change.id } : {}),
-            }),
+            ...(change.kind === "turn-accepted" && detailUpdated
+              ? []
+              : [
+                  trpc.assistant.history.queryFilter({
+                    ...scope,
+                    ...(change.id ? { threadId: change.id } : {}),
+                  }),
+                  trpc.assistant.history.infiniteQueryFilter({
+                    ...scope,
+                    ...(change.id ? { threadId: change.id } : {}),
+                  }),
+                ]),
             trpc.assistant.conversationSummary.queryFilter({
               ...scope,
               ...(change.id ? { threadId: change.id } : {}),
             }),
-            trpc.assistant.artifacts.queryFilter({
-              ...scope,
-              ...(change.noteId ? { noteId: change.noteId } : {}),
-            }),
+            ...(change.kind === "turn-accepted"
+              ? []
+              : [
+                  trpc.assistant.artifacts.queryFilter({
+                    ...scope,
+                    ...(change.noteId ? { noteId: change.noteId } : {}),
+                  }),
+                ]),
           ];
 
     return Promise.all(

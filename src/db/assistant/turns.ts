@@ -7,8 +7,11 @@ import {
   type AssistantMessage,
   assistantMessageSchema,
   assistantOutputThreadSchema,
+  type AssistantSendReceipt,
+  assistantSendReceiptSchema,
   type AssistantThread,
   type AssistantTurn,
+  assistantTurnSchema,
   openAssistantThreadSchema,
   sendAssistantTurnSchema,
 } from "../../contracts/assistant";
@@ -69,17 +72,26 @@ const policySchema = z
     "Assistant policy exceeds its persisted byte bound",
   );
 
-async function nextSequence(tx: Transaction, workspaceId: string, threadId: string) {
+async function latestMessage(
+  tx: Transaction,
+  workspaceId: string,
+  threadId: string,
+  before?: number,
+) {
   const [last] = await tx
-    .select({ sequence: assistantMessages.sequence })
+    .select({ id: assistantMessages.id, sequence: assistantMessages.sequence })
     .from(assistantMessages)
     .where(
-      and(eq(assistantMessages.workspaceId, workspaceId), eq(assistantMessages.threadId, threadId)),
+      and(
+        eq(assistantMessages.workspaceId, workspaceId),
+        eq(assistantMessages.threadId, threadId),
+        before === undefined ? undefined : lt(assistantMessages.sequence, before),
+      ),
     )
     .orderBy(desc(assistantMessages.sequence))
     .limit(1);
 
-  return (last?.sequence ?? 0) + 1;
+  return last;
 }
 
 // Runtime methods never trust their previously captured Principal. Reconstruct
@@ -133,7 +145,7 @@ async function executionRows(tx: Transaction, workspaceId: string, turnId: strin
 }
 
 export function createTurnOperations(db: Database) {
-  return {
+  const operations = {
     async openThread(
       principal: Principal,
       workspaceId: string,
@@ -505,6 +517,28 @@ export function createTurnOperations(db: Database) {
       policy: unknown,
       traceContext?: TraceCarrier,
     ): Promise<AssistantTurn> {
+      return assistantTurnSchema.parse(
+        await operations.requestTurnReceipt(
+          principal,
+          workspaceId,
+          threadId,
+          turnId,
+          text,
+          policy,
+          traceContext,
+        ),
+      );
+    },
+
+    async requestTurnReceipt(
+      principal: Principal,
+      workspaceId: string,
+      threadId: string,
+      turnId: string,
+      text: string,
+      policy: unknown,
+      traceContext?: TraceCarrier,
+    ): Promise<AssistantSendReceipt> {
       const input = sendAssistantTurnSchema.parse({ workspaceId, threadId, turnId, text });
 
       const hash = fingerprint({ actorId: principal.id, ...input });
@@ -524,7 +558,32 @@ export function createTurnOperations(db: Database) {
             throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
           }
 
-          return publicTurn(previous);
+          const [message] = await tx
+            .select()
+            .from(assistantMessages)
+            .where(
+              and(
+                eq(assistantMessages.workspaceId, workspaceId),
+                eq(assistantMessages.threadId, threadId),
+                eq(assistantMessages.turnId, turnId),
+                eq(assistantMessages.role, "user"),
+              ),
+            )
+            .limit(1);
+
+          if (!message) {
+            throw new Error("Accepted assistant turn has no user message");
+          }
+
+          const predecessor = await latestMessage(tx, workspaceId, threadId, message.sequence);
+
+          return assistantSendReceiptSchema.parse({
+            ...publicTurn(previous),
+            userMessage: publicMessage(message),
+            acceptanceSequence: message.sequence,
+            previousMessageId: predecessor?.id ?? null,
+            replayed: true,
+          });
         }
 
         if (policy === null || policy === undefined) {
@@ -576,16 +635,22 @@ export function createTurnOperations(db: Database) {
           throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
         }
 
-        await tx.insert(assistantMessages).values({
-          workspaceId,
-          id: deterministicId(workspaceId, turnId, "user-message"),
-          threadId,
-          turnId,
-          role: "user",
-          text: input.text,
-          sequence: await nextSequence(tx, workspaceId, threadId),
-          createdAt: now,
-        });
+        const predecessor = await latestMessage(tx, workspaceId, threadId);
+
+        const [message] = await tx
+          .insert(assistantMessages)
+          .values({
+            workspaceId,
+            id: deterministicId(workspaceId, turnId, "user-message"),
+            threadId,
+            turnId,
+            role: "user",
+            text: input.text,
+            sequence: (predecessor?.sequence ?? 0) + 1,
+            createdAt: now,
+          })
+          .returning();
+
         await tx
           .update(assistantThreads)
           .set({
@@ -596,7 +661,13 @@ export function createTurnOperations(db: Database) {
             and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
           );
 
-        return publicTurn(turn);
+        return assistantSendReceiptSchema.parse({
+          ...publicTurn(turn),
+          userMessage: publicMessage(message!),
+          acceptanceSequence: message!.sequence,
+          previousMessageId: predecessor?.id ?? null,
+          replayed: false,
+        });
       });
     },
 
@@ -764,7 +835,7 @@ export function createTurnOperations(db: Database) {
           turnId,
           role: "assistant",
           ...published.data,
-          sequence: await nextSequence(tx, workspaceId, thread.id),
+          sequence: ((await latestMessage(tx, workspaceId, thread.id))?.sequence ?? 0) + 1,
           createdAt: now,
         });
         const [completed] = await tx
@@ -865,4 +936,6 @@ export function createTurnOperations(db: Database) {
         .where(and(turnScope(workspaceId, turnId), eq(assistantTurns.status, "cancelled")));
     },
   };
+
+  return operations;
 }

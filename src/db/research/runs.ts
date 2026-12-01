@@ -14,6 +14,8 @@ import {
   researchRunFindingSchema,
   type ResearchRunListInput,
   researchRunListInputSchema,
+  type ResearchRunListItem,
+  researchRunListItemSchema,
   type ResearchRunLookupCandidate,
   type ResearchRunLookupInput,
   researchRunLookupInputSchema,
@@ -41,6 +43,17 @@ import { lockResearchOriginTurn } from "./assistant-context";
 import { createResearchEvidenceRepository } from "./evidence";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+const browserRunFields = {
+  id: researchRuns.id,
+  workspaceId: researchRuns.workspaceId,
+  question: researchRuns.question,
+  status: researchRuns.status,
+  stage: researchRuns.stage,
+  quality: sql<ResearchRunListItem["quality"]>`${researchRuns.report}->>'quality'`,
+  error: researchRuns.error,
+  updatedAt: researchRuns.updatedAt,
+};
 
 type ResearchRunSourceInput = {
   id: string;
@@ -255,6 +268,20 @@ async function detail(
   // details either resolves every requested identity or rejects the read.
 
   return run!;
+}
+
+async function statusRow(tx: Transaction, workspaceId: string, runId: string) {
+  const [run] = await tx
+    .select(browserRunFields)
+    .from(researchRuns)
+    .where(and(eq(researchRuns.workspaceId, workspaceId), eq(researchRuns.id, runId)))
+    .limit(1);
+
+  if (!run) {
+    throw new WorkspaceError("not_found", "Research run not found.");
+  }
+
+  return run;
 }
 
 async function details(tx: Transaction, workspaceId: string, runIds: string[]) {
@@ -711,22 +738,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
   ): Promise<ResearchRunStatusCompact> {
     return db.transaction(async (tx) => {
       await authorize(tx, principal, workspaceId);
-      const [run] = await tx
-        .select({
-          id: researchRuns.id,
-          question: researchRuns.question,
-          status: researchRuns.status,
-          stage: researchRuns.stage,
-          error: researchRuns.error,
-          updatedAt: researchRuns.updatedAt,
-        })
-        .from(researchRuns)
-        .where(and(eq(researchRuns.workspaceId, workspaceId), eq(researchRuns.id, runId)))
-        .limit(1);
-
-      if (!run) {
-        throw new WorkspaceError("not_found", "Research run not found.");
-      }
+      const run = await statusRow(tx, workspaceId, runId);
 
       const questions = await tx
         .select({
@@ -744,11 +756,27 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         .orderBy(asc(researchRunQuestions.ordinal));
 
       return researchRunStatusSchemaCompact.parse({
-        ...run,
+        id: run.id,
+        question: run.question,
+        status: run.status,
+        stage: run.stage,
+        error: run.error,
         updatedAt: run.updatedAt.toISOString(),
         gaps: questions
           .filter((question) => question.outcome === "pending" || question.outcome === "failed")
           .map((question) => question.error ?? question.question),
+      });
+    });
+  }
+
+  async function status(principal: Principal, workspaceId: string, runId: string) {
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const run = await statusRow(tx, workspaceId, runId);
+
+      return researchRunListItemSchema.parse({
+        ...run,
+        updatedAt: run.updatedAt.toISOString(),
       });
     });
   }
@@ -968,14 +996,14 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     });
   }
 
-  async function listIds(
+  function listRows(
     tx: Transaction,
     principal: Principal,
     workspaceId: string,
     input: ResearchRunListInput,
   ) {
-    const rows = await tx
-      .select({ id: researchRuns.id })
+    return tx
+      .select(browserRunFields)
       .from(researchRuns)
       .where(
         and(
@@ -1056,8 +1084,6 @@ export function createResearchRunsRepository(db: Database | Transaction) {
       )
       .orderBy(desc(researchRuns.createdAt), desc(researchRuns.id))
       .limit(input.limit);
-
-    return rows.map((row) => row.id);
   }
 
   async function list(
@@ -1069,9 +1095,30 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
     return db.transaction(async (tx) => {
       await authorize(tx, principal, workspaceId);
-      const ids = await listIds(tx, principal, workspaceId, input);
+      const rows = await listRows(tx, principal, workspaceId, input);
 
-      return details(tx, workspaceId, ids);
+      return details(
+        tx,
+        workspaceId,
+        rows.map((row) => row.id),
+      );
+    });
+  }
+
+  async function listItems(
+    principal: Principal,
+    workspaceId: string,
+    raw: ResearchRunListInput,
+  ): Promise<ResearchRunListItem[]> {
+    const input = researchRunListInputSchema.parse(raw);
+
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const rows = await listRows(tx, principal, workspaceId, input);
+
+      return rows.map((run) =>
+        researchRunListItemSchema.parse({ ...run, updatedAt: run.updatedAt.toISOString() }),
+      );
     });
   }
 
@@ -1084,41 +1131,30 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
     return db.transaction(async (tx) => {
       await authorize(tx, principal, workspaceId);
-      const ids = await listIds(tx, principal, workspaceId, input);
+      const rows = await listRows(tx, principal, workspaceId, input);
+
+      const ids = rows.map((row) => row.id);
 
       if (!ids.length) {
         return [];
       }
 
-      const [runs, questions] = await Promise.all([
-        tx
-          .select({
-            id: researchRuns.id,
-            question: researchRuns.question,
-            status: researchRuns.status,
-            stage: researchRuns.stage,
-            error: researchRuns.error,
-            updatedAt: researchRuns.updatedAt,
-          })
-          .from(researchRuns)
-          .where(and(eq(researchRuns.workspaceId, workspaceId), inArray(researchRuns.id, ids))),
-        tx
-          .select({
-            runId: researchRunQuestions.runId,
-            question: researchRunQuestions.question,
-            outcome: researchRunQuestions.outcome,
-            error: researchRunQuestions.error,
-            ordinal: researchRunQuestions.ordinal,
-          })
-          .from(researchRunQuestions)
-          .where(
-            and(
-              eq(researchRunQuestions.workspaceId, workspaceId),
-              inArray(researchRunQuestions.runId, ids),
-            ),
-          )
-          .orderBy(asc(researchRunQuestions.ordinal)),
-      ]);
+      const questions = await tx
+        .select({
+          runId: researchRunQuestions.runId,
+          question: researchRunQuestions.question,
+          outcome: researchRunQuestions.outcome,
+          error: researchRunQuestions.error,
+          ordinal: researchRunQuestions.ordinal,
+        })
+        .from(researchRunQuestions)
+        .where(
+          and(
+            eq(researchRunQuestions.workspaceId, workspaceId),
+            inArray(researchRunQuestions.runId, ids),
+          ),
+        )
+        .orderBy(asc(researchRunQuestions.ordinal));
 
       const gapsByRun = new Map<string, string[]>();
 
@@ -1131,19 +1167,15 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         }
       }
 
-      const runById = new Map(runs.map((run) => [run.id, run]));
-
-      return ids.map((id) => {
-        const run = runById.get(id);
-
-        if (!run) {
-          throw new WorkspaceError("not_found", "Research run not found.");
-        }
-
+      return rows.map((run) => {
         return researchRunStatusSchemaCompact.parse({
-          ...run,
+          id: run.id,
+          question: run.question,
+          status: run.status,
+          stage: run.stage,
+          error: run.error,
           updatedAt: run.updatedAt.toISOString(),
-          gaps: gapsByRun.get(id) ?? [],
+          gaps: gapsByRun.get(run.id) ?? [],
         });
       });
     });
@@ -2116,6 +2148,8 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     request,
     get,
     getStatus,
+    status,
+    listItems,
     listCommandAcknowledgements,
     lookup,
     list,

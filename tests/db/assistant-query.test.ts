@@ -4,9 +4,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { it } from "node:test";
 
+import type { InfiniteData } from "@tanstack/react-query";
+
 import type {
   AssistantHistory,
   AssistantMessage,
+  AssistantSendReceipt,
   AssistantThread,
   AssistantTurn,
 } from "../../src/contracts/assistant";
@@ -73,6 +76,26 @@ function fixture() {
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
   });
+  const receipt = (
+    command: { turnId: string; text: string },
+    overrides: Partial<AssistantSendReceipt> = {},
+  ): AssistantSendReceipt => ({
+    ...turn(command.turnId),
+    userMessage: {
+      id: command.turnId,
+      threadId: thread.id,
+      turnId: command.turnId,
+      role: "user",
+      text: command.text,
+      sources: [],
+      tools: [],
+      createdAt: thread.createdAt,
+    },
+    acceptanceSequence: 1,
+    previousMessageId: null,
+    replayed: false,
+    ...overrides,
+  });
   return {
     scope,
     runtime,
@@ -81,6 +104,7 @@ function fixture() {
     thread,
     prepare,
     turn,
+    receipt,
     switchAccount() {
       identity = { userId: randomUUID(), workspaceId: randomUUID(), epoch: identity.epoch + 1 };
       return getQueryRuntime();
@@ -113,7 +137,7 @@ void it("lost acceptance replays the exact persisted payload after reload and pr
         assert.deepEqual(pendingAssistant(f.scope).read().pending, command);
         payloads.push(input);
         if (++attempts === 1) return Promise.reject(new Error("lost response after acceptance"));
-        return Promise.resolve(f.turn(command.turnId));
+        return Promise.resolve(f.receipt(command, { replayed: true }));
       },
       notify: () => {},
     };
@@ -147,13 +171,13 @@ void it("concurrent replay deduplicates; a late acceptance after account change 
     const command = await f.prepare();
     let sendCount = 0;
     let notifyCount = 0;
-    let resolve!: (turn: AssistantTurn) => void;
+    let resolve!: (turn: AssistantSendReceipt) => void;
     const dependencies = {
       getRuntime: getQueryRuntime,
       open: () => Promise.resolve(f.thread),
       send: () => {
         sendCount++;
-        return new Promise<AssistantTurn>((done) => {
+        return new Promise<AssistantSendReceipt>((done) => {
           resolve = done;
         });
       },
@@ -166,7 +190,7 @@ void it("concurrent replay deduplicates; a late acceptance after account change 
     await new Promise((done) => setImmediate(done));
     assert.equal(sendCount, 1);
     const nextRuntime = f.switchAccount();
-    resolve(f.turn(command.turnId));
+    resolve(f.receipt(command));
     await Promise.all([first, second]);
     assert.equal(notifyCount, 0);
     assert.equal(f.runtime.queryClient.getQueryCache().getAll().length, 0);
@@ -195,7 +219,7 @@ void it("an account change while opening a thread prevents the send RPC", async 
         },
         send: () => {
           sent = true;
-          return Promise.resolve(f.turn(command.turnId));
+          return Promise.resolve(f.receipt(command));
         },
         notify: () => {},
       }),
@@ -228,6 +252,324 @@ void it("definite rejection survives reload and cannot revive on retry; newer ty
     reloaded.dismissRejected(command.turnId);
     assert.equal(reloaded.read().draft.text, "Keep this draft");
     assert.equal(reloaded.read().pending, null);
+  } finally {
+    f.restore();
+  }
+});
+
+void it("two accepted sends open once and merge exact user rows without healthy history or artifact invalidation", async () => {
+  const f = fixture();
+  try {
+    const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const artifacts = assistantArtifactsQueryOptions(f.scope.workspaceId, f.scope.noteId);
+    f.runtime.queryClient.setQueryData(artifacts.queryKey, []);
+    let opens = 0;
+    const notifications: boolean[] = [];
+    const first = await f.prepare("First question");
+    const firstReceipt = f.receipt(first);
+    const send = async (command: typeof first, receipt: AssistantSendReceipt) =>
+      requestAssistantTurn(command, {
+        open: () => {
+          opens++;
+          return Promise.resolve(f.thread);
+        },
+        send: () => {
+          assert.deepEqual(f.recovery.read().pending, command);
+          return Promise.resolve(receipt);
+        },
+        notify: (_runtime, _scope, _thread, updated) => {
+          notifications.push(!!updated);
+        },
+      });
+    await send(first, firstReceipt);
+    const savedReply: AssistantMessage = {
+      ...firstReceipt.userMessage,
+      id: randomUUID(),
+      role: "assistant",
+      text: "First answer",
+    };
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(
+      history.queryKey,
+      (current) => ({
+        ...current!,
+        pages: [
+          {
+            ...current!.pages[0]!,
+            messages: [firstReceipt.userMessage, savedReply],
+            activeTurn: null,
+            latestTurn: f.turn(first.turnId, "succeeded"),
+          },
+        ],
+      }),
+    );
+    const second = await f.prepare("Second question");
+    const secondReceipt = f.receipt(second, {
+      acceptanceSequence: 3,
+      previousMessageId: savedReply.id,
+      userMessage: {
+        ...f.receipt(second).userMessage,
+        // Clocks and UUIDs cannot dictate SQL acceptance order.
+        id: "00000000-0000-4000-8000-000000000000",
+        createdAt: "2000-01-01T00:00:00.000Z",
+      },
+    });
+    await send(second, secondReceipt);
+    assert.equal(opens, 1);
+    assert.deepEqual(notifications, [true, true]);
+    assert.deepEqual(f.runtime.queryClient.getQueryData(history.queryKey)?.pages[0]?.messages, [
+      firstReceipt.userMessage,
+      savedReply,
+      secondReceipt.userMessage,
+    ]);
+    assert.equal(
+      f.runtime.queryClient.getQueryData(history.queryKey)?.pages[0]?.activeTurn?.id,
+      second.turnId,
+    );
+    assert.equal(f.runtime.queryClient.getQueryState(history.queryKey)?.isInvalidated, false);
+    assert.equal(f.runtime.queryClient.getQueryState(artifacts.queryKey)?.isInvalidated, false);
+    assert.equal(f.recovery.read().pending, null);
+  } finally {
+    f.restore();
+  }
+});
+
+for (const paginated of [false, true]) {
+  void it(`a missed intervening turn triggers scoped gap recovery despite unchanged latestTurn (${paginated ? "paged" : "complete"} history)`, async () => {
+    const f = fixture();
+    try {
+      const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+      const otherHistory = assistantHistoryQueryOptions(f.scope.workspaceId, randomUUID());
+      const artifacts = assistantArtifactsQueryOptions(f.scope.workspaceId, f.scope.noteId);
+      const first = f.receipt({ turnId: randomUUID(), text: "Previously observed question" });
+      const reply: AssistantMessage = {
+        ...first.userMessage,
+        id: randomUUID(),
+        role: "assistant",
+        text: "Previously observed answer",
+      };
+      const page: AssistantHistory = {
+        thread: f.thread,
+        messages: [first.userMessage, reply],
+        activeTurn: null,
+        latestTurn: f.turn(first.id, "succeeded"),
+        nextCursor: paginated ? "older" : null,
+      };
+      f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+        pages: [page],
+        pageParams: [null],
+      });
+      f.runtime.queryClient.setQueryData(otherHistory.queryKey, { pages: [], pageParams: [] });
+      f.runtime.queryClient.setQueryData(artifacts.queryKey, []);
+      const command = await f.prepare("Question after an unseen completed turn");
+      const receipt = f.receipt(command, {
+        acceptanceSequence: 5,
+        // Another tab accepted and completed sequences 3/4, without this tab
+        // observing either message or a changed latest-turn projection.
+        previousMessageId: randomUUID(),
+      });
+      await requestAssistantTurn(command, {
+        open: () => Promise.reject(new Error("Already verified")),
+        send: () => Promise.resolve(receipt),
+        notify: () => {},
+      });
+      assert.equal(f.recovery.read().pending, null);
+      assert.deepEqual(f.runtime.queryClient.getQueryData(history.queryKey)?.pages, [page]);
+      assert.equal(f.runtime.queryClient.getQueryState(history.queryKey)?.isInvalidated, true);
+      assert.equal(
+        f.runtime.queryClient.getQueryState(otherHistory.queryKey)?.isInvalidated,
+        false,
+      );
+      assert.equal(f.runtime.queryClient.getQueryState(artifacts.queryKey)?.isInvalidated, false);
+    } finally {
+      f.restore();
+    }
+  });
+}
+
+void it("a historical replay merges once in its loaded page without regressing newer active or terminal turns", async () => {
+  const f = fixture();
+  try {
+    const command = await f.prepare();
+    const receipt = f.receipt(command, { replayed: true });
+    const newer = f.turn(randomUUID(), "running");
+    const terminal = f.turn(command.turnId, "succeeded");
+    const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const pages: AssistantHistory[] = [
+      { thread: f.thread, messages: [], activeTurn: newer, latestTurn: newer, nextCursor: "older" },
+      {
+        thread: f.thread,
+        messages: [receipt.userMessage],
+        activeTurn: null,
+        latestTurn: terminal,
+        nextCursor: null,
+      },
+    ];
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+      pages,
+      pageParams: [undefined, "older"],
+    });
+    await requestAssistantTurn(command, {
+      open: () => {
+        return Promise.reject(new Error("Verified history must skip open"));
+      },
+      send: () => Promise.resolve(receipt),
+      notify: () => {},
+    });
+    assert.deepEqual(f.runtime.queryClient.getQueryData(history.queryKey)?.pages, pages);
+    assert.equal(f.runtime.queryClient.getQueryState(history.queryKey)?.isInvalidated, false);
+  } finally {
+    f.restore();
+  }
+});
+
+void it("a replay placement gap acknowledges despite failed background reads and preserves newer history", async () => {
+  const f = fixture();
+  try {
+    const command = await f.prepare();
+    const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const other = assistantHistoryQueryOptions(f.scope.workspaceId, randomUUID());
+    const newer = f.turn(randomUUID(), "running");
+    const page: AssistantHistory = {
+      thread: f.thread,
+      messages: [],
+      activeTurn: newer,
+      latestTurn: newer,
+      nextCursor: "older",
+    };
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+      pages: [page],
+      pageParams: [undefined],
+    });
+    f.runtime.queryClient.setQueryData(other.queryKey, { pages: [], pageParams: [] });
+    const invalidate = f.runtime.queryClient.invalidateQueries.bind(f.runtime.queryClient);
+    f.runtime.queryClient.invalidateQueries = async (filters) => {
+      await invalidate({ ...filters, refetchType: "none" });
+      throw new Error("History unavailable");
+    };
+    const accepted = await requestAssistantTurn(command, {
+      send: () => Promise.resolve(f.receipt(command, { replayed: true })),
+      notify: () => {},
+    });
+    assert.equal(accepted.id, command.turnId);
+    assert.equal(f.recovery.read().pending, null);
+    assert.deepEqual(f.runtime.queryClient.getQueryData(history.queryKey)?.pages, [page]);
+    assert.equal(f.runtime.queryClient.getQueryState(history.queryKey)?.isInvalidated, true);
+    assert.equal(f.runtime.queryClient.getQueryState(other.queryKey)?.isInvalidated, false);
+  } finally {
+    f.restore();
+  }
+});
+
+void it("a completed replay with its user row but no saved reply requests scoped publication recovery", async () => {
+  const f = fixture();
+  try {
+    const command = await f.prepare();
+    const receipt = f.receipt(command, { replayed: true, status: "succeeded" });
+    const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+      pages: [
+        {
+          thread: f.thread,
+          messages: [receipt.userMessage],
+          activeTurn: f.turn(command.turnId),
+          latestTurn: f.turn(command.turnId),
+          nextCursor: null,
+        },
+      ],
+      pageParams: [null],
+    });
+    await requestAssistantTurn(command, {
+      send: () => Promise.resolve(receipt),
+      notify: () => {},
+    });
+    const page = f.runtime.queryClient.getQueryData(history.queryKey)?.pages[0];
+    assert.equal(page?.activeTurn, null);
+    assert.equal(page?.latestTurn?.status, "succeeded");
+    assert.deepEqual(page?.messages, [receipt.userMessage]);
+    assert.equal(f.runtime.queryClient.getQueryState(history.queryKey)?.isInvalidated, true);
+    assert.equal(f.recovery.read().pending, null);
+  } finally {
+    f.restore();
+  }
+});
+
+void it("accepted-send notification failures are reported once by the shared query runtime", async () => {
+  const f = fixture();
+  const originalError = console.error;
+  try {
+    const diagnostics: string[] = [];
+    console.error = (_label: unknown, record: { operation?: string }) => {
+      if (record.operation) diagnostics.push(record.operation);
+    };
+    const command = await f.prepare();
+    const invalidate = f.runtime.queryClient.invalidateQueries.bind(f.runtime.queryClient);
+    f.runtime.queryClient.invalidateQueries = (filters) => {
+      if (filters?.predicate) return invalidate(filters);
+      return Promise.reject(new Error("Projection unavailable"));
+    };
+    const turn = await requestAssistantTurn(command, {
+      open: () => Promise.resolve(f.thread),
+      send: () => Promise.resolve(f.receipt(command)),
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(turn.id, command.turnId);
+    assert.equal(f.recovery.read().pending, null);
+    assert.deepEqual(diagnostics, ["query.invalidate"]);
+  } finally {
+    console.error = originalError;
+    f.restore();
+  }
+});
+
+void it("send receipt cancels a history read started during admission and cannot overwrite a later observed turn", async () => {
+  const f = fixture();
+  try {
+    const command = await f.prepare();
+    const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const page: AssistantHistory = {
+      thread: f.thread,
+      messages: [],
+      activeTurn: null,
+      latestTurn: null,
+      nextCursor: null,
+    };
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+      pages: [page],
+      pageParams: [undefined],
+    });
+    let complete!: (value: AssistantSendReceipt) => void;
+    const sending = requestAssistantTurn(command, {
+      send: () =>
+        new Promise<AssistantSendReceipt>((resolve) => {
+          complete = resolve;
+        }),
+      notify: () => {},
+    });
+    const newer = f.turn(randomUUID(), "running");
+    const newerPage = { ...page, activeTurn: newer, latestTurn: newer };
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+      pages: [newerPage],
+      pageParams: [undefined],
+    });
+    let signal!: AbortSignal;
+    let finishRead!: (value: { pages: AssistantHistory[]; pageParams: undefined[] }) => void;
+    const read = f.runtime.queryClient.fetchQuery({
+      queryKey: history.queryKey,
+      staleTime: 0,
+      queryFn: (context) => {
+        signal = context.signal;
+        return new Promise<{ pages: AssistantHistory[]; pageParams: undefined[] }>((resolve) => {
+          finishRead = resolve;
+        });
+      },
+    });
+    complete(f.receipt(command));
+    await sending;
+    await read;
+    assert.equal(signal.aborted, true);
+    finishRead({ pages: [page], pageParams: [undefined] });
+    assert.deepEqual(f.runtime.queryClient.getQueryData(history.queryKey)?.pages, [newerPage]);
+    assert.equal(f.runtime.queryClient.getQueryState(history.queryKey)?.isInvalidated, true);
   } finally {
     f.restore();
   }

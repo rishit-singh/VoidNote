@@ -121,6 +121,15 @@ export const assistantTurnSchema = z.object({
   updatedAt: timestamp,
 });
 
+/** Atomic admission receipt; turn-only readers retain their existing shape. */
+export const assistantSendReceiptSchema = assistantTurnSchema.extend({
+  userMessage: assistantMessageSchema.extend({ role: z.literal("user") }),
+  acceptanceSequence: z.number().int().positive(),
+  // Immediate SQL predecessor at acceptance, including on historical replay.
+  previousMessageId: id.nullable(),
+  replayed: z.boolean(),
+});
+
 export const assistantHistorySchema = z.object({
   thread: assistantThreadSchema,
   messages: z.array(assistantMessageSchema),
@@ -196,6 +205,7 @@ export const assistantArtifactListItemSchema = assistantArtifactSchema.omit({ co
 
 export type AssistantThread = z.infer<typeof assistantThreadSchema>;
 export type AssistantTurn = z.infer<typeof assistantTurnSchema>;
+export type AssistantSendReceipt = z.infer<typeof assistantSendReceiptSchema>;
 export type AssistantHistory = z.infer<typeof assistantHistorySchema>;
 export type AssistantMessage = z.infer<typeof assistantMessageSchema>;
 export type AssistantToolResult = z.infer<typeof assistantToolResultSchema>;

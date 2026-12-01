@@ -99,6 +99,25 @@ export const researchRunDetailSchema = z
   .strict();
 export type ResearchRunDetail = z.infer<typeof researchRunDetailSchema>;
 
+/** Browser task rows and status polling never carry report or evidence payloads. */
+export const researchRunListItemSchema = researchRunDetailSchema.pick({
+  id: true,
+  workspaceId: true,
+  question: true,
+  status: true,
+  stage: true,
+  quality: true,
+  error: true,
+  updatedAt: true,
+});
+export type ResearchRunListItem = z.infer<typeof researchRunListItemSchema>;
+
+export function researchRunListItem(run: ResearchRunListItem): ResearchRunListItem {
+  const { id, workspaceId, question, status, stage, quality, error, updatedAt } = run;
+
+  return { id, workspaceId, question, status, stage, quality, error, updatedAt };
+}
+
 export const researchRunStatusSchemaCompact = z
   .object({
     id: z.uuid(),

@@ -43,6 +43,7 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
     commands: [] as z.infer<typeof sendAssistantTurnSchema>[],
     opens: [] as z.infer<typeof openAssistantThreadSchema>[],
     artifactReads: 0,
+    artifactListReads: 0,
     loseNextResponse: false,
     enabled: true,
     outputEnabled: false,
@@ -162,6 +163,9 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         const input = sendAssistantTurnSchema.strict().parse(raw);
         expect(owner).toBe(true);
         expect(input.threadId).toBe(state.thread?.id);
+        const replayed = state.messages.some(
+          (message) => message.turnId === input.turnId && message.role === "user",
+        );
         state.commands.push(input);
         if (
           !state.turn ||
@@ -190,7 +194,16 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
           state.loseNextResponse = false;
           return route.abort("failed");
         }
-        return ok(state.turn);
+        const index = state.messages.findIndex(
+          (message) => message.turnId === input.turnId && message.role === "user",
+        );
+        return ok({
+          ...state.turn,
+          userMessage: state.messages[index],
+          acceptanceSequence: index + 1,
+          previousMessageId: state.messages[index - 1]?.id ?? null,
+          replayed,
+        });
       }
       case "/api/assistant.cancel": {
         const input = assistantScopeSchema.extend({ turnId: z.uuid() }).strict().parse(raw);
@@ -200,6 +213,7 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
       }
       case "/api/assistant.artifacts":
         assistantScopeSchema.extend({ noteId: z.uuid().optional() }).strict().parse(raw);
+        state.artifactListReads++;
         return ok(
           owner
             ? state.artifacts.map((artifact) => assistantArtifactListItemSchema.parse(artifact))
@@ -674,7 +688,12 @@ test("reload replays an uncertain turn exactly and preserves newer typing; Stop 
   panel = await open();
   await expect.poll(() => state.commands.length).toBe(2);
   expect(state.commands[1]).toEqual(state.commands[0]);
-  expect(state.opens[1]).toEqual(state.opens[0]);
+  expect(
+    state.opens.every(
+      (input) =>
+        input.threadId === state.opens[0]!.threadId && input.noteId === state.opens[0]!.noteId,
+    ),
+  ).toBe(true);
   await expect(panel.getByRole("textbox", { name: "Message Assistant" })).toHaveValue(
     "Keep this next question.",
   );
@@ -834,9 +853,28 @@ test("thread output recovers with reset and yields only to targeted saved SQL me
     sentMessages.map((message) => (JSON.parse(String(message)) as { type: string }).type),
   ).toEqual(expect.arrayContaining(["resume", "ack"]));
   expect(f.state.outputLeases).toHaveLength(2);
+  const historyBeforeSecondSend = f.state.historyReads;
+  await expect.poll(() => f.state.artifactListReads).toBeGreaterThan(1);
+  const artifactsBeforeSecondSend = f.state.artifactListReads;
   await panel.getByRole("textbox", { name: "Message Assistant" }).fill("And the next decision?");
+  // These reads start after durable acknowledgement. Waiting for both responses
+  // crosses the notification wave before asserting that it excluded other reads.
+  const acceptanceRefresh = Promise.all([
+    page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/api/assistant.threads",
+    ),
+    page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/api/assistant.conversationSummary",
+    ),
+  ]);
   await panel.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => f.state.commands.length).toBe(2);
+  await expect(panel.getByText("Queued", { exact: true })).toBeVisible();
+  await expect(panel.getByText("And the next decision?", { exact: true })).toHaveCount(1);
+  await Promise.all((await acceptanceRefresh).map((response) => response.finished()));
+  expect(f.state.opens).toHaveLength(1);
+  expect(f.state.historyReads).toBe(historyBeforeSecondSend);
+  expect(f.state.artifactListReads).toBe(artifactsBeforeSecondSend);
   sockets[1]!.send(
     JSON.stringify({
       type: "reset",

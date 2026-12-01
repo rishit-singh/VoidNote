@@ -102,8 +102,11 @@ void it("research completion refreshes its run and task lists without invalidati
   try {
     const keys: Record<string, QueryKey> = {
       run: trpc.researchRuns.get.queryKey({ workspaceId, runId }),
+      status: trpc.researchRuns.status.queryKey({ workspaceId, runId }),
       otherRun: trpc.researchRuns.get.queryKey({ workspaceId, runId: randomUUID() }),
+      otherStatus: trpc.researchRuns.status.queryKey({ workspaceId, runId: randomUUID() }),
       tasks: trpc.researchRuns.list.queryKey({ workspaceId, status: "all", limit: 6 }),
+      taskItems: trpc.researchRuns.listItems.queryKey({ workspaceId, status: "all", limit: 6 }),
       contacts: trpc.contacts.get.queryKey({ workspaceId, personId: randomUUID() }),
       legacy: trpc.research.list.queryKey({ workspaceId }),
       foreign: trpc.researchRuns.list.queryKey({
@@ -142,8 +145,63 @@ void it("research completion refreshes its run and task lists without invalidati
         .filter(([, query]) => query.state.isInvalidated)
         .map(([name]) => name)
         .sort(),
-      ["run", "tasks"],
+      ["run", "status", "taskItems", "tasks"],
     );
+  } finally {
+    cache.clear();
+    configureQueryIdentity(() => null);
+    if (descriptor) Object.defineProperty(globalThis, "window", descriptor);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+void it("accepted turns refresh peer history without refetching local history or artifacts", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+  const identity = { userId: randomUUID(), workspaceId: randomUUID(), epoch: 1 };
+  configureQueryIdentity(() => identity);
+  const runtime = getQueryRuntime();
+  const { queryClient: cache, trpc } = runtime;
+  const workspaceId = identity.workspaceId;
+  const threadId = randomUUID();
+  const noteId = randomUUID();
+  const scope = { workspaceId, threadId };
+  try {
+    const keys: Record<string, QueryKey> = {
+      threads: trpc.assistant.threads.queryKey({ workspaceId, noteId }),
+      history: trpc.assistant.history.queryKey(scope),
+      pagedHistory: trpc.assistant.history.infiniteQueryKey(scope),
+      summary: trpc.assistant.conversationSummary.queryKey(scope),
+      artifacts: trpc.assistant.artifacts.queryKey({ workspaceId, noteId }),
+      otherHistory: trpc.assistant.history.queryKey({ ...scope, threadId: randomUUID() }),
+      foreignHistory: trpc.assistant.history.queryKey({
+        ...scope,
+        workspaceId: randomUUID(),
+      }),
+    };
+    const queries = Object.fromEntries(
+      Object.entries(keys).map(([name, queryKey]) => [
+        name,
+        cache.getQueryCache().build(cache, { queryKey }),
+      ]),
+    );
+    const invalidated = () =>
+      Object.entries(queries)
+        .filter(([, query]) => query.state.isInvalidated)
+        .map(([name]) => name)
+        .sort();
+    const change = { workspaceId, noteId, id: threadId, kind: "turn-accepted" as const };
+    await notifyQueryChange("assistant", change, runtime, true);
+    assert.deepEqual(invalidated(), ["summary", "threads"]);
+
+    for (const query of Object.values(queries)) query.setData({});
+    // A peer has no local receipt merge; it uses the default refresh path.
+    await notifyQueryChange("assistant", change, runtime);
+    assert.deepEqual(invalidated(), ["history", "pagedHistory", "summary", "threads"]);
+
+    for (const query of Object.values(queries)) query.setData({});
+    await notifyQueryChange("assistant", { workspaceId, noteId, id: threadId }, runtime);
+    assert.deepEqual(invalidated(), ["artifacts", "history", "pagedHistory", "summary", "threads"]);
   } finally {
     cache.clear();
     configureQueryIdentity(() => null);
@@ -161,7 +219,11 @@ void it("a research completion batch refreshes its shared task list only once", 
   const { workspaceId } = identity;
   let reads = 0;
   const observer = new QueryObserver(runtime.queryClient, {
-    queryKey: runtime.trpc.researchRuns.list.queryKey({ workspaceId, status: "all", limit: 20 }),
+    queryKey: runtime.trpc.researchRuns.listItems.queryKey({
+      workspaceId,
+      status: "all",
+      limit: 20,
+    }),
     staleTime: Infinity,
     initialData: 0,
     queryFn: () => Promise.resolve(++reads),

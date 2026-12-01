@@ -319,7 +319,10 @@ export class WorkspaceFixture {
       return;
     }
     this.requests.push(`${method} ${path}${url.search}`);
-    if (method === "GET" && path === "/api/researchRuns.list") {
+    if (
+      method === "GET" &&
+      (path === "/api/researchRuns.list" || path === "/api/researchRuns.listItems")
+    ) {
       const input = researchRunListInputSchema
         .extend({ workspaceId: z.uuid() })
         .parse(JSON.parse(url.searchParams.get("input") ?? "null"));

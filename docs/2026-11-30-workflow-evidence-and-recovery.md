@@ -259,6 +259,38 @@ also pass. After deployments that add
 DO RPC methods, use authenticated read-only lease/socket acceptance before model
 checks; HTTP health alone does not establish that the DO code has converged.
 
+### Cross-plan audit: release gate still open
+
+This audit checkpoint is superseded for the three browser failures and the
+startup/read-efficiency implementation by
+[the December 1 batch evidence](2026-12-01-demo-read-efficiency.md).
+Research semantic/uncertain-operation and production-promotion boundaries remain
+open as described below.
+
+The later full PR browser run
+[46573955472](https://github.com/rishit-singh/VoidNote/actions/runs/46573955472)
+on `26bea1201fc635a3b3165b2be4cb3dccef900899` reports 231 passed, three failed,
+one skipped. The failures are Activity scope-switch reconnection
+(`tests/e2e/activity.spec.ts:184`), saved research during refresh failure
+(`tests/e2e/research-runs.spec.ts:139`), and the thread-research fixture rejecting
+`assistant.outputThreadLease` (`tests/e2e/research-runs.spec.ts:187`). The latter
+fixture does not recognize the added endpoint; the other failures require local
+diagnosis before classifying implementation versus fixture issues. Keep their
+valid recovery/identity assertions. Hosted chat acceptance above does not close
+this separate full-browser release gate.
+
+Read-only staging SQL during the plan reconciliation still finds twelve
+Lex/George runs: two answered, one partial, two insufficient-evidence reports
+and seven execution failures. Three model operations remain submitted and two
+tool operations uncertain, all without usage settlement in their operation rows.
+Do not replace these uncertain operations or treat completed insufficient-evidence
+reports as execution failures.
+
+Production remains version `b718f5eb-afe5-4dd5-ac2c-5f81b08175e0`, deployed from
+`96bafc4987a1741dfcf77d3567df8f05c012c9cc` by run `45323703310`. The newer main
+run `46219744589` failed its browser gate and skipped deployment. Staging success
+and current branch code therefore do not imply production delivery.
+
 - Exercise corrected-generation admission, a source change before inference,
   and a source change during inference. Check receipts as well as job status.
 - Resolve excerpts for core claims, action witnesses, Key Moments and optional

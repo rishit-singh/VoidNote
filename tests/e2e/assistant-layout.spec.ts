@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import {
   assistantHistoryInputSchema,
+  assistantOutputThreadScopeSchema,
   assistantScopeSchema,
   type AssistantMessage,
   type AssistantThread,
@@ -11,7 +12,7 @@ import {
 import { conversationSummaryScopeSchema } from "../../src/contracts/conversation-summaries";
 import { expect, test, timestamp, workspaceId, type WorkspaceFixture } from "./workspace-fixture";
 
-/** Saved-history layout acceptance, with no inference or mutation requests. */
+/** Saved-history layout acceptance, with no inference or domain mutations. */
 async function layoutFixture(page: Page, workspace: WorkspaceFixture) {
   const note = workspace.seedNote({ title: "Long conversation layout" });
   const thread: AssistantThread = {
@@ -67,8 +68,25 @@ async function layoutFixture(page: Page, workspace: WorkspaceFixture) {
   };
   await page.route("**/api/assistant.*", async (route) => {
     const request = route.request();
-    expect(request.method()).toBe("GET");
     const url = new URL(request.url());
+    if (url.pathname === "/api/assistant.outputThreadLease") {
+      expect(request.method()).toBe("POST");
+      expect(assistantOutputThreadScopeSchema.parse(request.postDataJSON())).toEqual({
+        workspaceId,
+        threadId: thread.id,
+      });
+      return route.fulfill({
+        status: 501,
+        json: {
+          error: {
+            message: "Provisional output is disabled in this saved-history layout fixture.",
+            code: -32603,
+            data: { code: "NOT_IMPLEMENTED", httpStatus: 501 },
+          },
+        },
+      });
+    }
+    expect(request.method()).toBe("GET");
     const raw: unknown = JSON.parse(url.searchParams.get("input") ?? "{}");
     expect(assistantScopeSchema.parse(raw).workspaceId).toBe(workspaceId);
     const ok = (data: unknown) => route.fulfill({ json: { result: { data } } });

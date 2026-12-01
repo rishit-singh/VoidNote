@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { reportDiagnostic } from "../../src/telemetry/diagnostics";
+import { errorMetadata, reportDiagnostic } from "../../src/telemetry/diagnostics";
+
+void test("database diagnostics retain SQLSTATE and transport codes without message content", () => {
+  for (const code of ["08006", "53300", "57014", "23505", "CONNECTION_CLOSED"]) {
+    const error = Object.assign(new Error("PRIVATE SQL host and parameters"), { code });
+    assert.deepEqual(errorMetadata(error), { errorCategory: "Error", errorCode: code });
+    assert.deepEqual(errorMetadata(new Error("PRIVATE query", { cause: error })), {
+      errorCategory: "Error",
+      errorCauses: [{ category: "Error", code }],
+    });
+  }
+  assert.deepEqual(errorMetadata({ code: "08006: PRIVATE query" }), {});
+});
 
 void test("diagnostics redact error messages and reject unsafe correlation fields", () => {
   const calls: unknown[][] = [];

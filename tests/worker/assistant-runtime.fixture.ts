@@ -5,6 +5,7 @@ import {
   assistantAgentName,
 } from "../../src/ai/assistant/agent";
 import type { AssistantServices, AssistantTurnInput } from "../../src/ai/assistant/services";
+import type { ResearchCommandAcknowledgement } from "../../src/ai/assistant/history";
 import { WorkspaceError } from "../../src/contracts/workspace";
 
 async function invoke<T>(operation: string, args: unknown[]): Promise<T> {
@@ -48,7 +49,16 @@ export class AssistantAgent extends ApplicationAssistantAgent {
       isCancelled: (...args) => invoke("isCancelled", args),
       authorize: (...args) => invoke("authorize", args),
       history: (...args) => invoke("history", args),
-      researchCommandAcknowledgements: (...args) => invoke("researchCommandAcknowledgements", args),
+      researchCommandAcknowledgements: async (...args) => {
+        const records = await invoke<
+          Array<
+            Omit<ResearchCommandAcknowledgement, "updatedAt"> & {
+              updatedAt: string;
+            }
+          >
+        >("researchCommandAcknowledgements", args);
+        return records.map((record) => ({ ...record, updatedAt: new Date(record.updatedAt) }));
+      },
       executeTool: (...args) => invoke("executeTool", args),
       admitModelRequest: (...args) => invoke("admitModelRequest", args),
     };

@@ -4,9 +4,11 @@ import { useMemo, useSyncExternalStore } from "react";
 
 import {
   ASSISTANT_OUTPUT_LEASE_MS,
+  ASSISTANT_OUTPUT_POLICY,
   ASSISTANT_OUTPUT_PROTOCOL,
   assistantOutputFrameSchema,
   assistantOutputLeaseSchema,
+  type AssistantOutputScope,
   type AssistantTurn,
 } from "@/contracts/assistant";
 import { ApiError, asApiError } from "@/lib/api-error";
@@ -167,7 +169,9 @@ export function observeAssistantOutput(session: OutputSession) {
           // Even "succeeded" remains provisional until the SQL history publishes.
           stop();
           if (session.isCurrent()) {
-            void Promise.resolve(session.onTerminal()).catch((error: unknown) => {
+            void (async () => {
+              await session.onTerminal();
+            })().catch((error: unknown) => {
               reportDiagnostic({
                 operation: "assistant-output.terminal-refresh",
                 outcome: "failed",
@@ -213,22 +217,6 @@ export function observeAssistantOutput(session: OutputSession) {
   return stop;
 }
 
-function connectBrowserOutput(url: string, protocols: string[], handlers: OutputHandlers) {
-  const socket = new WebSocket(url, protocols);
-  const message = (event: MessageEvent<unknown>) => handlers.message(event.data);
-  socket.addEventListener("message", message);
-  socket.addEventListener("error", handlers.error);
-  socket.addEventListener("close", handlers.close);
-  return {
-    close: () => {
-      socket.removeEventListener("message", message);
-      socket.removeEventListener("error", handlers.error);
-      socket.removeEventListener("close", handlers.close);
-      socket.close();
-    },
-  };
-}
-
 function connectBrowserThreadOutput(
   url: string,
   protocols: string[],
@@ -236,25 +224,35 @@ function connectBrowserThreadOutput(
     open: () => void;
     message: (data: unknown) => void;
     error: () => void;
-    close: () => void;
+    close: (code?: number) => void;
   },
 ) {
   const socket = new WebSocket(url, protocols);
   const open = () => handlers.open();
   const message = (event: MessageEvent<unknown>) => handlers.message(event.data);
+  const close = (event: CloseEvent) => handlers.close(event.code);
   socket.addEventListener("open", open);
   socket.addEventListener("message", message);
   socket.addEventListener("error", handlers.error);
-  socket.addEventListener("close", handlers.close);
+  socket.addEventListener("close", close);
   return {
     send: (data: string) => {
-      if (socket.readyState === WebSocket.OPEN) socket.send(data);
+      if (socket.readyState !== WebSocket.OPEN) {
+        throw new Error("Assistant output connection is not open.");
+      }
+      if (
+        socket.bufferedAmount + new TextEncoder().encode(data).byteLength >
+        ASSISTANT_OUTPUT_POLICY.maxQueuedBytes
+      ) {
+        throw new Error("Assistant output control queue exceeded its limit.");
+      }
+      socket.send(data);
     },
     close: () => {
       socket.removeEventListener("open", open);
       socket.removeEventListener("message", message);
       socket.removeEventListener("error", handlers.error);
-      socket.removeEventListener("close", handlers.close);
+      socket.removeEventListener("close", close);
       socket.close();
     },
   };
@@ -275,12 +273,15 @@ export function useAssistantOutput({
 }) {
   const runtime = getQueryRuntime();
   const turnId = activeTurn?.id;
+  const verifiedThread = runtime.queryClient
+    .getQueryData(runtime.trpc.assistant.threads.queryKey({ workspaceId, noteId }))
+    ?.some((thread) => thread.id === threadId);
   const threadScope = useMemo(
     () =>
-      !disabled && runtime.identity?.workspaceId === workspaceId
+      !disabled && verifiedThread && runtime.identity?.workspaceId === workspaceId
         ? { runtime, noteId, scope: { workspaceId, threadId } }
         : null,
-    [disabled, noteId, runtime, threadId, workspaceId],
+    [disabled, noteId, runtime, threadId, verifiedThread, workspaceId],
   );
   const owner = useMemo(() => {
     if (!threadScope) return null;
@@ -302,11 +303,24 @@ export function useAssistantOutput({
           workspaceId: threadScope.scope.workspaceId,
           threadId: threadScope.scope.threadId,
         });
-        void threadScope.runtime.queryClient.cancelQueries(filter).then(() => {
-          if (getQueryRuntime() === threadScope.runtime) {
-            return threadScope.runtime.queryClient.invalidateQueries(filter);
-          }
-        });
+        void threadScope.runtime.queryClient
+          .cancelQueries(filter)
+          .then(() => {
+            if (getQueryRuntime() === threadScope.runtime) {
+              return threadScope.runtime.queryClient.invalidateQueries(filter);
+            }
+          })
+          .catch((error: unknown) => {
+            reportDiagnostic({
+              operation: "assistant-output.fallback-refresh",
+              outcome: "failed",
+              error,
+              scope: {
+                workspaceId: threadScope.scope.workspaceId,
+                operationId: threadScope.scope.threadId,
+              },
+            });
+          });
       },
       onTerminal: (completedTurnId, status) =>
         refreshAssistantOutput(

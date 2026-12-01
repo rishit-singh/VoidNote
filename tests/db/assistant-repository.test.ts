@@ -82,6 +82,44 @@ function artifactInput(overrides: Partial<CreateAssistantArtifact> = {}): Create
 }
 
 void describe("assistant persistence and execution fences", () => {
+  void it("thread output follows acceptance sequence across clock regression and enforces live membership", async () => {
+    const f = await fixture();
+    assert.deepEqual(await assistant.outputThread(f.principal, f.workspaceId, f.thread.id), {
+      threadId: f.thread.id,
+      turn: null,
+    });
+    const first = randomUUID();
+    const second = randomUUID();
+    await assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, first, "First", policy);
+    await assistant.beginTurn(f.workspaceId, first);
+    await assistant.completeTurn(f.workspaceId, first, output);
+    await db
+      .update(assistantTurns)
+      .set({ createdAt: new Date("2099-01-01") })
+      .where(eq(assistantTurns.id, first));
+    await assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, second, "Second", policy);
+    assert.deepEqual(await assistant.outputThread(f.principal, f.workspaceId, f.thread.id), {
+      threadId: f.thread.id,
+      turn: { id: second, threadId: f.thread.id, status: "queued" },
+    });
+    const saved = await assistant.outputMessage(f.principal, f.workspaceId, f.thread.id, first);
+    assert.equal(saved?.text, output.text);
+    await db
+      .update(schema.workspaceMemberships)
+      .set({ revokedAt: new Date() })
+      .where(
+        and(
+          eq(schema.workspaceMemberships.workspaceId, f.workspaceId),
+          eq(schema.workspaceMemberships.userId, f.principal.id),
+        ),
+      );
+    assert.equal(await assistant.outputThread(f.principal, f.workspaceId, f.thread.id), null);
+    assert.equal(
+      await assistant.outputMessage(f.principal, f.workspaceId, f.thread.id, first),
+      null,
+    );
+  });
+
   void it("owns threads per principal even when both users are workspace members", async () => {
     const f = await fixture();
     const peer = await workspace();

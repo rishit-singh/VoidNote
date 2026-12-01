@@ -35,7 +35,11 @@ import { type TraceCarrier, withTraceContext } from "../../telemetry/context";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { executionTrace } from "../../telemetry/execution";
 import { assistantModelEvidence } from "./evidence";
-import { projectAssistantHistory } from "./history";
+import {
+  projectAssistantHistory,
+  type ResearchCommandAcknowledgement,
+  researchHistoryOperationIds,
+} from "./history";
 import {
   AssistantOutput,
   AssistantThreadOutput,
@@ -257,7 +261,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     return this.#threadOutputTransport().acknowledge(input);
   }
 
-  async resetThreadOutput(connectionId: string) {
+  resetThreadOutput(connectionId: string) {
     return this.#threadOutputTransport().reset(connectionId);
   }
 
@@ -598,37 +602,38 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       policy.skillVersion === "assistant-skills-v6";
 
     const priorHistory = history.filter((message) => message.turnId !== input.turnId);
+
     const priorMessages = priorHistory.filter(
       (message) =>
         !summary || !coveredMessages.has(message.id) || (grounded && message.role === "user"),
     );
-    const researchOperationIds = [
-      ...new Set(
-        priorHistory.flatMap((message) =>
-          message.tools
-            .filter((toolResult) => toolResult.name === "research_dispatch")
-            .map((toolResult) => toolResult.id),
-        ),
-      ),
-    ].slice(0, 50);
-    const acknowledgements =
-      researchOperationIds.length > 0
-        ? await services.researchCommandAcknowledgements(
-            execution.principal,
-            input.workspaceId,
-            execution.thread.id,
-            researchOperationIds,
-          )
-        : [];
-    await this.#checkActive(input.turnId);
+
+    const researchOperationIds =
+      policy.historyVersion === "receipts-v1" ? researchHistoryOperationIds(priorHistory) : [];
+
+    let acknowledgements: ResearchCommandAcknowledgement[] = [];
+
+    if (researchOperationIds.length > 0) {
+      acknowledgements = await services.researchCommandAcknowledgements(
+        execution.principal,
+        input.workspaceId,
+        execution.thread.id,
+        researchOperationIds,
+      );
+      await this.#checkActive(input.turnId);
+    }
 
     // History preserves conversational continuity, not current answer provenance.
     // Only evidence explicitly retrieved in this turn is published with its answer.
-    const messages = projectAssistantHistory(
-      priorMessages,
-      acknowledgements,
-      policy.maxHistoryMessages,
-    );
+    const messages =
+      policy.historyVersion === "receipts-v1"
+        ? projectAssistantHistory(priorMessages, acknowledgements, policy.maxHistoryMessages)
+        : priorMessages.map((message) => ({
+            role: message.role,
+            content: grounded
+              ? message.text
+              : `[Historical conversation; not a current contact/profile read.]\n${message.text}\nHistorical source dependencies: ${JSON.stringify(message.sources)}`,
+          }));
 
     if (summary) {
       messages.unshift({

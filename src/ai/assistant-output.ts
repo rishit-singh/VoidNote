@@ -130,6 +130,10 @@ export async function assistantOutputResponse(
   server.accept();
 
   let closed = false;
+  // The browser pins its connection identity with its initial resume frame.
+  // RPCs always use the independent server-owned ID, never another socket's ID.
+  let clientConnectionId: string | null = null;
+  let resetInFlight: Promise<void> | null = null;
   let readerCancellation: Promise<void> | undefined;
   const stop = (code: number) => {
     if (closed) {
@@ -153,39 +157,105 @@ export async function assistantOutputResponse(
   };
 
   server.addEventListener("message", (event) => {
-    if (!isV2 || typeof event.data !== "string" || !connectionId) {
+    if (
+      closed ||
+      !isV2 ||
+      typeof event.data !== "string" ||
+      new TextEncoder().encode(event.data).byteLength > ASSISTANT_OUTPUT_POLICY.maxFrameBytes ||
+      !connectionId
+    ) {
       stop(1008);
+
       return;
     }
+
     let value: unknown;
     try {
       value = JSON.parse(event.data) as unknown;
     } catch {
       stop(1008);
+
       return;
     }
+
+    const controlFailed = (error: unknown) => {
+      reportDiagnostic({
+        operation: "assistant.output.websocket",
+        outcome: "failed",
+        error,
+        scope: { workspaceId: scope.workspaceId },
+        details: { stage: "control" },
+      });
+      stop(1008);
+    };
+
     const ack = assistantOutputAckSchema.safeParse(value);
-    if (ack.success && ack.data.connectionId === connectionId) {
-      void agent.acknowledgeThreadOutput(ack.data).catch(() => stop(1008));
+    if (ack.success && ack.data.connectionId === clientConnectionId) {
+      ctx.waitUntil(
+        agent
+          .acknowledgeThreadOutput({ ...ack.data, connectionId })
+          .then((accepted) => {
+            if (!accepted) {
+              stop(1008);
+            }
+          })
+          .catch(controlFailed),
+      );
+
       return;
     }
+
     const reauth = assistantOutputReauthSchema.safeParse(value);
-    if (reauth.success && reauth.data.connectionId === connectionId) {
-      void agent
-        .reauthorizeThreadOutput({
-          workspaceId: scope.workspaceId,
-          threadId: scope.threadId,
-          connectionId,
-          ticket: reauth.data.ticket,
-        })
-        .catch(() => stop(1008));
+    if (reauth.success && reauth.data.connectionId === clientConnectionId) {
+      ctx.waitUntil(
+        agent
+          .reauthorizeThreadOutput({
+            workspaceId: scope.workspaceId,
+            threadId: scope.threadId,
+            connectionId,
+            ticket: reauth.data.ticket,
+          })
+          .catch(controlFailed),
+      );
+
       return;
     }
+
     const resume = assistantOutputResumeSchema.safeParse(value);
-    if (resume.success && resume.data.connectionId === connectionId) {
-      void agent.resetThreadOutput(connectionId).catch(() => stop(1008));
+    if (
+      resume.success &&
+      (clientConnectionId === null || resume.data.connectionId === clientConnectionId)
+    ) {
+      // A fresh reader already starts at zero. Its initial handshake must not
+      // reset a frame that may already have been delivered before this event.
+      if (clientConnectionId === null) {
+        clientConnectionId = resume.data.connectionId;
+
+        return;
+      }
+
+      // Coalesce controls while the reader processes this request. The reader
+      // additionally refuses another replacement until an applied frame ACK.
+      if (resetInFlight) {
+        return;
+      }
+
+      resetInFlight = agent
+        .resetThreadOutput(connectionId)
+        .then((accepted) => {
+          if (!accepted) {
+            stop(1013);
+          }
+        })
+        .catch(controlFailed)
+        .finally(() => {
+          resetInFlight = null;
+        });
+      ctx.waitUntil(resetInFlight);
+
       return;
     }
+
     stop(1008);
   });
   server.addEventListener("close", () => stop(1000));
@@ -235,7 +305,7 @@ export async function assistantOutputResponse(
             const frame = isV2
               ? assistantOutputV2FrameSchema.parse(JSON.parse(line))
               : assistantOutputFrameSchema.parse(JSON.parse(line));
-            if (closed || (!isV2 && frame.turnId !== legacyScope?.data.turnId)) {
+            if (closed || (legacyScope?.success && frame.turnId !== legacyScope.data.turnId)) {
               throw new Error("Output scope changed");
             }
 
@@ -269,7 +339,13 @@ export async function assistantOutputResponse(
 
         stop(1011);
       } finally {
-        if (deadline) clearTimeout(deadline);
+        if (deadline) {
+          clearTimeout(deadline);
+        }
+
+        // Reader refusal can end the stream before its control RPC resolves.
+        // Preserve that retryable close classification instead of racing 1000.
+        await (resetInFlight as Promise<void> | null);
         stop(1000);
         await (readerCancellation ??
           reader.cancel().catch((error: unknown) => {

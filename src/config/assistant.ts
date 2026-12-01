@@ -10,6 +10,8 @@ export const assistantPolicySchema = z.object({
     "assistant-skills-v5",
     "assistant-skills-v6",
   ]),
+  // Omitted on historical turns: retain their text-only history projection.
+  historyVersion: z.enum(["receipts-v1"]).optional(),
   model: z.string().trim().min(1).max(200),
   // Historical policies remain readable; new executions do not use allowances.
   budgetId: z.uuid().optional(),
@@ -42,6 +44,7 @@ export function readAssistantPolicy(env: AssistantPolicyEnvironment): AssistantP
   const result = assistantPolicySchema.safeParse({
     version: "assistant-v1",
     skillVersion: "assistant-skills-v6",
+    historyVersion: "receipts-v1",
     // Leave a final tool-free synthesis step after skill activation and paging.
     maxSteps: 8,
     model: env.ASSISTANT_MODEL,

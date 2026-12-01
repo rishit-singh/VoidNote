@@ -1,9 +1,12 @@
 "use client";
 
-import { MutationObserver, type QueryFilters } from "@tanstack/react-query";
+import { type InfiniteData, MutationObserver, type QueryFilters } from "@tanstack/react-query";
 
 import { queryPolicy } from "@/config/query";
 import {
+  type AssistantHistory,
+  assistantHistorySchema,
+  assistantMessageSchema,
   assistantOutputLeaseSchema,
   type AssistantOutputScope,
   type AssistantOutputThreadScope,
@@ -19,6 +22,7 @@ import {
   pendingAssistant,
   type PendingAssistantTurn,
 } from "@/stores/pending-assistant";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 const ACTIVE_INTERVAL_MS = 1_500;
 const CONVERSATION_SUMMARY_INTERVAL_MS = 30_000;
@@ -57,6 +61,7 @@ export async function requestAssistantThreadOutputLease(
   if (runtime !== getQueryRuntime() || runtime.identity?.workspaceId !== scope.workspaceId) {
     throw new Error("The Assistant output session changed.");
   }
+
   const mutation = new MutationObserver(
     runtime.queryClient,
     runtime.trpc.assistant.outputThreadLease.mutationOptions({ retry: false, gcTime: 0 }),
@@ -66,6 +71,7 @@ export async function requestAssistantThreadOutputLease(
     if (runtime !== getQueryRuntime()) {
       throw new Error("The Assistant output session changed.");
     }
+
     return assistantOutputLeaseSchema.parse(lease);
   } finally {
     mutation.reset();
@@ -98,38 +104,158 @@ export async function refreshAssistantOutput(
     return;
   }
 
-  const message = await rpcCall(() => runtime.client.assistant.outputMessage.query(input));
+  const message = assistantMessageSchema
+    .nullable()
+    .parse(await rpcCall(() => runtime.client.assistant.outputMessage.query(input)));
   if (runtime !== getQueryRuntime()) {
     return;
   }
-  const query = runtime.trpc.assistant.history.infiniteQueryOptions({
-    workspaceId: scope.workspaceId,
-    threadId: scope.threadId,
-    limit: 30,
-  });
-  runtime.queryClient.setQueryData(query.queryKey, (current) => {
-    if (!current) return current;
+
+  if (
+    message &&
+    (message.threadId !== scope.threadId ||
+      message.turnId !== scope.turnId ||
+      message.role !== "assistant")
+  ) {
+    throw new Error("Assistant output message does not match the requested turn.");
+  }
+
+  if (!message && scope.status === "succeeded") {
+    // A missing SQL publication is gap recovery, never a successful saved answer.
+    await runtime.queryClient.cancelQueries(historyFilter);
+    if (runtime === getQueryRuntime()) {
+      await runtime.queryClient.invalidateQueries(historyFilter);
+    }
+
+    throw new Error("Assistant output publication is not available yet.");
+  }
+
+  // A terminal hint carries no saved error or revision metadata. Failed runs may
+  // have no assistant message at all, so read the current SQL turn projection.
+  const failureHistory =
+    scope.status === "failed" || scope.status === "interrupted"
+      ? assistantHistorySchema.parse(
+          await rpcCall(() =>
+            runtime.client.assistant.history.query({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              limit: 30,
+            }),
+          ),
+        )
+      : null;
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+
+  if (failureHistory && failureHistory.thread.id !== scope.threadId) {
+    throw new Error("Assistant failure history does not match the requested thread.");
+  }
+
+  // A focus/page read may have started while the targeted request was in flight.
+  await runtime.queryClient.cancelQueries(historyFilter);
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+
+  runtime.queryClient.setQueriesData<InfiniteData<AssistantHistory>>(historyFilter, (current) => {
+    if (!current) {
+      return current;
+    }
+
+    const existingPage = message
+      ? current.pages.findIndex((page) => page.messages.some((entry) => entry.id === message.id))
+      : -1;
+    const userPage = message
+      ? current.pages.findIndex((page) =>
+          page.messages.some(
+            (entry) =>
+              entry.threadId === scope.threadId &&
+              entry.turnId === scope.turnId &&
+              entry.role === "user",
+          ),
+        )
+      : -1;
+    if (message && existingPage < 0 && userPage < 0) {
+      return current;
+    }
+
     return {
       ...current,
       pages: current.pages.map((page, index) => {
-        const messages =
-          index !== 0 || !message
-            ? page.messages
-            : [...page.messages.filter((entry) => entry.id !== message.id), message].sort(
-                (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
-              );
+        if (page.thread.id !== scope.threadId) {
+          return page;
+        }
+
+        let inserted = false;
+        const messages = !message
+          ? page.messages
+          : page.messages.flatMap((entry) => {
+              if (entry.id === message.id) {
+                if (index === existingPage && !inserted) {
+                  inserted = true;
+
+                  return [message];
+                }
+
+                return [];
+              }
+
+              if (
+                existingPage < 0 &&
+                index === userPage &&
+                !inserted &&
+                entry.threadId === scope.threadId &&
+                entry.turnId === scope.turnId &&
+                entry.role === "user"
+              ) {
+                inserted = true;
+
+                return [entry, message];
+              }
+
+              return [entry];
+            });
+        let latestTurn = page.latestTurn;
+        if (
+          failureHistory &&
+          (latestTurn?.id === scope.turnId || (!latestTurn && page.activeTurn?.id === scope.turnId))
+        ) {
+          latestTurn = failureHistory.latestTurn ?? failureHistory.activeTurn;
+        } else if (latestTurn?.id === scope.turnId) {
+          latestTurn = { ...latestTurn, status: scope.status };
+        }
+
         return {
           ...page,
           messages,
-          activeTurn: page.activeTurn?.id === scope.turnId ? null : page.activeTurn,
-          latestTurn:
-            page.latestTurn?.id === scope.turnId
-              ? { ...page.latestTurn, status: scope.status }
-              : page.latestTurn,
+          activeTurn:
+            page.activeTurn?.id === scope.turnId
+              ? (failureHistory?.activeTurn ?? null)
+              : page.activeTurn,
+          ...(latestTurn === undefined ? {} : { latestTurn }),
         };
       }),
     };
   });
+  // A missing owning user leaves the message's acceptance position unknown.
+  // Recover that scoped projection instead of inventing order from clocks/UUIDs.
+  await runtime.queryClient.invalidateQueries({
+    ...historyFilter,
+    predicate: (query) => {
+      const data = query.state.data as InfiniteData<AssistantHistory> | undefined;
+
+      return (
+        !data?.pages.length ||
+        (!!message &&
+          !data.pages.some((page) => page.messages.some((entry) => entry.id === message.id)))
+      );
+    },
+  });
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+
   if (
     message?.tools.some((tool) => tool.name === "artifact_create" && tool.status === "succeeded")
   ) {
@@ -245,7 +371,14 @@ export function assistantHistoryQueryOptions(workspaceId: string, threadId: stri
                 await runtime.queryClient.invalidateQueries(filter);
               }
             }),
-          ).catch(() => {});
+          ).catch((error: unknown) => {
+            reportDiagnostic({
+              operation: "assistant.history-projections",
+              outcome: "failed",
+              error,
+              scope: { workspaceId, operationId: threadId },
+            });
+          });
         }
       }
 

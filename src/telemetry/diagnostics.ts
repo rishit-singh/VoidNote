@@ -48,7 +48,8 @@ function category(value: unknown): string | undefined {
 }
 
 function safeCode(value: unknown): string | number | undefined {
-  if (typeof value === "string" && SAFE_CATEGORY.test(value)) return value;
+  if (typeof value === "string" && (SAFE_CATEGORY.test(value) || /^[0-9A-Z]{5}$/.test(value)))
+    return value;
   if (typeof value === "number" && Number.isSafeInteger(value) && Math.abs(value) <= 999_999) {
     return value;
   }

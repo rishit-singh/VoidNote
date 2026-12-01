@@ -10,8 +10,8 @@ import type { AssistantMemoryMutation } from "../../contracts/assistant/lineage"
 import type { AssistantProfileMutation } from "../../contracts/assistant/lineage";
 import type { ConversationSummary } from "../../contracts/conversation-summaries";
 import type { Principal } from "../../contracts/workspace";
-import type { ResearchCommandAcknowledgement } from "./history";
 import type { TraceCarrier } from "../../telemetry/context";
+import type { ResearchCommandAcknowledgement } from "./history";
 import type { AssistantToolName } from "./tools";
 
 export type AssistantTurnInput = { workspaceId: string; turnId: string };

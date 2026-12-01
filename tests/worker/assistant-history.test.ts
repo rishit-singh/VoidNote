@@ -5,6 +5,7 @@ import type { AssistantMessage } from "../../src/contracts/assistant";
 import {
   ASSISTANT_HISTORY_TOOL_CONTEXT_MAX_BYTES,
   projectAssistantHistory,
+  researchHistoryOperationIds,
   type ResearchCommandAcknowledgement,
 } from "../../src/ai/assistant/history";
 
@@ -85,14 +86,17 @@ void describe("assistant history projection", () => {
             name: "research_dispatch",
             status: "succeeded",
             summary: "x".repeat(600),
-            sources: [{ kind: "url", id: "must-not-leak", url: "https://example.org" }],
+            sources: [
+              { kind: "url", id: "must-not-leak", label: "Source", url: "https://example.org" },
+            ],
           },
         ],
       );
     });
-    const acknowledgements = messages
-      .slice(-50)
-      .map((item, index) => acknowledgement(`operation-${index + 5}`));
+    const operationIds = researchHistoryOperationIds(messages);
+    assert.equal(operationIds[0], "operation-54");
+    assert.equal(operationIds.length, 50);
+    const acknowledgements = operationIds.map((id) => acknowledgement(id));
     const projected = projectAssistantHistory(messages, acknowledgements, 100);
     const toolContext = projected.at(-1)!.content;
 

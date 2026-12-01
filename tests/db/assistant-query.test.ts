@@ -6,6 +6,7 @@ import { it } from "node:test";
 
 import type {
   AssistantHistory,
+  AssistantMessage,
   AssistantThread,
   AssistantTurn,
 } from "../../src/contracts/assistant";
@@ -492,15 +493,17 @@ void it("profile run acknowledgement survives failed refresh and reload without 
   }
 });
 
-void it("socket terminal refresh cancels and invalidates only its generated history and note-artifact keys", async () => {
+void it("terminal output merges exact SQL sources across history keys and pages without history or artifact refresh", async () => {
   const f = fixture();
+  const nativeFetch = globalThis.fetch;
   try {
     const { trpc, queryClient } = f.runtime;
-    const history = trpc.assistant.history.infiniteQueryKey({
+    const input = {
       workspaceId: f.scope.workspaceId,
       threadId: f.thread.id,
-      limit: 30,
-    });
+    };
+    const history = trpc.assistant.history.infiniteQueryKey({ ...input, limit: 30 });
+    const alternate = trpc.assistant.history.infiniteQueryKey({ ...input, limit: 10 });
     const otherHistory = trpc.assistant.history.infiniteQueryKey({
       workspaceId: f.scope.workspaceId,
       threadId: randomUUID(),
@@ -514,24 +517,468 @@ void it("socket terminal refresh cancels and invalidates only its generated hist
       workspaceId: f.scope.workspaceId,
       noteId: randomUUID(),
     });
-    queryClient.setQueryData(history, { pages: [], pageParams: [] });
+    const turn = f.turn(randomUUID(), "running");
+    const newerTurn = f.turn(randomUUID(), "running");
+    const message = {
+      id: randomUUID(),
+      threadId: f.thread.id,
+      turnId: turn.id,
+      role: "assistant",
+      text: "Saved answer",
+      tools: [],
+      sources: [
+        {
+          kind: "transcript",
+          id: randomUUID(),
+          label: "Cited passage",
+          revision: 7,
+          noteId: f.scope.noteId,
+          recordingId: randomUUID(),
+          runId: randomUUID(),
+          startSeconds: 12,
+          endSeconds: 18,
+        },
+      ],
+      createdAt: turn.createdAt,
+    } satisfies AssistantMessage;
+    const page = {
+      thread: f.thread,
+      messages: [],
+      activeTurn: turn,
+      nextCursor: "older",
+    } satisfies AssistantHistory;
+    const userMessage = { ...message, id: randomUUID(), role: "user" as const, text: "Question" };
+    queryClient.setQueryData(history, {
+      pages: [
+        { ...page, activeTurn: newerTurn, latestTurn: newerTurn },
+        { ...page, messages: [message], latestTurn: turn, nextCursor: null },
+      ],
+      pageParams: [null, "older"],
+    });
+    queryClient.setQueryData(alternate, {
+      pages: [{ ...page, messages: [userMessage] }],
+      pageParams: [null],
+    });
     queryClient.setQueryData(otherHistory, { pages: [], pageParams: [] });
     queryClient.setQueryData(artifacts, []);
     queryClient.setQueryData(otherArtifacts, []);
+    const requests: string[] = [];
+    globalThis.fetch = (url) => {
+      requests.push(url instanceof Request ? url.url : String(url));
+      return Promise.resolve(Response.json({ result: { data: message } }));
+    };
     await refreshAssistantOutput(
       {
         workspaceId: f.scope.workspaceId,
         noteId: f.scope.noteId,
         threadId: f.thread.id,
-        turnId: randomUUID(),
+        turnId: turn.id,
+        status: "succeeded",
       },
       f.runtime,
     );
-    assert.equal(queryClient.getQueryState(history)?.isInvalidated, true);
-    assert.equal(queryClient.getQueryState(artifacts)?.isInvalidated, true);
+    assert.equal(requests.length, 1);
+    assert.match(requests[0]!, /assistant.outputMessage/);
+    const result = queryClient.getQueryData<{ pages: AssistantHistory[] }>(history)!;
+    assert.deepEqual(result.pages[0]!.activeTurn, newerTurn);
+    assert.deepEqual(result.pages[0]!.latestTurn, newerTurn);
+    assert.deepEqual(result.pages[1]!.messages, [message]);
+    assert.equal(result.pages[1]!.activeTurn, null);
+    assert.equal(result.pages[1]!.latestTurn?.status, "succeeded");
+    assert.equal(result.pages.flatMap((entry) => entry.messages).length, 1);
+    const alternatePage = queryClient.getQueryData<{ pages: AssistantHistory[] }>(alternate)!
+      .pages[0]!;
+    assert.deepEqual(alternatePage.messages, [userMessage, message]);
+    assert.equal(alternatePage.activeTurn, null);
+    assert.equal("latestTurn" in alternatePage, false);
+    assert.equal(queryClient.getQueryState(history)?.isInvalidated, false);
+    assert.equal(queryClient.getQueryState(artifacts)?.isInvalidated, false);
     assert.equal(queryClient.getQueryState(otherHistory)?.isInvalidated, false);
     assert.equal(queryClient.getQueryState(otherArtifacts)?.isInvalidated, false);
+    globalThis.fetch = () =>
+      Promise.resolve(
+        Response.json({
+          result: {
+            data: {
+              ...message,
+              tools: [
+                {
+                  id: "saved-artifact",
+                  name: "artifact_create",
+                  status: "succeeded",
+                  summary: "Saved",
+                  sources: [],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    await refreshAssistantOutput(
+      {
+        ...input,
+        noteId: f.scope.noteId,
+        turnId: turn.id,
+        status: "succeeded",
+      },
+      f.runtime,
+    );
+    assert.equal(queryClient.getQueryState(artifacts)?.isInvalidated, true);
+    assert.equal(queryClient.getQueryState(otherArtifacts)?.isInvalidated, false);
+    assert.equal(queryClient.getQueryState(history)?.isInvalidated, false);
+    assert.equal(
+      queryClient
+        .getQueryData<{ pages: AssistantHistory[] }>(history)!
+        .pages.flatMap((entry) => entry.messages).length,
+      1,
+    );
   } finally {
+    globalThis.fetch = nativeFetch;
+    f.restore();
+  }
+});
+
+for (const clock of ["tie", "regression"] as const) {
+  void it(`terminal replies follow their owning user without reordering SQL acceptance order on timestamp ${clock}`, async () => {
+    const f = fixture();
+    const nativeFetch = globalThis.fetch;
+    try {
+      const turn = f.turn(randomUUID(), "running");
+      const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+      const user = {
+        id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        threadId: f.thread.id,
+        turnId: turn.id,
+        role: "user" as const,
+        text: "Question",
+        tools: [],
+        sources: [],
+        createdAt: "2026-11-30T12:00:00.000Z",
+      };
+      const preceding = {
+        ...user,
+        id: randomUUID(),
+        turnId: randomUUID(),
+        text: "Earlier accepted",
+      };
+      const following = { ...user, id: randomUUID(), turnId: randomUUID(), text: "Later accepted" };
+      const reply = {
+        ...user,
+        id: "00000000-0000-4000-8000-000000000000",
+        role: "assistant" as const,
+        text: "Exact saved reply",
+        createdAt: clock === "tie" ? user.createdAt : "2026-11-30T11:59:00.000Z",
+      };
+      f.runtime.queryClient.setQueryData(options.queryKey, {
+        pages: [
+          {
+            thread: f.thread,
+            messages: [preceding, user, following],
+            activeTurn: turn,
+            latestTurn: turn,
+            nextCursor: null,
+          },
+        ],
+        pageParams: [null],
+      });
+      let requests = 0;
+      globalThis.fetch = () => {
+        requests++;
+        return Promise.resolve(Response.json({ result: { data: reply } }));
+      };
+      const scope = {
+        workspaceId: f.scope.workspaceId,
+        noteId: f.scope.noteId,
+        threadId: f.thread.id,
+        turnId: turn.id,
+        status: "succeeded" as const,
+      };
+      await refreshAssistantOutput(scope, f.runtime);
+      await refreshAssistantOutput(scope, f.runtime);
+      assert.deepEqual(f.runtime.queryClient.getQueryData(options.queryKey)?.pages[0]?.messages, [
+        preceding,
+        user,
+        reply,
+        following,
+      ]);
+      assert.equal(requests, 2);
+      assert.equal(f.runtime.queryClient.getQueryState(options.queryKey)?.isInvalidated, false);
+    } finally {
+      globalThis.fetch = nativeFetch;
+      f.restore();
+    }
+  });
+}
+
+void it("a reply whose owning user is missing leaves ordering untouched and invalidates only the scoped gap", async () => {
+  const f = fixture();
+  const nativeFetch = globalThis.fetch;
+  try {
+    const turn = f.turn(randomUUID(), "running");
+    const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const other = assistantHistoryQueryOptions(f.scope.workspaceId, randomUUID());
+    const page = {
+      thread: f.thread,
+      messages: [],
+      activeTurn: turn,
+      latestTurn: turn,
+      nextCursor: null,
+    };
+    f.runtime.queryClient.setQueryData(options.queryKey, { pages: [page], pageParams: [null] });
+    f.runtime.queryClient.setQueryData(other.queryKey, { pages: [], pageParams: [] });
+    globalThis.fetch = () =>
+      Promise.resolve(
+        Response.json({
+          result: {
+            data: {
+              id: randomUUID(),
+              threadId: f.thread.id,
+              turnId: turn.id,
+              role: "assistant",
+              text: "Saved reply",
+              sources: [],
+              tools: [],
+              createdAt: turn.createdAt,
+            },
+          },
+        }),
+      );
+    await refreshAssistantOutput(
+      {
+        workspaceId: f.scope.workspaceId,
+        noteId: f.scope.noteId,
+        threadId: f.thread.id,
+        turnId: turn.id,
+        status: "succeeded",
+      },
+      f.runtime,
+    );
+    assert.deepEqual(f.runtime.queryClient.getQueryData(options.queryKey)?.pages[0], page);
+    assert.equal(f.runtime.queryClient.getQueryState(options.queryKey)?.isInvalidated, true);
+    assert.equal(f.runtime.queryClient.getQueryState(other.queryKey)?.isInvalidated, false);
+  } finally {
+    globalThis.fetch = nativeFetch;
+    f.restore();
+  }
+});
+
+for (const status of ["failed", "interrupted"] as const) {
+  void it(`${status} output without a message recovers the saved failure reason from scoped SQL history`, async () => {
+    const f = fixture();
+    const nativeFetch = globalThis.fetch;
+    try {
+      const turn = f.turn(randomUUID(), "running");
+      const savedTurn = {
+        ...turn,
+        status,
+        error: "The saved provider failure reason.",
+        updatedAt: "2026-11-30T12:01:00.000Z",
+      };
+      const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+      const page = {
+        thread: f.thread,
+        messages: [],
+        activeTurn: turn,
+        latestTurn: turn,
+        nextCursor: null,
+      };
+      f.runtime.queryClient.setQueryData(options.queryKey, {
+        pages: [page, { thread: f.thread, messages: [], activeTurn: turn, nextCursor: null }],
+        pageParams: [null, "older"],
+      });
+      const requests: string[] = [];
+      globalThis.fetch = (url) => {
+        const path = url instanceof Request ? url.url : String(url);
+        requests.push(path);
+        return Promise.resolve(
+          Response.json({
+            result: {
+              data: path.includes("assistant.outputMessage")
+                ? null
+                : {
+                    ...page,
+                    activeTurn: null,
+                    latestTurn: savedTurn,
+                  },
+            },
+          }),
+        );
+      };
+      await refreshAssistantOutput(
+        {
+          workspaceId: f.scope.workspaceId,
+          noteId: f.scope.noteId,
+          threadId: f.thread.id,
+          turnId: turn.id,
+          status,
+        },
+        f.runtime,
+      );
+      assert.equal(requests.length, 2);
+      assert.match(requests[1]!, /assistant.history/);
+      for (const cached of f.runtime.queryClient.getQueryData(options.queryKey)!.pages) {
+        assert.equal(cached.activeTurn, null);
+        assert.deepEqual(cached.latestTurn, savedTurn);
+        assert.deepEqual(cached.messages, []);
+      }
+    } finally {
+      globalThis.fetch = nativeFetch;
+      f.restore();
+    }
+  });
+}
+
+void it("terminal merge cancels reads begun before and during output lookup so stale active turns cannot return", async () => {
+  const f = fixture();
+  const nativeFetch = globalThis.fetch;
+  try {
+    const { queryClient, trpc } = f.runtime;
+    const history = trpc.assistant.history.infiniteQueryKey({
+      workspaceId: f.scope.workspaceId,
+      threadId: f.thread.id,
+      limit: 30,
+    });
+    const turn = f.turn(randomUUID(), "running");
+    const stale = {
+      pages: [
+        {
+          thread: f.thread,
+          messages: [],
+          activeTurn: turn,
+          latestTurn: turn,
+          nextCursor: null,
+        },
+      ],
+      pageParams: [null],
+    };
+    queryClient.setQueryData(history, stale);
+    const reads: Array<(value: typeof stale) => void> = [];
+    const signals: AbortSignal[] = [];
+    const read = () =>
+      queryClient.fetchQuery({
+        queryKey: history,
+        staleTime: 0,
+        queryFn: ({ signal }) => {
+          signals.push(signal);
+          return new Promise<typeof stale>((resolve) => reads.push(resolve));
+        },
+      });
+    const firstRead = read();
+    let finishOutput!: (response: Response) => void;
+    globalThis.fetch = () =>
+      new Promise<Response>((resolve) => {
+        finishOutput = resolve;
+      });
+    const refresh = refreshAssistantOutput(
+      {
+        workspaceId: f.scope.workspaceId,
+        threadId: f.thread.id,
+        noteId: f.scope.noteId,
+        turnId: turn.id,
+        status: "cancelled",
+      },
+      f.runtime,
+    );
+    await firstRead;
+    assert.equal(signals[0]?.aborted, true);
+    await new Promise((done) => setImmediate(done));
+    const secondRead = read();
+    finishOutput(Response.json({ result: { data: null } }));
+    await secondRead;
+    assert.equal(signals[1]?.aborted, true);
+    await refresh;
+    for (const resolve of reads) resolve(stale);
+    await new Promise((done) => setImmediate(done));
+    const page = queryClient.getQueryData<{ pages: AssistantHistory[] }>(history)!.pages[0]!;
+    assert.equal(page.activeTurn, null);
+    assert.equal(page.latestTurn?.status, "cancelled");
+    assert.equal(page.messages.length, 0);
+  } finally {
+    globalThis.fetch = nativeFetch;
+    f.restore();
+  }
+});
+
+void it("terminal output rejects mismatched message identity and cannot populate a later account", async () => {
+  const f = fixture();
+  const nativeFetch = globalThis.fetch;
+  try {
+    const scope = {
+      workspaceId: f.scope.workspaceId,
+      threadId: f.thread.id,
+      noteId: f.scope.noteId,
+      turnId: randomUUID(),
+      status: "succeeded" as const,
+    };
+    const message: AssistantMessage = {
+      id: randomUUID(),
+      threadId: randomUUID(),
+      turnId: scope.turnId,
+      role: "assistant",
+      text: "Wrong thread",
+      sources: [],
+      tools: [],
+      createdAt: f.thread.createdAt,
+    };
+    globalThis.fetch = () => Promise.resolve(Response.json({ result: { data: message } }));
+    await assert.rejects(refreshAssistantOutput(scope, f.runtime), /does not match/);
+    let finishOutput!: (response: Response) => void;
+    globalThis.fetch = () =>
+      new Promise<Response>((resolve) => {
+        finishOutput = resolve;
+      });
+    const refresh = refreshAssistantOutput(scope, f.runtime);
+    await new Promise((done) => setImmediate(done));
+    const next = f.switchAccount();
+    finishOutput(Response.json({ result: { data: { ...message, threadId: f.thread.id } } }));
+    await refresh;
+    assert.equal(next.queryClient.getQueryCache().getAll().length, 0);
+    assert.equal(f.runtime.queryClient.getQueryCache().getAll().length, 0);
+  } finally {
+    globalThis.fetch = nativeFetch;
+    f.restore();
+  }
+});
+
+void it("a missing successful SQL publication remains active and triggers explicit gap recovery", async () => {
+  const f = fixture();
+  const nativeFetch = globalThis.fetch;
+  try {
+    const turn = f.turn(randomUUID(), "running");
+    const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    f.runtime.queryClient.setQueryData(options.queryKey, {
+      pages: [
+        {
+          thread: f.thread,
+          messages: [],
+          activeTurn: turn,
+          latestTurn: turn,
+          nextCursor: null,
+        },
+      ],
+      pageParams: [null],
+    });
+    globalThis.fetch = () => Promise.resolve(Response.json({ result: { data: null } }));
+    await assert.rejects(
+      refreshAssistantOutput(
+        {
+          workspaceId: f.scope.workspaceId,
+          threadId: f.thread.id,
+          noteId: f.scope.noteId,
+          turnId: turn.id,
+          status: "succeeded",
+        },
+        f.runtime,
+      ),
+      /publication is not available/,
+    );
+    assert.equal(
+      f.runtime.queryClient.getQueryData(options.queryKey)?.pages[0]?.activeTurn?.id,
+      turn.id,
+    );
+    assert.equal(f.runtime.queryClient.getQueryState(options.queryKey)?.isInvalidated, true);
+  } finally {
+    globalThis.fetch = nativeFetch;
     f.restore();
   }
 });

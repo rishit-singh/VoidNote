@@ -22,9 +22,11 @@ export function createAssistantThreadOutputLease(
   scope: AssistantOutputThreadScope,
 ) {
   const { env } = getCloudflareContext();
+
   const agent = env.ASSISTANT_AGENT.get(
     env.ASSISTANT_AGENT.idFromName(`assistant-${scope.workspaceId}-${scope.threadId}`),
   );
+
   return agent.createThreadOutputLease({ ...scope, actorId: principal.id });
 }
 

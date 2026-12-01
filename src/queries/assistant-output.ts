@@ -4,10 +4,10 @@ import {
   ASSISTANT_OUTPUT_LEASE_MS,
   ASSISTANT_OUTPUT_POLICY,
   ASSISTANT_OUTPUT_PROTOCOL_V2,
-  assistantOutputV2FrameSchema,
   type AssistantOutputThreadScope,
+  assistantOutputV2FrameSchema,
 } from "@/contracts/assistant";
-import { asApiError, ApiError } from "@/lib/api-error";
+import { ApiError, asApiError } from "@/lib/api-error";
 import type { QueryRuntime } from "@/lib/query-runtime";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
 
@@ -15,11 +15,13 @@ type SocketHandlers = {
   open: () => void;
   message: (data: unknown) => void;
   error: () => void;
-  close: () => void;
+  close: (code?: number) => void;
 };
 
 type Socket = { send: (data: string) => void; close: () => void };
+
 type Lease = { ticket: string; expiresAt: string };
+
 type TurnOutput = {
   streamId: string;
   cursor: number;
@@ -49,7 +51,7 @@ const policy = {
   reconnectDelayMs: 1_000,
   maxReconnectDelayMs: 8_000,
   reauthorizeBeforeExpiryMs: 8_000,
-  disconnectGraceMs: 3_000,
+  maxPendingTerminalRefreshes: 8,
 } as const;
 
 export class AssistantOutputOwner {
@@ -57,44 +59,54 @@ export class AssistantOutputOwner {
   #listeners = new Set<() => void>();
   #outputs = new Map<string, TurnOutput>();
   #socket: Socket | null = null;
+  #opened = false;
   #sequence = 0;
   #connections = 0;
   #failures = 0;
   #reconnectTimer: (() => void) | null = null;
   #reauthTimer: (() => void) | null = null;
-  #releaseTimer: (() => void) | null = null;
   #stopped = false;
   #connecting = false;
+  #terminals = new Map<string, { pending: boolean }>();
+  #activate: () => void;
 
-  constructor(session: AssistantOutputOwnerSession) {
+  constructor(session: AssistantOutputOwnerSession, activate: () => void = () => {}) {
     this.#session = session;
+    this.#activate = activate;
   }
 
   subscribe = (listener: () => void) => {
+    if (!this.#session.isCurrent()) {
+      this.dispose();
+
+      return () => {};
+    }
+
+    this.#activate();
     if (this.#stopped) {
       this.#stopped = false;
       this.#connections = 0;
       this.#failures = 0;
       this.#outputs.clear();
     }
+
     this.#listeners.add(listener);
-    this.#releaseTimer?.();
-    this.#releaseTimer = null;
     this.#ensureConnection();
+
     return () => {
       this.#listeners.delete(listener);
-      if (this.#listeners.size === 0) {
-        this.#releaseTimer = this.#session.schedule(() => this.#stop(), policy.disconnectGraceMs);
+      if (!this.#session.isCurrent()) {
+        this.dispose();
       }
     };
   };
 
   text(turnId: string | undefined): string | null {
-    return turnId ? (this.#outputs.get(turnId)?.text ?? null) : null;
+    return this.#session.isCurrent() && turnId ? (this.#outputs.get(turnId)?.text ?? null) : null;
   }
 
   healthy(): boolean {
-    return !this.#stopped && this.#socket !== null && this.#session.isCurrent();
+    return !this.#stopped && this.#opened && this.#session.isCurrent();
   }
 
   #notify() {
@@ -104,76 +116,152 @@ export class AssistantOutputOwner {
   }
 
   #ensureConnection() {
-    if (this.#stopped || this.#connecting || this.#socket || this.#listeners.size === 0) {
+    if (this.#stopped || this.#connecting || this.#socket || this.#reconnectTimer) {
       return;
     }
+
     void this.#connect();
   }
 
   async #connect() {
     if (!this.#session.isCurrent()) {
       this.#stop();
+
       return;
     }
+
     this.#connecting = true;
     this.#connections++;
     const attempt = ++this.#sequence;
-    const ownsAttempt = () =>
-      !this.#stopped && this.#session.isCurrent() && this.#sequence === attempt;
+    const ownsAttempt = () => {
+      if (!this.#session.isCurrent()) {
+        this.#stop();
+
+        return false;
+      }
+
+      return !this.#stopped && this.#sequence === attempt;
+    };
+
     try {
       const lease = await this.#session.lease();
       if (!ownsAttempt()) {
         return;
       }
+
       const remaining = Math.min(
         Date.parse(lease.expiresAt) - this.#session.now(),
         ASSISTANT_OUTPUT_LEASE_MS,
       );
       if (remaining <= 0) {
         this.#reconnect(true);
+
         return;
       }
+
       const url = new URL("/api/assistant/output", this.#session.origin);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       url.search = new URLSearchParams(this.#session.scope).toString();
       this.#connectionId = crypto.randomUUID().replaceAll("-", "");
       let expiresAt = this.#session.now() + remaining;
-      let connection!: Socket;
-      connection = this.#session.connect(url.href, [ASSISTANT_OUTPUT_PROTOCOL_V2, lease.ticket], {
-        open: () => {
-          if (ownsAttempt()) {
-            connection.send(JSON.stringify({ type: "resume", connectionId: this.#connectionId }));
-          }
+      const connection = this.#session.connect(
+        url.href,
+        [ASSISTANT_OUTPUT_PROTOCOL_V2, lease.ticket],
+        {
+          open: () => {
+            if (ownsAttempt()) {
+              try {
+                this.#requestReset(connection);
+                this.#opened = true;
+                this.#session.onConnectionChange?.(true);
+                this.#notify();
+              } catch (error) {
+                reportDiagnostic({
+                  operation: "assistant-output.resume",
+                  outcome: "retry",
+                  error,
+                  scope: { workspaceId: this.#session.scope.workspaceId },
+                });
+                this.#reconnect(true);
+              }
+            }
+          },
+          message: (data) => {
+            if (ownsAttempt()) {
+              try {
+                this.#receive(data, connection);
+              } catch (error) {
+                reportDiagnostic({
+                  operation: "assistant-output.receive",
+                  outcome: "retry",
+                  error,
+                  scope: { workspaceId: this.#session.scope.workspaceId },
+                });
+                this.#reconnect(true);
+              }
+            }
+          },
+          error: () => {
+            if (!ownsAttempt()) {
+              return;
+            }
+
+            reportDiagnostic({
+              operation: "assistant-output.transport",
+              outcome: "retry",
+              scope: { workspaceId: this.#session.scope.workspaceId },
+              details: { reason: "socket-error" },
+            });
+            this.#reconnect(true);
+          },
+          close: (code) => {
+            if (!ownsAttempt()) {
+              return;
+            }
+
+            if (code === 1008) {
+              reportDiagnostic({
+                operation: "assistant-output.transport",
+                outcome: "deferred",
+                scope: { workspaceId: this.#session.scope.workspaceId },
+                details: { reason: "scope-revoked" },
+              });
+              this.#stop();
+            } else {
+              this.#reconnect(this.#session.now() < expiresAt);
+            }
+          },
         },
-        message: (data) => {
-          if (ownsAttempt()) {
-            this.#receive(data, connection);
-          }
-        },
-        error: () => {
-          if (ownsAttempt()) this.#reconnect(true);
-        },
-        close: () => {
-          if (ownsAttempt()) this.#reconnect(this.#session.now() < expiresAt);
-        },
-      });
+      );
       if (!ownsAttempt()) {
         connection.close();
+
         return;
       }
+
       this.#socket = connection;
-      this.#failures = 0;
       expiresAt = this.#session.now() + remaining;
       this.#scheduleReauthorization(connection, expiresAt, attempt);
-      this.#session.onConnectionChange?.(true);
-      this.#notify();
     } catch (error) {
-      if (!ownsAttempt()) return;
-      const failure = asApiError(error);
-      if (failure instanceof ApiError && (failure.status < 500 || failure.status === 501)) {
-        this.#stop();
+      if (!ownsAttempt()) {
         return;
       }
+
+      const failure = asApiError(error);
+      const unavailable =
+        failure instanceof ApiError && (failure.status < 500 || failure.status === 501);
+      reportDiagnostic({
+        operation: "assistant-output.connect",
+        outcome: unavailable ? "deferred" : "retry",
+        error: failure,
+        scope: { workspaceId: this.#session.scope.workspaceId },
+      });
+      if (unavailable) {
+        this.#stop();
+
+        return;
+      }
+
       this.#reconnect(true);
     } finally {
       this.#connecting = false;
@@ -182,7 +270,7 @@ export class AssistantOutputOwner {
 
   #connectionId = "";
 
-  async #scheduleReauthorization(connection: Socket, expiresAt: number, attempt: number) {
+  #scheduleReauthorization(connection: Socket, expiresAt: number, attempt: number) {
     this.#reauthTimer?.();
     const remaining = expiresAt - this.#session.now();
     this.#reauthTimer = this.#session.schedule(
@@ -200,11 +288,35 @@ export class AssistantOutputOwner {
       this.#socket !== connection ||
       !this.#session.isCurrent()
     ) {
+      if (!this.#session.isCurrent()) {
+        this.#stop();
+      }
+
       return;
     }
+
     try {
       const lease = await this.#session.lease();
-      if (this.#sequence !== attempt || this.#socket !== connection) return;
+      if (!this.#session.isCurrent()) {
+        this.#stop();
+
+        return;
+      }
+
+      if (this.#sequence !== attempt || this.#socket !== connection) {
+        return;
+      }
+
+      const remaining = Math.min(
+        Date.parse(lease.expiresAt) - this.#session.now(),
+        ASSISTANT_OUTPUT_LEASE_MS,
+      );
+      if (remaining <= 0) {
+        this.#reconnect(true);
+
+        return;
+      }
+
       connection.send(
         JSON.stringify({
           type: "reauth",
@@ -212,17 +324,26 @@ export class AssistantOutputOwner {
           ticket: lease.ticket,
         }),
       );
-      const remaining = Math.min(
-        Date.parse(lease.expiresAt) - this.#session.now(),
-        ASSISTANT_OUTPUT_LEASE_MS,
-      );
-      if (remaining <= 0) {
-        this.#reconnect(true);
+      this.#scheduleReauthorization(connection, this.#session.now() + remaining, attempt);
+    } catch (error) {
+      if (this.#sequence !== attempt || this.#socket !== connection) {
         return;
       }
-      this.#scheduleReauthorization(connection, this.#session.now() + remaining, attempt);
-    } catch {
-      this.#reconnect(true);
+
+      const failure = asApiError(error);
+      const denied =
+        failure instanceof ApiError && (failure.status < 500 || failure.status === 501);
+      reportDiagnostic({
+        operation: "assistant-output.reauthorize",
+        outcome: denied ? "deferred" : "retry",
+        error: failure,
+        scope: { workspaceId: this.#session.scope.workspaceId },
+      });
+      if (denied) {
+        this.#stop();
+      } else {
+        this.#reconnect(true);
+      }
     }
   }
 
@@ -231,23 +352,53 @@ export class AssistantOutputOwner {
       typeof data !== "string" ||
       new TextEncoder().encode(data).byteLength > ASSISTANT_OUTPUT_POLICY.maxFrameBytes
     ) {
-      this.#stop();
-      return;
+      throw new Error("Invalid assistant output frame size or type.");
     }
+
     let value: unknown;
     try {
       value = JSON.parse(data) as unknown;
     } catch {
-      this.#stop();
-      return;
+      throw new Error("Invalid assistant output frame JSON.");
     }
+
     const result = assistantOutputV2FrameSchema.safeParse(value);
     if (!result.success) {
-      this.#stop();
-      return;
+      throw new Error("Invalid assistant output frame.");
     }
+
     const frame = result.data;
+    this.#failures = 0;
     if (frame.type === "terminal") {
+      // Keep only current completed output/deduplication state. In-flight SQL
+      // refreshes retain their identity until settlement, even across new turns.
+      for (const [turnId, refresh] of this.#terminals) {
+        if (turnId !== frame.turnId && !refresh.pending) {
+          this.#terminals.delete(turnId);
+        }
+      }
+
+      if (
+        !this.#terminals.has(frame.turnId) &&
+        this.#terminals.size >= policy.maxPendingTerminalRefreshes
+      ) {
+        reportDiagnostic({
+          operation: "assistant-output.terminal-refresh",
+          outcome: "deferred",
+          scope: { workspaceId: this.#session.scope.workspaceId },
+          details: { reason: "pending-refresh-limit", limit: policy.maxPendingTerminalRefreshes },
+        });
+        this.#reconnect(false);
+
+        return;
+      }
+
+      for (const [turnId, output] of this.#outputs) {
+        if (turnId !== frame.turnId && output.status !== "running") {
+          this.#outputs.delete(turnId);
+        }
+      }
+
       const current = this.#outputs.get(frame.turnId);
       this.#outputs.set(frame.turnId, {
         streamId: current?.streamId ?? "",
@@ -256,9 +407,17 @@ export class AssistantOutputOwner {
         status: frame.status,
       });
       this.#notify();
-      if (this.#session.isCurrent()) {
-        void Promise.resolve(this.#session.onTerminal(frame.turnId, frame.status)).catch(
-          (error: unknown) => {
+      if (this.#session.isCurrent() && !this.#terminals.has(frame.turnId)) {
+        const refresh = { pending: true };
+        this.#terminals.set(frame.turnId, refresh);
+        void Promise.resolve()
+          .then(() => {
+            if (this.#session.isCurrent()) {
+              return this.#session.onTerminal(frame.turnId, frame.status);
+            }
+          })
+          .catch((error: unknown) => {
+            this.#terminals.delete(frame.turnId);
             reportDiagnostic({
               operation: "assistant-output.terminal-refresh",
               outcome: "failed",
@@ -269,9 +428,18 @@ export class AssistantOutputOwner {
                 operationId: this.#session.scope.threadId,
               },
             });
-          },
-        );
+            if (this.#session.isCurrent() && !this.#stopped) {
+              this.#reconnect(true);
+            }
+          })
+          .finally(() => {
+            refresh.pending = false;
+            if (!this.#outputs.has(frame.turnId)) {
+              this.#terminals.delete(frame.turnId);
+            }
+          });
       }
+
       return;
     }
 
@@ -279,8 +447,20 @@ export class AssistantOutputOwner {
     if (frame.type === "reset") {
       if (frame.from !== 0 || frame.next < frame.from) {
         this.#requestReset(connection);
+
         return;
       }
+
+      // A thread has one active turn. Older provisional output is owned by SQL now.
+      for (const turnId of this.#outputs.keys()) {
+        if (turnId !== frame.turnId) {
+          this.#outputs.delete(turnId);
+          if (!this.#terminals.get(turnId)?.pending) {
+            this.#terminals.delete(turnId);
+          }
+        }
+      }
+
       this.#outputs.set(frame.turnId, {
         streamId: frame.streamId,
         cursor: frame.next,
@@ -289,26 +469,33 @@ export class AssistantOutputOwner {
       });
       this.#ack(connection, frame);
       this.#notify();
+
       return;
     }
 
     if (previous?.streamId !== frame.streamId) {
       this.#requestReset(connection);
-      return;
-    }
-    if (frame.next <= previous.cursor) {
-      this.#ack(connection, frame);
-      return;
-    }
-    if (frame.from !== previous.cursor || frame.next <= frame.from) {
-      this.#requestReset(connection);
+
       return;
     }
 
-    const text = `${previous.text ?? ""}${frame.text}`.slice(
-      0,
-      ASSISTANT_OUTPUT_POLICY.maxTextLength,
-    );
+    if (frame.next <= previous.cursor) {
+      this.#ack(connection, { ...frame, next: previous.cursor });
+
+      return;
+    }
+
+    if (frame.from !== previous.cursor || frame.next <= frame.from) {
+      this.#requestReset(connection);
+
+      return;
+    }
+
+    const text = `${previous.text ?? ""}${frame.text}`;
+    if (text.length > ASSISTANT_OUTPUT_POLICY.maxTextLength) {
+      throw new Error("Assistant output exceeded the text limit.");
+    }
+
     this.#outputs.set(frame.turnId, {
       streamId: frame.streamId,
       cursor: frame.next,
@@ -339,22 +526,33 @@ export class AssistantOutputOwner {
   }
 
   #reconnect(failed: boolean) {
-    if (this.#stopped) return;
+    if (this.#stopped) {
+      return;
+    }
+
     this.#sequence++;
+    this.#reconnectTimer?.();
+    this.#reconnectTimer = null;
     this.#socket?.close();
     this.#socket = null;
+    this.#opened = false;
     this.#session.onConnectionChange?.(false);
     this.#reauthTimer?.();
     this.#reauthTimer = null;
-    if (failed) this.#failures++;
+    if (failed) {
+      this.#failures++;
+    }
+
     if (
       this.#connections >= policy.maxConnections ||
       this.#failures >= policy.maxConsecutiveFailures
     ) {
       this.#notify();
       this.#stop();
+
       return;
     }
+
     const delay = Math.min(
       policy.reconnectDelayMs * 2 ** Math.max(0, this.#failures - 1),
       policy.maxReconnectDelayMs,
@@ -367,21 +565,32 @@ export class AssistantOutputOwner {
   }
 
   #stop() {
-    if (this.#stopped) return;
+    if (this.#stopped) {
+      return;
+    }
+
     this.#stopped = true;
     this.#sequence++;
     this.#reconnectTimer?.();
     this.#reauthTimer?.();
-    this.#releaseTimer?.();
     this.#socket?.close();
     this.#socket = null;
+    this.#opened = false;
+    this.#reconnectTimer = null;
+    this.#reauthTimer = null;
     this.#session.onConnectionChange?.(false);
     this.#outputs.clear();
+    this.#terminals.clear();
     this.#notify();
+  }
+
+  dispose() {
+    this.#stop();
   }
 }
 
 type RuntimeOwners = Map<string, AssistantOutputOwner>;
+
 const runtimeOwners = new WeakMap<QueryRuntime, RuntimeOwners>();
 
 function ownerKey(scope: AssistantOutputThreadScope) {
@@ -394,14 +603,35 @@ export function assistantOutputOwner(session: AssistantOutputOwnerSession): Assi
     owners = new Map();
     runtimeOwners.set(session.runtime, owners);
   }
+
   const key = ownerKey(session.scope);
   const existing = owners.get(key);
   if (existing) {
     return existing;
   }
-  const owner = new AssistantOutputOwner(session);
+
+  const owner = new AssistantOutputOwner(session, () => {
+    for (const [otherKey, otherOwner] of owners) {
+      if (otherKey !== key) {
+        otherOwner.dispose();
+        owners.delete(otherKey);
+      }
+    }
+
+    owners.set(key, owner);
+  });
   owners.set(key, owner);
+
   return owner;
+}
+
+/** Called at the shared actor/workspace generation boundary, even with no mounted panel. */
+export function disposeAssistantOutputRuntime(runtime: QueryRuntime) {
+  const owners = runtimeOwners.get(runtime);
+  runtimeOwners.delete(runtime);
+  for (const owner of owners?.values() ?? []) {
+    owner.dispose();
+  }
 }
 
 export function isAssistantOutputConnected(

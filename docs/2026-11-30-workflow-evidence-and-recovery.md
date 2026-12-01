@@ -161,6 +161,48 @@ not establish deployed streaming, fresh research success, or new personal memory
 
 ## Remaining product acceptance
 
+### Staging integration checkpoint
+
+`a1b49ed` preserved the unfinished performance/streaming work on the feature
+branch; it was not deployed. Its local checks found 757 passing database tests
+and one failing query test, 307 passing Worker tests and four failures, plus
+TypeScript, lint and formatting failures. Auth passed 54 tests.
+
+The delivery repair keeps Postgres turn acceptance unchanged. New admissions pin
+`historyVersion: "receipts-v1"`; historical policies retain their text-only
+projection. Receipt discovery uses newest-first operation IDs from the full
+bounded history before summary filtering, and its added model context is capped
+at 16 KiB. Historical acceptance, observed lifecycle status and current source
+validity remain distinct. Accepted operations missing from published message tools
+still require an authorized work lookup; this does not establish complete receipt
+discovery after failed reply publication.
+
+Thread output now selects the latest turn by accepted user-message sequence,
+matching history, rather than by wall-clock time and UUID. A database regression
+puts an older turn's timestamp in the future and checks the newer queued turn,
+then verifies revoked membership denies both thread and saved-message output.
+SQLSTATE diagnostics now retain digit-first codes without logging messages.
+
+Independent review found and closed reset/ACK races, reset flooding, retryable
+observer-close classification, terminal message ordering, loss of persisted
+failure explanations, and unbounded terminal-only client records. Reset recovery
+cannot erase outstanding ACK accounting; exhausted observers reconnect on code
+1013, while authorization failures remain terminal. Browser identity replacement
+synchronously disposes outgoing sockets and timers.
+
+Local delivery evidence: full typecheck, lint, formatting, staging Worker build
+and dry-run packaging passed. The full database suite passed 767 tests and the
+full Worker suite passed 323 with one intentionally skipped hostname-verification
+probe; subsequent review fixes passed their affected client/server regressions.
+Auth passed 54. Fourteen mocked browser tests passed against the built staging
+Worker preview (ten Ask recovery/streaming tests and four layout tests). The layout
+fixture was updated to recognize the read-only thread-lease POST.
+
+Code review cleared the integrated slice. Send-triggered history invalidation,
+browser research DTO compaction, and receipt discovery after failed reply
+publication remain explicit follow-ups. Hosted deployment and real-provider
+streaming acceptance are separate from these supporting checks.
+
 - Exercise corrected-generation admission, a source change before inference,
   and a source change during inference. Check receipts as well as job status.
 - Resolve excerpts for core claims, action witnesses, Key Moments and optional

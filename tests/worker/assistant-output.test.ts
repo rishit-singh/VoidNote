@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { builtinModules } from "node:module";
 import { before, test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, URL } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, Response, type Request } from "miniflare";
 import { z } from "zod";
 
+import { AssistantThreadOutput } from "../../src/ai/assistant/output.ts";
 import { assistantPolicySchema } from "../../src/config/assistant.ts";
 import {
   assistantOutputFrameSchema,
   assistantOutputLeaseSchema,
   assistantOutputV2FrameSchema,
+  ASSISTANT_OUTPUT_PROTOCOL_V2,
   type AssistantOutputFrame,
   type AssistantOutputV2Frame,
 } from "../../src/contracts/assistant/output.ts";
@@ -60,6 +64,7 @@ before(async () => {
 
 function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) {
   let status = "queued";
+  let activeTurnId = turnId;
   let actorId = workspaceId;
   let executionUnavailable = false;
   let exportOutage = false;
@@ -67,10 +72,12 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
   let admissions = 0;
   let completionCalls = 0;
   let executionCalls = 0;
+  let outputCalls = 0;
+  let outputBoundaryChange: "revoked" | "failed" | null = null;
   let modelController: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const modelStarted = Promise.withResolvers<void>();
-  const published = Promise.withResolvers<void>();
-  const attemptedPublication = Promise.withResolvers<void>();
+  let modelStarted = Promise.withResolvers<void>();
+  let published = Promise.withResolvers<void>();
+  let attemptedPublication = Promise.withResolvers<void>();
   const firstOutputCheck = Promise.withResolvers<void>();
   const unexpected: string[] = [];
 
@@ -97,6 +104,10 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
     const args = z.array(z.unknown()).parse(await request.json());
     switch (url.pathname) {
       case "/outputThread": {
+        outputCalls++;
+        // Mint, open, pre-read, then the delivery-boundary authorization.
+        if (outputCalls === 4 && outputBoundaryChange === "revoked") executionUnavailable = true;
+        if (outputCalls === 4 && outputBoundaryChange === "failed") status = "failed";
         const principal = z.object({ id: z.string() }).parse(args[0]);
         if (executionUnavailable || principal.id !== actorId) {
           return Response.json(null);
@@ -104,7 +115,7 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
 
         return Response.json({
           threadId,
-          turn: { id: turnId, threadId, status },
+          turn: { id: activeTurnId, threadId, status },
         });
       }
       case "/execution":
@@ -122,7 +133,7 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
             updatedAt: new Date(0).toISOString(),
           },
           turn: {
-            id: turnId,
+            id: activeTurnId,
             threadId,
             status,
             error: null,
@@ -211,15 +222,11 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
     assert.deepEqual(unexpected, []);
   });
   async function request(path: string, extra: Record<string, string> = {}) {
-    const query = new URLSearchParams({ workspaceId, threadId, turnId, ...extra });
+    const query = new URLSearchParams({ workspaceId, threadId, turnId: activeTurnId, ...extra });
 
     return mf.dispatchFetch(`https://fixture.test${path}?${query.toString()}`);
   }
-  async function threadRequest(
-    path: string,
-    extra: Record<string, string> = {},
-    body?: unknown,
-  ) {
+  async function threadRequest(path: string, extra: Record<string, string> = {}, body?: unknown) {
     const query = new URLSearchParams({ workspaceId, threadId, ...extra });
     return mf.dispatchFetch(`https://fixture.test${path}?${query.toString()}`, {
       method: body === undefined ? "GET" : "POST",
@@ -278,7 +285,9 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
       while (!buffer.includes("\n")) {
         const result = await reader.read();
         if (result.done) return null;
-        buffer += decoder.decode(result.value, { stream: true });
+        const value: unknown = result.value;
+        assert.ok(value instanceof Uint8Array);
+        buffer += decoder.decode(value, { stream: true });
       }
       const end = buffer.indexOf("\n");
       const line = buffer.slice(0, end);
@@ -287,16 +296,95 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
     }
     async function acknowledge(frame: AssistantOutputV2Frame) {
       if (frame.type === "terminal") return;
-      const result = await threadRequest("/thread-ack", {}, {
-        type: "ack",
-        connectionId,
-        streamId: frame.streamId,
-        turnId: frame.turnId,
-        next: frame.next,
-      });
+      const result = await threadRequest(
+        "/thread-ack",
+        {},
+        {
+          type: "ack",
+          connectionId,
+          streamId: frame.streamId,
+          turnId: frame.turnId,
+          next: frame.next,
+        },
+      );
       assert.equal(result.status, 200);
     }
     return { connectionId, next, acknowledge, cancel: () => reader.cancel() };
+  }
+  async function openSocket() {
+    const lease = await threadLease();
+    const query = new URLSearchParams({ workspaceId, threadId });
+    const response = await mf.dispatchFetch(
+      `https://fixture.test/api/assistant/output?${query.toString()}`,
+      {
+        headers: {
+          upgrade: "websocket",
+          origin: "https://fixture.test",
+          "sec-websocket-protocol": `${ASSISTANT_OUTPUT_PROTOCOL_V2}, ${lease.ticket}`,
+        },
+      },
+    );
+    assert.equal(response.status, 101);
+    assert.equal(response.headers.get("sec-websocket-protocol"), ASSISTANT_OUTPUT_PROTOCOL_V2);
+    const socket = response.webSocket;
+    assert.ok(socket);
+    const connectionId = randomUUID().replaceAll("-", "");
+    const received: AssistantOutputV2Frame[] = [];
+    const queue: AssistantOutputV2Frame[] = [];
+    const closed = Promise.withResolvers<number>();
+    let pending: ReturnType<typeof Promise.withResolvers<AssistantOutputV2Frame | null>> | null =
+      null;
+    let ended = false;
+    socket.addEventListener("message", (event) => {
+      assert.equal(typeof event.data, "string");
+      const frame = assistantOutputV2FrameSchema.parse(JSON.parse(event.data as string));
+      received.push(frame);
+      if (pending) {
+        pending.resolve(frame);
+        pending = null;
+      } else {
+        queue.push(frame);
+      }
+    });
+    socket.addEventListener("close", (event) => {
+      ended = true;
+      pending?.resolve(null);
+      pending = null;
+      closed.resolve(event.code);
+    });
+    socket.accept();
+    const control = (value: Record<string, unknown>) =>
+      socket.send(JSON.stringify({ connectionId, ...value }));
+    control({ type: "resume" });
+    return {
+      received,
+      expiresAt: lease.expiresAt,
+      closed: closed.promise,
+      control,
+      next(): Promise<AssistantOutputV2Frame | null> {
+        const frame = queue.shift();
+        if (frame) return Promise.resolve(frame);
+        if (ended) return Promise.resolve(null);
+        assert.equal(pending, null, "one pending receive");
+        pending = Promise.withResolvers<AssistantOutputV2Frame | null>();
+        return pending.promise;
+      },
+      acknowledge(frame: AssistantOutputV2Frame) {
+        if (frame.type === "terminal") return;
+        control({
+          type: "ack",
+          streamId: frame.streamId,
+          turnId: frame.turnId,
+          next: frame.next,
+        });
+      },
+      async renew() {
+        const lease = await threadLease();
+        control({ type: "reauth", ticket: lease.ticket });
+        return lease;
+      },
+      cancel: () => socket.close(1000, "Test complete."),
+    };
   }
   function send(delta: Record<string, unknown>) {
     assert.ok(modelController);
@@ -321,13 +409,30 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
     threadLease,
     open,
     openThread,
+    openSocket,
     send,
     finish,
-    modelStarted: modelStarted.promise,
-    published: published.promise,
-    attemptedPublication: attemptedPublication.promise,
+    get modelStarted() {
+      return modelStarted.promise;
+    },
+    get published() {
+      return published.promise;
+    },
+    get attemptedPublication() {
+      return attemptedPublication.promise;
+    },
     firstOutputCheck: firstOutputCheck.promise,
-    counts: () => ({ modelCalls, admissions, completionCalls, executionCalls }),
+    counts: () => ({ modelCalls, admissions, completionCalls, executionCalls, outputCalls }),
+    nextTurn: () => {
+      activeTurnId = otherId;
+      status = "queued";
+      modelStarted = Promise.withResolvers<void>();
+      published = Promise.withResolvers<void>();
+      attemptedPublication = Promise.withResolvers<void>();
+    },
+    changeAtOutputBoundary: (change: "revoked" | "failed") => {
+      outputBoundaryChange = change;
+    },
     changeActor: () => {
       actorId = otherId;
     },
@@ -447,6 +552,383 @@ void test(
     } finally {
       await output.cancel();
     }
+  },
+);
+
+void test(
+  "v2 real websocket carries two SQL-published turns and reauthorizes in place",
+  { timeout: 20_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const socket = await worker.openSocket();
+    t.after(() => socket.cancel());
+    for (const id of [turnId, otherId]) {
+      if (id === otherId) worker.nextTurn();
+      assert.equal((await worker.request("/start")).status, 200);
+      await worker.modelStarted;
+      worker.send({ content: `Reply ${id}` });
+      let frame: AssistantOutputV2Frame | null;
+      do {
+        frame = await socket.next();
+        assert.ok(frame && frame.type !== "terminal");
+        socket.acknowledge(frame);
+      } while (!frame.text);
+      assert.equal(frame.turnId, id);
+      assert.equal(frame.text, `Reply ${id}`);
+      worker.finish();
+      await worker.published;
+      do {
+        frame = await socket.next();
+        assert.ok(frame);
+        socket.acknowledge(frame);
+      } while (frame.type !== "terminal");
+      assert.deepEqual(frame, { type: "terminal", turnId: id, status: "succeeded" });
+      await socket.renew();
+    }
+    assert.equal(worker.counts().modelCalls, 2);
+    assert.equal(worker.counts().admissions, 2);
+  },
+);
+
+void test(
+  "v2 websocket reconnect resets exact native text without another model admission",
+  { timeout: 20_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const first = await worker.openSocket();
+    await worker.request("/start");
+    await worker.modelStarted;
+    worker.send({ content: "First" });
+    let frame = await first.next();
+    while (frame && frame.type !== "terminal" && !frame.text) {
+      first.acknowledge(frame);
+      frame = await first.next();
+    }
+    assert.ok(frame && frame.type !== "terminal");
+    assert.equal(frame.text, "First");
+    first.cancel();
+    await first.closed;
+    worker.send({ content: " second" });
+    const reconnect = await worker.openSocket();
+    t.after(() => reconnect.cancel());
+    const reset = await reconnect.next();
+    assert.ok(reset && reset.type === "reset");
+    assert.equal(reset.text, "First second");
+    reconnect.acknowledge(reset);
+    worker.finish();
+    await worker.published;
+    assert.equal(worker.counts().modelCalls, 1);
+    assert.equal(worker.counts().admissions, 1);
+  },
+);
+
+void test(
+  "v2 slow socket bounds unacknowledged output and resets reclaimed native text before SQL publication",
+  { timeout: 20_000 },
+  async (t) => {
+    const worker = fixture(t);
+    worker.setOutage(true);
+    const socket = await worker.openSocket();
+    t.after(() => socket.cancel());
+    await worker.request("/start");
+    await worker.modelStarted;
+    worker.send({ content: "Start" });
+    let first = await socket.next();
+    while (first && first.type !== "terminal" && !first.text) {
+      socket.acknowledge(first);
+      first = await socket.next();
+    }
+    assert.ok(first && first.type !== "terminal");
+    assert.equal(first.text, "Start");
+    const framesBeforeLag = socket.received.length;
+    for (let i = 0; i < 100; i++) worker.send({ content: " more" });
+    worker.finish();
+    await worker.attemptedPublication;
+    await socket.renew();
+    await delay(600); // More than two transport batch intervals after native completion.
+    assert.equal(socket.received.length, framesBeforeLag, "one unacknowledged native range");
+    socket.acknowledge(first);
+    const reset = await socket.next();
+    assert.ok(reset && reset.type === "reset");
+    assert.match(reset.streamId, /^persisted:/);
+    assert.equal(reset.text, `Start${" more".repeat(100)}`);
+    assert.equal(reset.next, 0, "persisted message is a reset, not a fabricated native cursor");
+    socket.acknowledge(reset);
+    await delay(300);
+    assert.ok(socket.received.every((frame) => frame.type !== "terminal"));
+    worker.setOutage(false);
+    await worker.request("/export");
+    await worker.published;
+    assert.deepEqual(await socket.next(), { type: "terminal", turnId, status: "succeeded" });
+    assert.equal(worker.counts().modelCalls, 1);
+    assert.equal(worker.counts().admissions, 1);
+  },
+);
+
+for (const change of ["changeActor", "revoke"] as const) {
+  void test(
+    `v2 ${change} closes even while waiting for a withheld ACK`,
+    { timeout: 12_000 },
+    async (t) => {
+      const worker = fixture(t);
+      const socket = await worker.openSocket();
+      await worker.request("/start");
+      await worker.modelStarted;
+      worker.send({ content: "Allowed" });
+      const first = await socket.next();
+      assert.ok(first && first.type !== "terminal");
+      const delivered = socket.received.length;
+      worker[change]();
+      worker.send({ content: " forbidden" });
+      await socket.closed;
+      assert.equal(socket.received.length, delivered);
+      worker.finish();
+      assert.equal(worker.counts().modelCalls, 1);
+    },
+  );
+}
+
+void test(
+  "v2 websocket remains live beyond the original 30-second deadline after in-place reauthorization",
+  { timeout: 45_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const socket = await worker.openSocket();
+    t.after(() => socket.cancel());
+    await delay(15_000);
+    const renewed = await socket.renew();
+    assert.ok(Date.parse(renewed.expiresAt) > Date.parse(socket.expiresAt));
+    await delay(Math.max(0, Date.parse(socket.expiresAt) - Date.now()) + 500);
+    assert.equal((await worker.request("/start")).status, 200);
+    await worker.modelStarted;
+    worker.send({ content: "Still connected" });
+    let frame = await socket.next();
+    while (frame && frame.type !== "terminal" && !frame.text) {
+      socket.acknowledge(frame);
+      frame = await socket.next();
+    }
+    assert.ok(frame && frame.type !== "terminal");
+    assert.equal(frame.text, "Still connected");
+    socket.acknowledge(frame);
+    worker.finish();
+    await worker.published;
+    assert.equal(worker.counts().modelCalls, 1);
+    assert.ok(worker.counts().outputCalls < 25, "idle authorization must stay bounded");
+  },
+);
+
+void test(
+  "v2 repeated resume without applied ACK closes the real socket without queuing replacements",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const socket = await worker.openSocket();
+    await worker.request("/start");
+    await worker.modelStarted;
+    worker.send({ content: "Only one outstanding range" });
+    const first = await socket.next();
+    assert.ok(first && first.type !== "terminal");
+    const delivered = socket.received.length;
+    for (let i = 0; i < 100; i++) socket.control({ type: "resume" });
+    assert.equal(await socket.closed, 1013, "bounded observer exhaustion is retryable");
+    assert.equal(socket.received.length, delivered, "resume cannot clear the outbound ACK budget");
+    worker.finish();
+    await worker.published;
+    const reconnect = await worker.openSocket();
+    t.after(() => reconnect.cancel());
+    const reset = await reconnect.next();
+    assert.ok(reset && reset.type === "reset");
+    assert.equal(reset.text, "Only one outstanding range");
+    reconnect.acknowledge(reset);
+    assert.equal(worker.counts().modelCalls, 1);
+    assert.equal(worker.counts().admissions, 1);
+  },
+);
+
+void test(
+  "v2 repeated resume after a terminal reset requires new transport progress",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    await worker.request("/cancel");
+    const socket = await worker.openSocket();
+    assert.deepEqual(await socket.next(), { type: "terminal", turnId, status: "cancelled" });
+    socket.control({ type: "resume" });
+    assert.deepEqual(await socket.next(), { type: "terminal", turnId, status: "cancelled" });
+    socket.control({ type: "resume" });
+    assert.equal(await socket.closed, 1013, "reset exhaustion must reconnect, not revoke scope");
+    assert.equal(socket.received.length, 2, "terminal frames cannot be replayed without bound");
+    assert.equal(worker.counts().modelCalls, 0);
+  },
+);
+
+for (const pause of ["authorization", "native-read"] as const) {
+  void test(
+    `v2 reset during held ${pause} fences the old pump and keeps the replacement ACK live`,
+    { timeout: 5_000 },
+    async (t) => {
+      const entered = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      let authorizations = 0;
+      let reads = 0;
+      const output = new AssistantThreadOutput({
+        async thread() {
+          authorizations++;
+          if (pause === "authorization" && authorizations === 3) {
+            entered.resolve();
+            await released.promise;
+          }
+          return { threadId, turn: { id: turnId, threadId, status: "running" } };
+        },
+        async range(_turnId, from) {
+          reads++;
+          if (pause === "native-read" && reads === 1) {
+            entered.resolve();
+            await released.promise;
+            return {
+              streamId: "native",
+              from,
+              next: 1,
+              text: "Stale pre-reset result",
+              lastTextId: "text",
+              reset: from === 0,
+            };
+          }
+          return {
+            streamId: "native",
+            from,
+            next: from + 1,
+            text: from === 0 ? "Replacement" : " continued",
+            lastTextId: "text",
+            reset: from === 0,
+          };
+        },
+      });
+      const scope = { workspaceId, threadId, actorId: workspaceId };
+      const lease = await output.createLease(scope);
+      const connectionId = randomUUID().replaceAll("-", "");
+      const stream = await output.open({
+        workspaceId,
+        threadId,
+        connectionId,
+        ticket: lease.ticket,
+      });
+      const reader = stream.getReader();
+      t.after(async () => {
+        released.resolve();
+        await reader.cancel();
+      });
+      await entered.promise;
+      assert.equal(output.reset(connectionId), true);
+      assert.equal(output.reset(connectionId), true, "pending resets coalesce before consumption");
+      released.resolve();
+      const next = async () => {
+        const result = await reader.read();
+        assert.equal(result.done, false);
+        return assistantOutputV2FrameSchema.parse(
+          JSON.parse(new TextDecoder().decode(result.value)),
+        );
+      };
+      const reset = await next();
+      assert.ok(reset.type === "reset");
+      assert.equal(reset.text, "Replacement", "the pre-reset pump must not emit its result");
+      await output.acknowledge({
+        type: "ack",
+        connectionId,
+        streamId: reset.streamId,
+        turnId,
+        next: reset.next,
+      });
+      const delta = await next();
+      assert.ok(delta.type === "delta");
+      assert.equal(delta.from, reset.next);
+      assert.equal(delta.text, " continued", "the replacement ACK releases the next native range");
+    },
+  );
+}
+
+void test(
+  "v2 explicit reset replaces native output and duplicate applied ACKs remain harmless",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    await worker.request("/start");
+    await worker.modelStarted;
+    worker.send({ content: "Replay this" });
+    const socket = await worker.openSocket();
+    t.after(() => socket.cancel());
+    let first = await socket.next();
+    while (first && first.type !== "terminal" && !first.text) {
+      socket.acknowledge(first);
+      first = await socket.next();
+    }
+    assert.ok(first && first.type !== "terminal");
+    assert.equal(first.text, "Replay this");
+    socket.acknowledge(first);
+    socket.acknowledge(first);
+    socket.control({ type: "resume" });
+    const reset = await socket.next();
+    assert.ok(reset && reset.type === "reset");
+    assert.equal(reset.text, "Replay this");
+    assert.equal(reset.from, 0);
+    assert.equal(reset.streamId, first.streamId);
+    socket.acknowledge(reset);
+    worker.send({ content: " once" });
+    const delta = await socket.next();
+    assert.ok(delta && delta.type === "delta");
+    assert.equal(delta.text, " once");
+    assert.equal(delta.from, reset.next);
+    socket.acknowledge(delta);
+    worker.finish();
+    await worker.published;
+    assert.equal(worker.counts().modelCalls, 1);
+  },
+);
+
+for (const change of ["revoked", "failed"] as const) {
+  void test(
+    `v2 ${change} during native read fences the provisional frame at delivery`,
+    { timeout: 15_000 },
+    async (t) => {
+      const worker = fixture(t);
+      worker.setOutage(true);
+      await worker.request("/start");
+      await worker.modelStarted;
+      worker.send({ content: "Must not escape the authority check" });
+      worker.finish();
+      await worker.attemptedPublication;
+      worker.changeAtOutputBoundary(change);
+      const socket = await worker.openSocket();
+      t.after(() => socket.cancel());
+      if (change === "revoked") {
+        await socket.closed;
+        assert.deepEqual(socket.received, []);
+      } else {
+        assert.deepEqual(await socket.next(), { type: "terminal", turnId, status: "failed" });
+        assert.equal(socket.received.length, 1);
+      }
+      assert.equal(worker.counts().modelCalls, 1);
+    },
+  );
+}
+
+void test(
+  "v2 socket rejects changed connection identity, unknown controls and invalid renewal capabilities",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t);
+    for (const control of [
+      { type: "resume", connectionId: "f".repeat(32) },
+      { type: "cf_agent_chat_request", id: "forbidden-submission" },
+      { type: "reauth", ticket: "b".repeat(64) },
+    ]) {
+      const socket = await worker.openSocket();
+      socket.control(control);
+      assert.equal(await socket.closed, 1008);
+      assert.deepEqual(socket.received, []);
+    }
+    assert.equal(worker.counts().modelCalls, 0);
+    assert.equal(worker.counts().admissions, 0);
   },
 );
 

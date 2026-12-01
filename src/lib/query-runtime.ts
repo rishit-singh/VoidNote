@@ -9,6 +9,7 @@ import { RPC_BASE_PATH } from "@/config/api";
 import { queryPolicy } from "@/config/query";
 import type { ActivityItem } from "@/contracts/activity";
 import type { AppRouter } from "@/contracts/rpc";
+import { disposeAssistantOutputRuntime } from "@/queries/assistant-output";
 import { invalidateResearchRunQueries } from "@/queries/research-run-invalidation";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
 
@@ -76,6 +77,7 @@ export function getQueryRuntime(): QueryRuntime {
     const previous = browserRuntime;
     browserRuntime = createQueryRuntime(identity);
     if (previous) {
+      disposeAssistantOutputRuntime(previous);
       void previous.queryClient.cancelQueries();
       previous.queryClient.clear();
     }

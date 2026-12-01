@@ -5,9 +5,9 @@ import { z } from "zod";
 import {
   assistantArtifactListItemSchema,
   assistantArtifactSchema,
-  assistantMessageSchema,
   assistantHistoryInputSchema,
   assistantHistorySchema,
+  assistantMessageSchema,
   assistantOutputLeaseSchema,
   assistantOutputMessageScopeSchema,
   assistantOutputScopeSchema,

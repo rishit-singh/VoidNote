@@ -20,8 +20,8 @@ export {
   assistantOutputReauthSchema,
   assistantOutputResumeSchema,
   assistantOutputScopeSchema,
-  assistantOutputThreadScopeSchema,
   assistantOutputThreadSchema,
+  assistantOutputThreadScopeSchema,
   assistantOutputV2FrameSchema,
 } from "./output.ts";
 export { ObsoleteResearchMemorySourceError } from "./research-memory";

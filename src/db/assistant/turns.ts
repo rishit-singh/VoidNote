@@ -235,6 +235,15 @@ export function createTurnOperations(db: Database) {
             eq(assistantTurns.actorId, principal.id),
           ),
         )
+        .leftJoin(
+          assistantMessages,
+          and(
+            eq(assistantMessages.workspaceId, workspaceId),
+            eq(assistantMessages.threadId, threadId),
+            eq(assistantMessages.turnId, assistantTurns.id),
+            eq(assistantMessages.role, "user"),
+          ),
+        )
         .where(
           and(
             eq(assistantThreads.workspaceId, workspaceId),
@@ -246,7 +255,7 @@ export function createTurnOperations(db: Database) {
             ),
           ),
         )
-        .orderBy(desc(assistantTurns.createdAt), desc(assistantTurns.id))
+        .orderBy(desc(assistantMessages.sequence))
         .limit(1);
 
       return assistantOutputThreadSchema.parse(

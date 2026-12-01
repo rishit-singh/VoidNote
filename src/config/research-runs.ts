@@ -11,9 +11,10 @@ export const PROFILE_RESEARCH_MAX_QUESTIONS = 8;
 export const RESEARCH_OPERATION_PAYLOAD_MAX_BYTES = 50_000;
 // Reserve space for JSONB's textual separators within the database's 50 KB bound.
 export const RESEARCH_PUBLICATION_PAYLOAD_MAX_BYTES = 45_000;
+export const RESEARCH_CONTEXT_CAPACITY_ERROR_CODE = "RESEARCH_CONTEXT_CAPACITY_EXCEEDED";
 
 export const researchRunPolicySchema = researchPolicySchema.extend({
-  investigatorPromptVersion: z.literal("fact-check-v1").optional(),
+  investigatorPromptVersion: z.enum(["fact-check-v1", "fact-check-v2"]).optional(),
   executionVersion: z
     .enum(["workflow-v1", "research-agent-v2", "research-workflow-v3"])
     .default("workflow-v1"),
@@ -60,7 +61,7 @@ export function readResearchRunPolicy(
 
   return agent
     ? pinResearchRunPolicy(
-        { ...configured, investigatorPromptVersion: "fact-check-v1" },
+        { ...configured, investigatorPromptVersion: "fact-check-v2" },
         "research-workflow-v3",
       )
     : pinResearchRunPolicy(configured, "workflow-v1");

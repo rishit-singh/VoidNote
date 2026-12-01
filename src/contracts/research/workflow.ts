@@ -31,6 +31,26 @@ export const researchWorkflowCandidateSchema = z
   })
   .strict();
 
+const referencedFindingSchema = researchWorkflowFindingSchema.extend({
+  citations: z
+    .array(
+      z.strictObject({
+        ref: z.string().min(1).max(128),
+        excerpt: researchRunFindingSchema.shape.citations.element.shape.excerpt,
+      }),
+    )
+    .max(8),
+});
+
+export const researchReferencedCandidateSchema = researchWorkflowCandidateSchema.extend({
+  findings: z
+    .array(referencedFindingSchema)
+    .max(12)
+    .describe(
+      "Required: exactly one finding per admitted question. Cite evidence by its shown ref and exact excerpt.",
+    ),
+});
+
 export const researchWorkflowPublicationResultSchema = z.discriminatedUnion("published", [
   z.object({ published: z.literal(true) }).strict(),
   z
@@ -79,7 +99,7 @@ export type ResearchWorkflowFindingBatchInput = z.infer<
 
 export function researchWorkflowCandidateFeedback(
   scope: Pick<ResearchAgentScope, "questions">,
-  candidate: ResearchWorkflowCandidate,
+  candidate: ResearchWorkflowCandidate | z.infer<typeof researchReferencedCandidateSchema>,
   investigatorPromptVersion?: ResearchRunPolicy["investigatorPromptVersion"],
 ): string[] {
   const required = new Set(scope.questions.map(({ id }) => id));
@@ -98,7 +118,7 @@ export function researchWorkflowCandidateFeedback(
     seen.add(finding.questionId);
 
     if (
-      investigatorPromptVersion === "fact-check-v1" &&
+      investigatorPromptVersion !== undefined &&
       finding.outcome === "supported" &&
       (!finding.statement?.trim() || finding.citations.length === 0)
     ) {

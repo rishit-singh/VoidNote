@@ -230,6 +230,15 @@ void test("workflow terminal publication classifies only bounded known failures"
   for (const [status, error, expectedReason, expectedMessage] of [
     [
       "errored",
+      {
+        name: "Error",
+        message: "ThinkPromptError: RESEARCH_CONTEXT_CAPACITY_EXCEEDED: private detail SECRET",
+      },
+      "context_limit",
+      /pinned model context limit.*narrower investigation/,
+    ],
+    [
+      "errored",
       { name: "ThinkPromptError", message: "Research model context exceeds its pinned limit." },
       "context_limit",
       /pinned model context limit.*narrower investigation/,

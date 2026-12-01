@@ -157,13 +157,19 @@ before(async () => {
 });
 
 type CandidateScenario =
-  "coverage" | "shape" | "invalid-correction" | "citation-rejection" | "citation-repair";
+  | "coverage"
+  | "shape"
+  | "invalid-correction"
+  | "citation-rejection"
+  | "citation-repair"
+  | "reference-repair"
+  | "repair-capacity";
 
 function usesSourcePassage(scenario: CandidateScenario) {
-  return ["shape", "citation-rejection", "citation-repair"].includes(scenario);
+  return ["shape", "citation-rejection", "citation-repair", "reference-repair"].includes(scenario);
 }
 
-function modelResponse(modelOrdinal: number, scenario: CandidateScenario) {
+function modelResponse(modelOrdinal: number, scenario: CandidateScenario, params: unknown) {
   if (modelOrdinal === 1) {
     if (usesSourcePassage(scenario)) {
       return {
@@ -182,7 +188,65 @@ function modelResponse(modelOrdinal: number, scenario: CandidateScenario) {
     };
   }
 
+  if (scenario === "reference-repair" && (modelOrdinal === 2 || modelOrdinal === 3)) {
+    const request = z
+      .object({
+        messages: z.array(
+          z.object({ role: z.string(), name: z.string().optional(), content: z.unknown() }),
+        ),
+      })
+      .parse(params);
+    const read = request.messages.find(
+      ({ role, name }) => role === "tool" && name === "evidence_read",
+    );
+    assert.ok(read && typeof read.content === "string");
+    const [page] = z
+      .array(z.object({ passages: z.array(z.object({ ref: z.string(), text: z.string() })) }))
+      .parse(JSON.parse(read.content));
+    assert.ok(page);
+    return {
+      toolName: "think_final_answer",
+      toolCallId: `think-answer-ref-${modelOrdinal}`,
+      input: {
+        ...citedCandidate,
+        findings: citedCandidate.findings.map((finding, index) => ({
+          ...finding,
+          citations: finding.citations.map(({ excerpt }) => {
+            const passage = page.passages.find(({ text }) => text.includes(excerpt));
+            assert.ok(
+              passage,
+              "Cite the exact excerpt only from the passage beside its issued ref.",
+            );
+            return {
+              ref: modelOrdinal === 2 && index === 0 ? "unissued-ref" : passage.ref,
+              excerpt,
+            };
+          }),
+        })),
+      },
+    };
+  }
+
   if (modelOrdinal === 2) {
+    if (scenario === "repair-capacity") {
+      const candidate = {
+        ...citedCandidate,
+        findings: citedCandidate.findings.map(({ citations, ...finding }, index) => ({
+          ...finding,
+          explanation: `${"A".repeat(10_000)} ${index}`,
+          citations: citations.map(({ excerpt }) => ({
+            ref: "unissued-ref",
+            excerpt,
+          })),
+        })),
+      };
+      return {
+        toolName: "think_final_answer",
+        toolCallId: "think-answer-too-large-to-repair",
+        input: candidate,
+      };
+    }
+
     if (scenario.startsWith("citation-")) {
       const candidate = structuredClone(citedCandidate);
       candidate.findings[0]!.citations[0]!.excerpt = "A paraphrase not in the saved snapshot.";
@@ -263,7 +327,7 @@ function startWorker(t: TestContext, scenario: CandidateScenario = "coverage") {
       const params: unknown = await request.json();
       modelCalls.push(params);
 
-      return Response.json(modelResponse(modelCalls.length, scenario));
+      return Response.json(modelResponse(modelCalls.length, scenario, params));
     }
 
     const args = z.array(z.unknown()).parse(await request.json());
@@ -300,6 +364,9 @@ function startWorker(t: TestContext, scenario: CandidateScenario = "coverage") {
             rateVersionId: "10000000-0000-4000-8000-000000000007",
             executionVersion: "research-workflow-v3",
             ...(scenario === "shape" ? { investigatorPromptVersion: "fact-check-v1" } : {}),
+            ...(scenario === "reference-repair" || scenario === "repair-capacity"
+              ? { investigatorPromptVersion: "fact-check-v2" }
+              : {}),
             maxModelSteps: 6,
             maxSearchCalls: 4,
             maxToolCalls: 12,
@@ -310,7 +377,7 @@ function startWorker(t: TestContext, scenario: CandidateScenario = "coverage") {
             maxEvidenceBytes: 4_000,
             maxSnapshotAgeDays: 7,
             maxOutputTokens: reportPolicy.maxOutputTokens,
-            maxInputTokens: 64_000,
+            maxInputTokens: scenario === "repair-capacity" ? 32_000 : 64_000,
             contextWindowTokens: 128_000,
             deadlineMs: 60_000,
             reasoningEffort: "none",
@@ -361,7 +428,7 @@ function startWorker(t: TestContext, scenario: CandidateScenario = "coverage") {
         const [, input, operationId] = args as [unknown, unknown, string];
         publicationAttempts.push({ operationId, input });
 
-        if (scenario.startsWith("citation-")) {
+        if (scenario.startsWith("citation-") || scenario === "reference-repair") {
           const handlers = createResearchAgentTools(
             {
               evidence: {
@@ -509,6 +576,61 @@ function startWorker(t: TestContext, scenario: CandidateScenario = "coverage") {
     },
   };
 }
+
+void test(
+  "reference-pinned Workflow repairs an unissued ref and publishes canonical citations with one receipt",
+  { timeout: 60_000 },
+  async (t) => {
+    const worker = startWorker(t, "reference-repair");
+    await worker.dispatch("/start");
+    const result = await worker.settled();
+    assert.equal(result.workflow.status, "complete", JSON.stringify(result));
+    assert.deepEqual(
+      worker.toolCalls.map(({ name }) => name),
+      ["evidence_read"],
+    );
+    assert.equal(worker.modelCalls.length, 3);
+    for (const call of worker.modelCalls) {
+      const request = call as {
+        tools: Array<{ function: { name: string } }>;
+      };
+      assert.ok(request.tools.every(({ function: tool }) => tool.name !== "record_findings"));
+    }
+    const correction = JSON.stringify(worker.modelCalls[2]);
+    assert.ok(correction.includes("Candidate repair data"));
+    assert.ok(correction.includes("unissued-ref"));
+    assert.ok(correction.includes(sourceStatements[1]!));
+    assert.ok(
+      correction.includes("The rover remains active."),
+      "The valid sibling's issued passage remains available to the correction.",
+    );
+    assert.equal(worker.admitted.length, 3);
+    assert.equal(worker.settledUsage.length, 3);
+    assert.equal(worker.publicationAttempts.length, 2);
+    assert.deepEqual(worker.publicationAttempts[0]?.input, citedCandidate);
+    assert.deepEqual(worker.publicationAttempts[1], worker.publicationAttempts[0]);
+    assert.equal(worker.committedPublications.size, 1);
+  },
+);
+
+void test(
+  "oversized self-contained repair fails as capacity before correction admission",
+  { timeout: 60_000 },
+  async (t) => {
+    const worker = startWorker(t, "repair-capacity");
+    await worker.dispatch("/start");
+    const result = await worker.settled();
+
+    assert.equal(result.workflow.status, "errored", JSON.stringify(result));
+    assert.equal(worker.modelCalls.length, 2, "No correction provider request is submitted.");
+    assert.equal(worker.admitted.length, 2, "The rejected correction is never admitted.");
+    assert.equal(worker.settledUsage.length, 2);
+    assert.equal(worker.publicationAttempts.length, 0);
+    assert.equal(worker.runStatus(), "failed");
+    assert.equal(worker.failureAttempts.length, 1);
+    assert.match(String(worker.failureAttempts[0]?.[1]), /pinned model context limit/u);
+  },
+);
 
 void test(
   "native ThinkWorkflow runs tools, corrects incomplete typed output, and retries publication without inference replay",

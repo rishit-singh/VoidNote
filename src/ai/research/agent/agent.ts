@@ -23,6 +23,13 @@ import { createAgentTelemetry } from "../../../telemetry/agent";
 import { type TraceCarrier, withTraceContext } from "../../../telemetry/context";
 import { executionTrace } from "../../../telemetry/execution";
 import {
+  type CitationWindow,
+  type IssuedReferences,
+  researchRepairPassages,
+  resolveResearchReferences,
+  retainIssuedReferences,
+} from "./citation-references";
+import {
   boundResearchModelContext,
   RESEARCH_FINAL_ANSWER_TOOL,
   researchModelInputBound,
@@ -44,6 +51,7 @@ type AgentState = {
   searchCalls: number;
   evidenceBytes: number;
   uncertainOperation: boolean;
+  issuedReferences?: IssuedReferences;
 };
 
 const initialAgentState: AgentState = {
@@ -160,7 +168,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
   }
 
   override getTools(): ToolSet {
-    return createResearchWorkflowTools(
+    const tools: ToolSet = createResearchWorkflowTools(
       this.#operations(),
       this.#scope(),
       undefined,
@@ -169,6 +177,12 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
       },
       (text) => this.#retainEvidenceText(text),
     );
+
+    if (this.#policy().investigatorPromptVersion === "fact-check-v2") {
+      delete tools.record_findings;
+    }
+
+    return tools;
   }
 
   async #retainEvidenceText(text: string): Promise<string> {
@@ -281,6 +295,16 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
   }> {
     const scope = this.#scope();
 
+    if (this.#policy().investigatorPromptVersion === "fact-check-v2") {
+      const resolved = resolveResearchReferences(candidate, this.state.issuedReferences ?? {});
+
+      if ("feedback" in resolved) {
+        return { published: false, feedback: resolved.feedback };
+      }
+
+      candidate = resolved.candidate;
+    }
+
     const validated = researchWorkflowCandidateSchema.parse(candidate);
 
     const result = await this.#operations().publishReport(
@@ -301,6 +325,13 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
 
   setCorrectionMode(): void {
     this.setState({ ...this.state, correctionMode: true });
+  }
+
+  correctionReferences(candidate: unknown): {
+    passages: Array<{ ref: string; text: string }>;
+    missingRefs: string[];
+  } {
+    return researchRepairPassages(candidate, this.state.issuedReferences ?? {});
   }
 
   /** Idempotent terminal persistence; does not settle or release paid operations. */
@@ -376,6 +407,11 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
         model: context.model,
         middleware: {
           transformParams: async ({ params }) => {
+            const references =
+              policy.investigatorPromptVersion === "fact-check-v2"
+                ? { runId: scope.runId, windows: [] as CitationWindow[] }
+                : undefined;
+
             const bounded = boundResearchModelContext(
               params,
               policy,
@@ -383,6 +419,7 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
                 this.state.uncertainOperation ||
                 this.state.toolCalls >= policy.maxToolCalls ||
                 this.state.evidenceBytes >= policy.maxEvidenceBytes,
+              references,
             );
 
             const requestId = await stableRequestId([
@@ -415,6 +452,16 @@ export class ResearchWorkflowAgent extends Think<ResearchWorkflowAgentEnvironmen
 
             if (await this.#operations().isCancelled(scope)) {
               throw new Error("Research run was cancelled before model submission.");
+            }
+
+            if (references?.windows.length) {
+              this.setState({
+                ...this.state,
+                issuedReferences: retainIssuedReferences(
+                  this.state.issuedReferences ?? {},
+                  references.windows,
+                ),
+              });
             }
 
             return bounded;

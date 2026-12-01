@@ -8,6 +8,7 @@ import type {
   ResearchAgentToolName,
 } from "../../src/contracts/research/execution";
 import {
+  researchReferencedCandidateSchema,
   researchWorkflowCandidateFeedback,
   researchWorkflowCandidateSchema,
 } from "../../src/contracts/research/workflow";
@@ -138,6 +139,22 @@ void test("fact-check candidates require a cited conclusion for each supported f
     stopReason: "insufficient-evidence",
   });
   assert.deepEqual(researchWorkflowCandidateFeedback({ questions }, partial, "fact-check-v1"), []);
+  const referenced = researchReferencedCandidateSchema.parse({
+    ...partial,
+    findings: [
+      {
+        ...announcement,
+        citations: [{ ref: "notice-ref", excerpt: announcement.citations[0]!.excerpt }],
+      },
+      partial.findings[1],
+    ],
+  });
+  assert.deepEqual(
+    researchWorkflowCandidateFeedback({ questions }, referenced, "fact-check-v2"),
+    [],
+  );
+  assert.equal(researchWorkflowCandidateSchema.safeParse(referenced).success, false);
+  assert.equal(researchReferencedCandidateSchema.safeParse(partial).success, false);
   for (const invalid of [{ statement: null }, { statement: "  " }, { citations: [] }]) {
     const candidate = researchWorkflowCandidateSchema.parse({
       ...partial,
@@ -147,6 +164,16 @@ void test("fact-check candidates require a cited conclusion for each supported f
     assert.deepEqual(researchWorkflowCandidateFeedback({ questions }, candidate, "fact-check-v1"), [
       `Supported finding ${announcement.questionId} requires a nonblank statement and at least one citation.`,
     ]);
+    const invalidReference = researchReferencedCandidateSchema.parse({
+      ...referenced,
+      findings: [{ ...referenced.findings[0], ...invalid }, referenced.findings[1]],
+    });
+    assert.deepEqual(
+      researchWorkflowCandidateFeedback({ questions }, invalidReference, "fact-check-v2"),
+      [
+        `Supported finding ${announcement.questionId} requires a nonblank statement and at least one citation.`,
+      ],
+    );
   }
 });
 

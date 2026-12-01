@@ -1,6 +1,10 @@
 import type { LanguageModelMiddleware } from "ai";
 
-import type { ResearchRunPolicy } from "../../../config/research-runs";
+import {
+  RESEARCH_CONTEXT_CAPACITY_ERROR_CODE,
+  type ResearchRunPolicy,
+} from "../../../config/research-runs";
+import { type CitationWindow, citationWindows } from "./citation-references";
 
 type ModelParams = Parameters<NonNullable<LanguageModelMiddleware["transformParams"]>>[0]["params"];
 
@@ -10,13 +14,23 @@ const MODEL_FRAMING_TOKEN_BOUND = 2048;
 
 export const RESEARCH_FINAL_ANSWER_TOOL = "think_final_answer";
 
+function contextCapacityError(detail: string): Error {
+  return new Error(`${RESEARCH_CONTEXT_CAPACITY_ERROR_CODE}: ${detail}`);
+}
+
 export function researchModelInputBound(params: ModelParams): number {
   return new TextEncoder().encode(JSON.stringify(params)).byteLength + MODEL_FRAMING_TOKEN_BOUND;
 }
 
-function projectEvidence(value: unknown, maximumCharacters: number): unknown {
+type ReferenceProjection = { runId: string; windows: CitationWindow[] };
+
+function projectEvidence(
+  value: unknown,
+  maximumCharacters: number,
+  references?: ReferenceProjection,
+): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => projectEvidence(item, maximumCharacters));
+    return value.map((item) => projectEvidence(item, maximumCharacters, references));
   }
 
   if (!value || typeof value !== "object") {
@@ -29,29 +43,51 @@ function projectEvidence(value: unknown, maximumCharacters: number): unknown {
     record.ok !== true ||
     typeof record.text !== "string" ||
     typeof record.startOffset !== "number" ||
-    record.text.length <= maximumCharacters
+    (!references && record.text.length <= maximumCharacters)
   ) {
     return value;
   }
 
   // Offsets in the snapshot contract are UTF-16 offsets. Avoid splitting a
   // surrogate pair while retaining an exact prefix, never a generated summary.
-  let end = maximumCharacters;
+  let end = Math.min(record.text.length, maximumCharacters);
 
-  if (end > 0 && /[\uD800-\uDBFF]/u.test(record.text[end - 1]!)) {
+  if (end < record.text.length && end > 0 && /[\uD800-\uDBFF]/u.test(record.text[end - 1]!)) {
     end -= 1;
   }
 
   const text = record.text.slice(0, end);
 
-  return {
-    ...record,
-    text,
-    endOffset: record.startOffset + text.length,
-    nextOffset: record.startOffset + text.length,
-    truncated: true,
-    contextTruncated: true,
-  };
+  const page =
+    end === record.text.length
+      ? record
+      : {
+          ...record,
+          text,
+          endOffset: record.startOffset + text.length,
+          nextOffset: record.startOffset + text.length,
+          truncated: true,
+          contextTruncated: true,
+        };
+
+  if (!references) {
+    return page;
+  }
+
+  const windows = citationWindows(
+    references.runId,
+    record.source,
+    record.startOffset,
+    record.text,
+    end,
+  );
+
+  references.windows.push(...windows);
+  const metadata = { ...page };
+
+  delete metadata.text;
+
+  return { ...metadata, passages: windows.map(({ ref, text }) => ({ ref, text })) };
 }
 
 /**
@@ -63,13 +99,14 @@ export function boundResearchModelContext(
   original: ModelParams,
   policy: Pick<ResearchRunPolicy, "maxInputTokens" | "maxOutputTokens" | "contextWindowTokens">,
   finish: boolean,
+  references?: ReferenceProjection,
 ): ModelParams {
   const limit = Math.min(
     policy.maxInputTokens,
     policy.contextWindowTokens - policy.maxOutputTokens,
   );
 
-  let params: ModelParams = {
+  const base: ModelParams = {
     ...original,
     prompt: original.prompt
       .map((message) => {
@@ -89,12 +126,50 @@ export function boundResearchModelContext(
       .filter((message) => message.role !== "assistant" || message.content.length > 0),
   };
 
+  function project(maximumCharacters: number) {
+    const projected = references
+      ? { runId: references.runId, windows: [] as CitationWindow[] }
+      : undefined;
+
+    const params = {
+      ...base,
+      prompt: base.prompt.map((message) =>
+        message.role === "tool"
+          ? {
+              ...message,
+              content: message.content.map((part) =>
+                part.type === "tool-result" && part.output.type === "json"
+                  ? {
+                      ...part,
+                      output: {
+                        ...part.output,
+                        value: projectEvidence(
+                          part.output.value,
+                          maximumCharacters,
+                          part.toolName === "evidence_read" || part.toolName === "retrieve_sources"
+                            ? projected
+                            : undefined,
+                        ) as typeof part.output.value,
+                      },
+                    }
+                  : part,
+              ),
+            }
+          : message,
+      ),
+    };
+
+    return { params, windows: projected?.windows ?? [] };
+  }
+
+  const full = references ? project(4000) : { params: base, windows: [] };
+
   // A fitting request retains follow-up tools. The next batch's actual serialized
   // results are bounded before its model call, rather than reserving speculative
   // space and prematurely closing research. Only an overflowing request needs
   // evidence projection and finalization.
-  if (finish || researchModelInputBound(params) > limit) {
-    const finalTool = params.tools?.find(
+  if (finish || researchModelInputBound(full.params) > limit) {
+    const finalTool = base.tools?.find(
       (candidate) => candidate.type === "function" && candidate.name === RESEARCH_FINAL_ANSWER_TOOL,
     );
 
@@ -102,41 +177,16 @@ export function boundResearchModelContext(
       throw new Error("Research structured final-answer tool is unavailable.");
     }
 
-    params = {
-      ...params,
-      tools: [finalTool],
-      toolChoice: { type: "tool", toolName: RESEARCH_FINAL_ANSWER_TOOL },
-    };
+    base.tools = [finalTool];
+    base.toolChoice = { type: "tool", toolName: RESEARCH_FINAL_ANSWER_TOOL };
+    full.params = { ...full.params, tools: base.tools, toolChoice: base.toolChoice };
   }
 
-  if (researchModelInputBound(params) <= limit) {
-    return params;
-  }
+  if (researchModelInputBound(full.params) <= limit) {
+    references?.windows.push(...full.windows);
 
-  const project = (maximumCharacters: number): ModelParams => ({
-    ...params,
-    prompt: params.prompt.map((message) =>
-      message.role === "tool"
-        ? {
-            ...message,
-            content: message.content.map((part) =>
-              part.type === "tool-result" && part.output.type === "json"
-                ? {
-                    ...part,
-                    output: {
-                      ...part.output,
-                      value: projectEvidence(
-                        part.output.value,
-                        maximumCharacters,
-                      ) as typeof part.output.value,
-                    },
-                  }
-                : part,
-            ),
-          }
-        : message,
-    ),
-  });
+    return full.params;
+  }
 
   let low = 0;
 
@@ -145,8 +195,8 @@ export function boundResearchModelContext(
 
   let bounded = project(0);
 
-  if (researchModelInputBound(bounded) > limit) {
-    throw new Error("Research instructions and tool metadata exceed the pinned context limit.");
+  if (researchModelInputBound(bounded.params) > limit) {
+    throw contextCapacityError("Research instructions and tool metadata exceed the pinned limit.");
   }
 
   while (low <= high) {
@@ -154,7 +204,7 @@ export function boundResearchModelContext(
 
     const candidate = project(middle);
 
-    if (researchModelInputBound(candidate) <= limit) {
+    if (researchModelInputBound(candidate.params) <= limit) {
       bounded = candidate;
       low = middle + 1;
     } else {
@@ -162,5 +212,7 @@ export function boundResearchModelContext(
     }
   }
 
-  return bounded;
+  references?.windows.push(...bounded.windows);
+
+  return bounded.params;
 }

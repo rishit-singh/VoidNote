@@ -1,4 +1,7 @@
-import { researchRunPolicySchema } from "../../../config/research-runs";
+import {
+  RESEARCH_CONTEXT_CAPACITY_ERROR_CODE,
+  researchRunPolicySchema,
+} from "../../../config/research-runs";
 import type { ResearchRunExecutionKey } from "../../../contracts/research/runs";
 import { createResearchRunsRepository } from "../../../db/research/runs";
 import { createUsageRepository } from "../../../db/usage";
@@ -26,6 +29,7 @@ function investigationFailure(status: {
   // Match only application-owned text. Workflow/provider messages can contain
   // private prompt material; never publish them or append them to diagnostics.
   if (
+    status.error?.message.includes(RESEARCH_CONTEXT_CAPACITY_ERROR_CODE) ||
     status.error?.message === "Research model context exceeds its pinned limit." ||
     status.error?.message === "ThinkPromptError: Research model context exceeds its pinned limit."
   ) {

@@ -16,6 +16,7 @@ import type {
 } from "../../contracts/research/execution";
 import { createResearchAgentEvidenceTools } from "./evidence";
 import { type ResearchRunEnvironment, withResearchRunDatabase } from "./environment";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 
 const MAX_PUBLICATION_FEEDBACK_CHARACTERS = 500;
 
@@ -151,9 +152,24 @@ export function createOperations(env: ResearchRunEnvironment): ResearchAgentServ
       // operation receipt, including after the run became terminal.
       const handlers = await createResearchAgentEvidenceTools(env, current.scope, operationId);
 
-      const result = await handlers.publish_report(input);
+      const citationFormat =
+        current.policy.investigatorPromptVersion === "fact-check-v2" ? "references" : "offsets";
+      const result = await handlers.publish_report(input, citationFormat);
 
       if (!result.ok) {
+        reportDiagnostic({
+          operation: "research.workflow.publish",
+          outcome: "deferred",
+          scope: {
+            workspaceId: scope.workspaceId,
+            runId: scope.runId,
+            operationId,
+          },
+          details: {
+            stage: "publication",
+            reason: result.rejectionReason ?? "publication-rejected",
+          },
+        });
         return {
           published: false,
           reason: "invalid-citations",

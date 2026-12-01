@@ -529,11 +529,16 @@ export function createResearchAgentTools(
       };
     },
 
-    async publish_report(raw: unknown) {
+    async publish_report(raw: unknown, citationFormat: "offsets" | "references" = "offsets") {
       const parsed = publishReportInputSchema.safeParse(raw);
 
       if (!parsed.success) {
-        return { ok: false as const, code: "invalid-input" as const, message: "Invalid report." };
+        return {
+          ok: false as const,
+          code: "invalid-input" as const,
+          rejectionReason: "invalid-report",
+          message: "Invalid report.",
+        };
       }
 
       const findings = resolveFindings(authorizedScope, parsed.data.findings);
@@ -542,6 +547,7 @@ export function createResearchAgentTools(
         return {
           ok: false as const,
           code: "invalid-input" as const,
+          rejectionReason: "question-not-admitted",
           message: "Finding question is not admitted for this run or is duplicated.",
         };
       }
@@ -556,6 +562,7 @@ export function createResearchAgentTools(
         return {
           ok: false as const,
           code: "invalid-input" as const,
+          rejectionReason: "unresolved-question",
           message: "Unresolved questions require an explained insufficient-evidence finding.",
         };
       }
@@ -570,6 +577,7 @@ export function createResearchAgentTools(
         return {
           ok: false as const,
           code: "invalid-input" as const,
+          rejectionReason: "answered-report-incomplete",
           message:
             "Answered reports require supported cited findings for every question and no gaps.",
         };
@@ -586,7 +594,11 @@ export function createResearchAgentTools(
         return {
           ok: false as const,
           code: "invalid-input" as const,
-          message: `Report citations rejected: ${resolution.reason}. Use exact excerpts and provenance from authorized snapshots; repeated excerpts require exact offsets.`,
+          rejectionReason: resolution.reason,
+          message:
+            citationFormat === "references"
+              ? `Report citations rejected: ${resolution.reason}. Select an eligible passage ref and a verbatim excerpt within it, or explain the evidence gap.`
+              : `Report citations rejected: ${resolution.reason}. Use exact excerpts and provenance from authorized snapshots; repeated excerpts require exact offsets.`,
         };
       }
 
@@ -608,8 +620,11 @@ export function createResearchAgentTools(
         return {
           ok: false as const,
           code: "invalid-input" as const,
+          rejectionReason: "publication-limit",
           message:
-            "Report exceeds the publication byte limit. Shorten explanations and citation excerpts while retaining every admitted question and exact source offsets.",
+            citationFormat === "references"
+              ? "Report exceeds the publication byte limit. Keep each admitted question and its decisive ref and excerpt; remove redundant citations and shorten explanations."
+              : "Report exceeds the publication byte limit. Shorten explanations and citation excerpts while retaining every admitted question and exact source offsets.",
         };
       }
 
@@ -625,6 +640,7 @@ export function createResearchAgentTools(
         : {
             ok: false as const,
             code: "unavailable" as const,
+            rejectionReason: "publication-rejected",
             message: "Report publication was rejected.",
           };
     },

@@ -34,7 +34,7 @@ void test("only newly configured V3 runs pin the editor; persisted policies reta
   };
   const current = readResearchRunPolicy(env);
   assert.ok(current);
-  assert.equal(current.investigatorPromptVersion, "fact-check-v1");
+  assert.equal(current.investigatorPromptVersion, "fact-check-v2");
   assert.equal(current.executionVersion, "research-workflow-v3");
   const v1 = readResearchRunPolicy({ ...env, RESEARCH_AGENT_ENABLED: "false" });
   assert.ok(v1);
@@ -73,6 +73,13 @@ void test("only newly configured V3 runs pin the editor; persisted policies reta
   );
 
   const system = researchWorkflowInstructions(scope, current);
+  const priorEditor = pinResearchRunPolicy({
+    ...current,
+    investigatorPromptVersion: "fact-check-v1",
+  });
+  assert.match(researchWorkflowInstructions(scope, priorEditor), /absolute UTF-16 positions/);
+  assert.match(system, /Copy the ref shown/);
+  assert.doesNotMatch(system, /record_findings|absolute UTF-16 positions/);
   const assignment = researchWorkflowAssignmentPrompt(scope, current);
   assert.equal(
     system,

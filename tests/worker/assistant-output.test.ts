@@ -308,7 +308,12 @@ void test(
     await worker.modelStarted;
     worker.send({ reasoning_content: "PRIVATE reasoning" });
     worker.send({ content: "Hello" });
-    assert.deepEqual(await output.next(), { type: "snapshot", turnId, text: "Hello" });
+    let snapshot = await output.next();
+    if (snapshot?.type === "snapshot" && snapshot.text === "") {
+      assert.deepEqual(snapshot, { type: "snapshot", turnId, text: "" });
+      snapshot = await output.next();
+    }
+    assert.deepEqual(snapshot, { type: "snapshot", turnId, text: "Hello" });
     await output.cancel();
     const reconnect = await worker.open();
     assert.deepEqual(await reconnect.next(), { type: "snapshot", turnId, text: "Hello" });
@@ -386,7 +391,14 @@ for (const change of ["changeActor", "revoke"] as const) {
       await worker.request("/start");
       await worker.modelStarted;
       worker.send({ content: "Allowed" });
-      assert.deepEqual(await output.next(), { type: "snapshot", turnId, text: "Allowed" });
+      let snapshot = await output.next();
+      // The initial native submission can publish its empty accumulator before
+      // the first model delta is reflected in the output stream.
+      if (snapshot?.type === "snapshot" && snapshot.text === "") {
+        assert.deepEqual(snapshot, { type: "snapshot", turnId, text: "" });
+        snapshot = await output.next();
+      }
+      assert.deepEqual(snapshot, { type: "snapshot", turnId, text: "Allowed" });
       worker[change]();
       worker.send({ content: " must not be delivered" });
       assert.equal(await output.next(), null);

@@ -2,12 +2,16 @@ import type { ThinkWorkflowStep } from "@cloudflare/think/workflows";
 import { ThinkPromptValidationError, ThinkWorkflow } from "@cloudflare/think/workflows";
 import type { AgentWorkflowEvent, DefaultProgress } from "agents/workflows";
 import { NonRetryableError } from "cloudflare:workflows";
+import type { z } from "zod";
 
-import { researchRunPolicySchema } from "../../../config/research-runs";
+import {
+  RESEARCH_CONTEXT_CAPACITY_ERROR_CODE,
+  researchRunPolicySchema,
+} from "../../../config/research-runs";
 import { researchAgentScopeSchema } from "../../../contracts/research/agent";
 import type { ResearchAgentRunKey } from "../../../contracts/research/execution";
 import {
-  type ResearchWorkflowCandidate,
+  researchReferencedCandidateSchema,
   researchWorkflowCandidateFeedback,
   researchWorkflowCandidateSchema,
   researchWorkflowPublicationResultSchema,
@@ -50,10 +54,12 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
       return await this.investigate(key, step);
     } catch (error) {
       // Preserve the dispatcher's bounded, application-owned context diagnosis.
+      const errorMessage = error instanceof Error ? error.message : String(error);
+
       const reason =
-        error instanceof Error &&
-        (error.message === "Research model context exceeds its pinned limit." ||
-          error.message === "ThinkPromptError: Research model context exceeds its pinned limit.")
+        errorMessage.includes(RESEARCH_CONTEXT_CAPACITY_ERROR_CODE) ||
+        errorMessage === "Research model context exceeds its pinned limit." ||
+        errorMessage === "ThinkPromptError: Research model context exceeds its pinned limit."
           ? "context_limit"
           : "workflow_failed";
 
@@ -107,15 +113,20 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
       };
     });
 
-    let candidate: ResearchWorkflowCandidate | undefined;
+    const candidateSchema =
+      execution.policy.investigatorPromptVersion === "fact-check-v2"
+        ? researchReferencedCandidateSchema
+        : researchWorkflowCandidateSchema;
+
+    let candidate: z.infer<typeof candidateSchema> | undefined;
 
     let feedback = "";
 
     try {
-      candidate = researchWorkflowCandidateSchema.parse(
+      candidate = candidateSchema.parse(
         await step.prompt("investigate", {
           prompt: researchWorkflowAssignmentPrompt(execution.scope, execution.policy),
-          output: researchWorkflowCandidateSchema,
+          output: candidateSchema,
           timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
           cancelOnTimeout: true,
         }),
@@ -162,8 +173,18 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
     try {
       corrected = await step.prompt("correct-candidate", {
         key: "correction-1",
-        prompt: researchWorkflowCorrectionInstructions(execution.scope, execution.policy, feedback),
-        output: researchWorkflowCandidateSchema,
+        prompt: researchWorkflowCorrectionInstructions(
+          execution.scope,
+          execution.policy,
+          feedback,
+          execution.policy.investigatorPromptVersion === "fact-check-v2" && candidate
+            ? {
+                candidate,
+                ...(await this.agent.correctionReferences(candidate)),
+              }
+            : { candidate: null, passages: [], missingRefs: [] },
+        ),
+        output: candidateSchema,
         timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
         cancelOnTimeout: true,
       });
@@ -177,7 +198,7 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
       throw error;
     }
 
-    candidate = researchWorkflowCandidateSchema.parse(corrected);
+    candidate = candidateSchema.parse(corrected);
     feedback = researchWorkflowCandidateFeedback(
       execution.scope,
       candidate,

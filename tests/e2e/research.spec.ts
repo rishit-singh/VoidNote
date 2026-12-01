@@ -2,6 +2,13 @@ import type { Page, Route } from "@playwright/test";
 import { z } from "zod";
 
 import { contactDetailsSchema } from "../../src/contracts/contacts";
+import { contactResearchHistoryEntrySchema } from "../../src/contracts/research/contact-history";
+import {
+  requestResearchRunSchema,
+  researchRunDetailSchema,
+  type RequestResearchRun,
+  type ResearchRunDetail,
+} from "../../src/contracts/research/runs";
 import {
   requestResearchSchema,
   researchBatchSchema,
@@ -40,6 +47,9 @@ async function researchFixture(page: Page, workspace: WorkspaceFixture) {
     updatedAt: timestamp,
   });
   const state = {
+    runs: [] as ResearchRunDetail[],
+    runRequests: [] as RequestResearchRun[],
+    runCancellations: [] as { workspaceId: string; runId: string }[],
     batches: [] as ResearchBatch[],
     requests: [] as RequestResearch[],
     cancellations: [] as BatchScope[],
@@ -71,6 +81,82 @@ async function researchFixture(page: Page, workspace: WorkspaceFixture) {
   };
   const fulfillBatch = (route: Route, batch: ResearchBatch) =>
     route.fulfill({ json: { result: { data: researchBatchSchema.parse(batch) } } });
+  const latestRun = () => {
+    const run = state.runs.at(-1);
+    if (!run) throw new Error("No accepted run.");
+    return run;
+  };
+  const setRunStatus = (run: ResearchRunDetail, status: "failed" | "cancelled") => {
+    run.status = status;
+    run.error =
+      status === "failed" ? "Source retrieval failed before inference. You can retry." : null;
+  };
+  await page.route("**/api/researchRuns.*", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const raw: unknown =
+      request.method() === "GET"
+        ? JSON.parse(url.searchParams.get("input") ?? "{}")
+        : request.postDataJSON();
+    if (url.pathname === "/api/researchRuns.availability") {
+      expect(scopeSchema.parse(raw)).toEqual({ workspaceId });
+      return route.fulfill({ json: { result: { data: { enabled: true, reason: null } } } });
+    }
+    if (url.pathname === "/api/researchRuns.request") {
+      const input = requestResearchRunSchema.parse(raw);
+      expect(input.personId).toBe(person.id);
+      expect(input.expectedProfileRevision).toBe(person.revision);
+      expect(input.expectedContactRevision).toBe(contact.revision);
+      const previous = state.runRequests.find((entry) => entry.commandId === input.commandId);
+      if (previous) expect(input).toEqual(previous);
+      state.runRequests.push(input);
+      let run = state.runs.find((entry) => entry.id === input.commandId);
+      if (!run) {
+        run = researchRunDetailSchema.parse({
+          id: input.commandId,
+          workspaceId,
+          personId: person.id,
+          noteId: null,
+          personRevision: person.revision,
+          contactRevision: contact.revision,
+          factRequests: input.factRequests?.map((fact) => ({
+            ...fact,
+            questionId: crypto.randomUUID(),
+          })),
+          question: input.question,
+          subquestions: [],
+          sourceUrls: input.sourceUrls,
+          status: "queued",
+          stage: "queued",
+          report: null,
+          quality: null,
+          findings: [],
+          gaps: [],
+          error: null,
+          createdAt: new Date(Date.parse(timestamp) + state.runs.length * 1000).toISOString(),
+          updatedAt: timestamp,
+        });
+        state.runs.push(run);
+      }
+      if (state.loseRequestResponse) {
+        state.loseRequestResponse = false;
+        return route.abort("failed");
+      }
+      return route.fulfill({ json: { result: { data: researchRunDetailSchema.parse(run) } } });
+    }
+    if (url.pathname === "/api/researchRuns.cancel") {
+      const input = scopeSchema.extend({ runId: z.uuid() }).parse(raw);
+      state.runCancellations.push(input);
+      const run = state.runs.find((entry) => entry.id === input.runId)!;
+      setRunStatus(run, "cancelled");
+      if (state.loseCancellationResponse) {
+        state.loseCancellationResponse = false;
+        return route.abort("failed");
+      }
+      return route.fulfill({ json: { result: { data: researchRunDetailSchema.parse(run) } } });
+    }
+    throw new Error(`Unexpected run procedure ${url.pathname}`);
+  });
 
   await page.route("**/api/contacts.*", async (route) => {
     const request = route.request();
@@ -96,6 +182,22 @@ async function researchFixture(page: Page, workspace: WorkspaceFixture) {
     // These are regular queryOptions, not infiniteQueryOptions. Like the strict
     // router inputs, the mocks reject direction/cursor and recovery-only fields.
     switch (url.pathname) {
+      case "/api/research.contactHistory": {
+        expect(personScopeSchema.parse(raw)).toEqual({ workspaceId, personId: person.id });
+        const entries = [
+          ...[...state.runs].reverse().map((run) => ({ kind: "run", run })),
+          ...[...state.batches].reverse().map((batch) => ({
+            kind: "batch",
+            batchId: batch.id,
+            createdAt: batch.createdAt,
+            canCancel: true,
+            item: batch.items[0],
+          })),
+        ];
+        return route.fulfill({
+          json: { result: { data: z.array(contactResearchHistoryEntrySchema).parse(entries) } },
+        });
+      }
       case "/api/research.availability": {
         expect(request.method()).toBe("GET");
         expect(scopeSchema.parse(raw)).toEqual({ workspaceId });
@@ -224,6 +326,39 @@ async function researchFixture(page: Page, workspace: WorkspaceFixture) {
     await expect(panel.getByText("Queued", { exact: true })).toBeVisible();
   };
   const finish = () => {
+    if (state.runs.length) {
+      const run = latestRun();
+      run.status = "completed";
+      run.stage = "finished";
+      run.quality = "answered";
+      run.findings = run.factRequests.map((fact) => ({
+        id: crypto.randomUUID(),
+        questionId: fact.questionId,
+        question: fact.question,
+        outcome: "supported",
+        statement: answer,
+        classification: "direct-evidence",
+        explanation: "The supplied team profile explicitly identifies Alex's role.",
+        citations: [
+          {
+            sourceId: crypto.randomUUID(),
+            url: sourceUrl,
+            excerpt,
+            startOffset: 0,
+            endOffset: excerpt.length,
+            retrievedAt: "2026-11-13T12:00:30.000Z",
+          },
+        ],
+      }));
+      run.report = {
+        version: "research-report-v1",
+        answer: "Requested facts checked.",
+        quality: "answered",
+        findings: run.findings,
+        gaps: [],
+      };
+      return;
+    }
     const batch = latest();
     const item = batch.items[0]!;
     setStatus(batch, "completed");
@@ -245,7 +380,58 @@ async function researchFixture(page: Page, workspace: WorkspaceFixture) {
     }));
     researchBatchSchema.parse(batch);
   };
-  return { state, panel, person, contact, open, start, finish, latest, setStatus };
+  const seedLegacy = () => {
+    const input: RequestResearch = {
+      workspaceId,
+      requestId: crypto.randomUUID(),
+      people: [
+        {
+          personId: person.id,
+          expectedProfileRevision: person.revision,
+          expectedContactRevision: contact.revision,
+          requestedFacts: [{ key: "fact_1", question }],
+          sourceUrls: [sourceUrl],
+        },
+      ],
+    };
+    state.requests.push(input);
+    state.batches.push(
+      researchBatchSchema.parse({
+        id: input.requestId,
+        workspaceId,
+        createdAt: timestamp,
+        status: "failed",
+        items: [
+          {
+            ...input.people[0],
+            profileRevision: person.revision,
+            contactRevision: contact.revision,
+            displayName: person.displayName,
+            generation: 1,
+            status: "failed",
+            findings: [],
+            error: "Source retrieval failed before inference. You can retry.",
+            retryable: true,
+            updatedAt: timestamp,
+          },
+        ],
+      }),
+    );
+  };
+  return {
+    state,
+    panel,
+    person,
+    contact,
+    open,
+    start,
+    finish,
+    latest,
+    setStatus,
+    latestRun,
+    setRunStatus,
+    seedLegacy,
+  };
 }
 
 test("explicit contact research uses saved links and questions, then shows saved citations after reload", async ({
@@ -271,34 +457,31 @@ test("explicit contact research uses saved links and questions, then shows saved
   await expect(f.panel.getByText("Queued", { exact: true })).toBeVisible();
   await expect(f.panel.getByText(answer, { exact: true })).toBeHidden();
   await expect(f.panel.getByText("Complete", { exact: true })).toBeHidden();
-  expect(f.state.requests[0]).toEqual({
+  expect(f.state.runRequests[0]).toEqual({
     workspaceId,
-    requestId: f.latest().id,
-    people: [
-      {
-        personId: f.person.id,
-        expectedProfileRevision: f.person.revision,
-        expectedContactRevision: f.contact.revision,
-        requestedFacts: [{ key: "fact_1", question }],
-        sourceUrls: [additionalUrl, sourceUrl],
-      },
-    ],
+    commandId: f.latestRun().id,
+    question: "Check the requested professional facts about this contact.",
+    personId: f.person.id,
+    expectedProfileRevision: f.person.revision,
+    expectedContactRevision: f.contact.revision,
+    factRequests: [{ key: "fact_1", question }],
+    sourceUrls: [additionalUrl, sourceUrl],
+    subquestions: [],
+    discoverSources: false,
   });
   f.finish();
-  await expect(f.panel.getByText("Complete", { exact: true })).toBeVisible();
+  await expect(f.panel.getByText("Completed", { exact: true })).toBeVisible();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
-  await f.panel.locator("summary").filter({ hasText: "Sources (1)" }).click();
-  await expect(f.panel.getByText(excerpt, { exact: true })).toBeVisible();
+  await expect(f.panel.getByText(`“${excerpt}”`, { exact: true })).toBeVisible();
   const citation = f.panel.getByRole("link", { name: sourceUrl, exact: true });
   await expect(citation).toHaveAttribute("href", sourceUrl);
   await expect(citation).toHaveAttribute("target", "_blank");
-  await expect(citation).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(citation).toHaveAttribute("rel", "noreferrer");
   await expect(f.panel.locator("time[datetime='2026-11-13T12:00:30.000Z']")).toBeVisible();
   await f.open();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
-  await f.panel.locator("summary").filter({ hasText: "Sources (1)" }).click();
-  await expect(f.panel.getByText(excerpt, { exact: true })).toBeVisible();
-  expect(f.state.requests).toHaveLength(1);
+  await expect(f.panel.getByText(`“${excerpt}”`, { exact: true })).toBeVisible();
+  expect(f.state.runRequests).toHaveLength(1);
   expect(f.state.retries).toHaveLength(0);
   expect(f.state.cancellations).toHaveLength(0);
   expect(workspace.mutations).toHaveLength(0);
@@ -318,25 +501,26 @@ test("lost research acceptance replays the same payload after reload and preserv
   const lostResponse = page.waitForEvent(
     "requestfailed",
     (request) =>
-      request.method() === "POST" && new URL(request.url()).pathname === "/api/research.request",
+      request.method() === "POST" &&
+      new URL(request.url()).pathname === "/api/researchRuns.request",
   );
   await f.panel.getByRole("button", { name: "Research this contact", exact: true }).click();
   await lostResponse;
-  expect(f.state.requests).toHaveLength(1);
+  expect(f.state.runRequests).toHaveLength(1);
   await expect(
     f.panel.getByRole("button", { name: "Retry saved request", exact: true }),
   ).toBeVisible();
-  const original = f.state.requests[0]!;
+  const original = f.state.runRequests[0]!;
   await f.panel
     .getByRole("textbox", { name: "Questions to check" })
     .fill("What conference will Alex speak at?");
   await f.panel.getByRole("textbox", { name: "Public source URLs" }).fill(additionalUrl);
-  expect(f.state.requests).toHaveLength(1);
+  expect(f.state.runRequests).toHaveLength(1);
   await f.open();
-  await expect.poll(() => f.state.requests.length).toBe(2);
-  expect(f.state.requests[1]).toEqual(original);
-  expect(f.state.batches).toHaveLength(1);
-  expect(f.latest().items[0]?.generation).toBe(1);
+  await expect.poll(() => f.state.runRequests.length).toBe(2);
+  expect(f.state.runRequests[1]).toEqual(original);
+  expect(f.state.runs).toHaveLength(1);
+  expect(f.latestRun().factRequests[0]?.key).toBe("fact_1");
   await expect(
     f.panel.getByRole("button", { name: "Retry saved request", exact: true }),
   ).toBeHidden();
@@ -360,23 +544,23 @@ test("an uncertain Stop is recovered after reload without restarting cancelled r
   const lostResponse = page.waitForEvent(
     "requestfailed",
     (request) =>
-      request.method() === "POST" && new URL(request.url()).pathname === "/api/research.cancel",
+      request.method() === "POST" && new URL(request.url()).pathname === "/api/researchRuns.cancel",
   );
   await f.panel.getByRole("button", { name: "Stop research", exact: true }).click();
   await lostResponse;
-  expect(f.state.cancellations).toHaveLength(1);
+  expect(f.state.runCancellations).toHaveLength(1);
   await expect(
     f.panel.getByRole("button", { name: "Retry saved request", exact: true }),
   ).toBeVisible();
-  expect(f.latest().status).toBe("cancelled");
+  expect(f.latestRun().status).toBe("cancelled");
   await f.panel
     .getByRole("textbox", { name: "Questions to check" })
     .fill("Keep this next research question.");
   await f.open();
-  await expect.poll(() => f.state.cancellations.length).toBe(2);
-  expect(f.state.cancellations).toEqual([
-    { workspaceId, batchId: f.latest().id },
-    { workspaceId, batchId: f.latest().id },
+  await expect.poll(() => f.state.runCancellations.length).toBe(2);
+  expect(f.state.runCancellations).toEqual([
+    { workspaceId, runId: f.latestRun().id },
+    { workspaceId, runId: f.latestRun().id },
   ]);
   await expect(f.panel.getByText("Stopped", { exact: true })).toBeVisible();
   await expect(
@@ -389,9 +573,9 @@ test("an uncertain Stop is recovered after reload without restarting cancelled r
   );
   await f.open();
   await expect(f.panel.getByText("Stopped", { exact: true })).toBeVisible();
-  expect(f.state.requests).toHaveLength(1);
+  expect(f.state.runRequests).toHaveLength(1);
   expect(f.state.retries).toHaveLength(0);
-  expect(f.state.cancellations).toHaveLength(2);
+  expect(f.state.runCancellations).toHaveLength(2);
 });
 
 test("failed research retries its original generation exactly after a lost retry response", async ({
@@ -399,9 +583,7 @@ test("failed research retries its original generation exactly after a lost retry
   workspace,
 }) => {
   const f = await researchFixture(page, workspace);
-  await f.open();
-  await f.start();
-  f.setStatus(f.latest(), "failed");
+  f.seedLegacy();
   await f.open();
   await expect(f.panel.getByText("Failed", { exact: true })).toBeVisible();
   await expect(
@@ -467,25 +649,47 @@ test("latest saved findings remain the default while a newer attempt fails", asy
   await f.panel.getByRole("button", { name: "Add saved profile links" }).click();
   await f.panel.getByRole("button", { name: "Research this contact", exact: true }).click();
   await expect(f.panel.getByText("Queued", { exact: true })).toBeVisible();
-  f.setStatus(f.latest(), "failed");
+  f.setRunStatus(f.latestRun(), "failed");
 
-  await expect(f.panel.getByRole("region", { name: "Latest research attempt" })).toContainText(
-    "Source retrieval failed before inference. You can retry.",
-  );
+  await expect(
+    f.panel.getByText("Source retrieval failed before inference. You can retry.", { exact: true }),
+  ).toBeVisible();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
-  await expect(f.panel.getByRole("button", { name: "Retry research", exact: true })).toBeEnabled();
-  const history = f.panel.getByText("Research history (2)");
-  await expect(history).toBeVisible();
-  await history.click();
-  const historyDetails = f.panel.locator("details").filter({
-    has: page.locator("summary", { hasText: "Research history (2)" }),
-  });
-  const failedAttempt = historyDetails.getByRole("button", { name: "View attempt", exact: true });
-  await expect(failedAttempt).toBeVisible();
-  await failedAttempt.click();
-  await expect(f.panel.getByRole("heading", { name: "Saved research", exact: true })).toBeVisible();
+  await expect(
+    f.panel.getByRole("button", { name: "Start a new attempt", exact: true }),
+  ).toBeEnabled();
   await expect(f.panel.getByText("Failed", { exact: true })).toBeVisible();
   await expect(
     f.panel.getByText("Source retrieval failed before inference. You can retry.", { exact: true }),
   ).toBeVisible();
+});
+
+test("eight requested facts use a run while historical batch findings remain visible", async ({
+  page,
+  workspace,
+}) => {
+  const f = await researchFixture(page, workspace);
+  f.seedLegacy();
+  f.finish();
+  await f.open();
+  await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
+  const questions = Array.from(
+    { length: 8 },
+    (_, index) => `What supports professional fact ${index + 1}?`,
+  );
+  await f.panel.getByRole("textbox", { name: "Questions to check" }).fill(questions.join("\n"));
+  await f.panel.getByRole("button", { name: "Add saved profile links" }).click();
+  await f.panel.getByRole("button", { name: "Research this contact", exact: true }).click();
+  await expect(f.panel.getByText("Queued", { exact: true })).toBeVisible();
+  expect(f.state.runRequests[0]?.factRequests?.map((fact) => fact.question)).toEqual(questions);
+  expect(f.latestRun().factRequests).toHaveLength(8);
+  await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
+  f.setRunStatus(f.latestRun(), "failed");
+  await expect(f.panel.getByText("Failed", { exact: true })).toBeVisible();
+  await f.panel.getByRole("button", { name: "Start a new attempt", exact: true }).click();
+  await expect.poll(() => f.state.runRequests.length).toBe(2);
+  expect(f.state.runRequests[1]?.commandId).not.toBe(f.state.runRequests[0]?.commandId);
+  expect(f.state.runRequests[1]?.factRequests).toEqual(f.state.runRequests[0]?.factRequests);
+  expect(f.state.retries).toHaveLength(0);
+  await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
 });

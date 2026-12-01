@@ -1,7 +1,10 @@
 import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 
 import type { ResearchRunPolicy } from "../../config/research-runs";
-import { researchRunPolicySchema } from "../../config/research-runs";
+import {
+  PROFILE_RESEARCH_MAX_QUESTIONS,
+  researchRunPolicySchema,
+} from "../../config/research-runs";
 import {
   type RequestResearchRun,
   requestResearchRunSchema,
@@ -11,12 +14,17 @@ import {
   researchRunFindingSchema,
   type ResearchRunListInput,
   researchRunListInputSchema,
+  type ResearchRunListItem,
+  researchRunListItemSchema,
   type ResearchRunLookupCandidate,
   type ResearchRunLookupInput,
   researchRunLookupInputSchema,
+  type ResearchRunStatusCompact,
+  researchRunStatusSchemaCompact,
 } from "../../contracts/research/runs";
 import { type Principal, WorkspaceError } from "../../contracts/workspace";
 import { appendApplicationEvent } from "../activity";
+import { isSummaryResearchSourceCurrent } from "../analysis";
 import { assistantThreads, assistantTurns } from "../assistant-schema";
 import { contactDetails } from "../contact-schema";
 import type { Database } from "../repository";
@@ -30,10 +38,22 @@ import {
   researchRunSources,
 } from "../research-runs-schema";
 import { notes, people, workspaceMemberships, workspaces } from "../schema";
+import { summaryResearchTargets } from "../summary-research-schema";
 import { lockResearchOriginTurn } from "./assistant-context";
 import { createResearchEvidenceRepository } from "./evidence";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+const browserRunFields = {
+  id: researchRuns.id,
+  workspaceId: researchRuns.workspaceId,
+  question: researchRuns.question,
+  status: researchRuns.status,
+  stage: researchRuns.stage,
+  quality: sql<ResearchRunListItem["quality"]>`${researchRuns.report}->>'quality'`,
+  error: researchRuns.error,
+  updatedAt: researchRuns.updatedAt,
+};
 
 type ResearchRunSourceInput = {
   id: string;
@@ -77,6 +97,7 @@ function requestIdentity(value: unknown) {
 
   delete rest.commandId;
   delete rest.originTurnId;
+  delete rest.factQuestions;
 
   return typeof rest.question === "string"
     ? { ...rest, question: normalizedQuestion(rest.question) }
@@ -116,6 +137,7 @@ async function lockLiveRunScope(
       personId: researchRuns.personId,
       personRevision: researchRuns.personRevision,
       contactRevision: researchRuns.contactRevision,
+      payload: researchRuns.payload,
     })
     .from(researchRuns)
     .where(and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)))
@@ -141,6 +163,20 @@ async function lockLiveRunScope(
     .limit(1);
 
   if (!membership) {
+    return null;
+  }
+
+  const summaryOrigin = (hint.payload as RequestResearchRun).summaryOrigin;
+
+  if (
+    summaryOrigin &&
+    !(await isSummaryResearchSourceCurrent(
+      tx,
+      { id: hint.actorId, email: null },
+      key.workspaceId,
+      summaryOrigin,
+    ))
+  ) {
     return null;
   }
 
@@ -228,8 +264,15 @@ async function detail(
   workspaceId: string,
   runId: string,
 ): Promise<ResearchRunDetail> {
+  const [run] = await details(tx, workspaceId, [runId]);
+  // details either resolves every requested identity or rejects the read.
+
+  return run!;
+}
+
+async function statusRow(tx: Transaction, workspaceId: string, runId: string) {
   const [run] = await tx
-    .select()
+    .select(browserRunFields)
     .from(researchRuns)
     .where(and(eq(researchRuns.workspaceId, workspaceId), eq(researchRuns.id, runId)))
     .limit(1);
@@ -238,14 +281,26 @@ async function detail(
     throw new WorkspaceError("not_found", "Research run not found.");
   }
 
-  const [questions, findings] = await Promise.all([
+  return run;
+}
+
+async function details(tx: Transaction, workspaceId: string, runIds: string[]) {
+  if (runIds.length === 0) {
+    return [];
+  }
+
+  const [runs, questions, findings] = await Promise.all([
+    tx
+      .select()
+      .from(researchRuns)
+      .where(and(eq(researchRuns.workspaceId, workspaceId), inArray(researchRuns.id, runIds))),
     tx
       .select()
       .from(researchRunQuestions)
       .where(
         and(
           eq(researchRunQuestions.workspaceId, workspaceId),
-          eq(researchRunQuestions.runId, runId),
+          inArray(researchRunQuestions.runId, runIds),
         ),
       )
       .orderBy(asc(researchRunQuestions.ordinal)),
@@ -253,44 +308,75 @@ async function detail(
       .select()
       .from(researchRunFindings)
       .where(
-        and(eq(researchRunFindings.workspaceId, workspaceId), eq(researchRunFindings.runId, runId)),
+        and(
+          eq(researchRunFindings.workspaceId, workspaceId),
+          inArray(researchRunFindings.runId, runIds),
+        ),
       ),
   ]);
 
-  const byId = new Map(questions.map((question) => [question.id, question.question]));
+  const questionByRun = new Map<string, typeof questions>();
 
-  const mapped = findings.map((finding) => ({
-    id: finding.id,
-    questionId: finding.questionId,
-    question: byId.get(finding.questionId) ?? "",
-    outcome: finding.outcome,
-    statement: finding.statement,
-    classification: finding.classification,
-    explanation: finding.explanation,
-    citations: finding.citations,
-  }));
+  const findingsByRun = new Map<string, typeof findings>();
 
-  const quality = run.report?.quality ?? null;
+  for (const question of questions) {
+    questionByRun.set(question.runId, [...(questionByRun.get(question.runId) ?? []), question]);
+  }
 
-  const gaps = questions
-    .filter((question) => question.outcome === "pending" || question.outcome === "failed")
-    .map((question) => question.error ?? question.question);
+  for (const finding of findings) {
+    findingsByRun.set(finding.runId, [...(findingsByRun.get(finding.runId) ?? []), finding]);
+  }
 
-  return researchRunDetailSchema.parse({
-    id: run.id,
-    workspaceId,
-    noteId: run.noteId,
-    personId: run.personId,
-    question: run.question,
-    status: run.status,
-    stage: run.stage,
-    report: run.report,
-    quality,
-    findings: mapped,
-    gaps,
-    error: run.error,
-    createdAt: run.createdAt.toISOString(),
-    updatedAt: run.updatedAt.toISOString(),
+  return runIds.map((runId) => {
+    const run = runs.find((candidate) => candidate.id === runId);
+
+    if (!run) {
+      throw new WorkspaceError("not_found", "Research run not found.");
+    }
+
+    const runQuestions = questionByRun.get(runId) ?? [];
+
+    const byId = new Map(runQuestions.map((question) => [question.id, question.question]));
+
+    const payload = run.payload as RequestResearchRun & {
+      factQuestions?: ResearchRunDetail["factRequests"];
+    };
+
+    const gaps = runQuestions
+      .filter((question) => question.outcome === "pending" || question.outcome === "failed")
+      .map((question) => question.error ?? question.question);
+
+    return researchRunDetailSchema.parse({
+      id: run.id,
+      workspaceId,
+      noteId: run.noteId,
+      personId: run.personId,
+      personRevision: run.personRevision,
+      contactRevision: run.contactRevision,
+      factRequests: payload.factQuestions ?? [],
+      subquestions: payload.subquestions ?? [],
+      sourceUrls: payload.sourceUrls ?? [],
+      summaryOrigin: payload.summaryOrigin,
+      question: run.question,
+      status: run.status,
+      stage: run.stage,
+      report: run.report,
+      quality: run.report?.quality ?? null,
+      findings: (findingsByRun.get(runId) ?? []).map((finding) => ({
+        id: finding.id,
+        questionId: finding.questionId,
+        question: byId.get(finding.questionId) ?? "",
+        outcome: finding.outcome,
+        statement: finding.statement,
+        classification: finding.classification,
+        explanation: finding.explanation,
+        citations: finding.citations,
+      })),
+      gaps,
+      error: run.error,
+      createdAt: run.createdAt.toISOString(),
+      updatedAt: run.updatedAt.toISOString(),
+    });
   });
 }
 
@@ -305,6 +391,13 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
     const payload = { ...input, originTurnId: originTurnId ?? null };
 
+    const inputIdentity = canonical(requestIdentity(payload));
+
+    const admissionPolicy =
+      policy && input.factRequests
+        ? { ...policy, maxQuestions: PROFILE_RESEARCH_MAX_QUESTIONS }
+        : policy;
+
     return db.transaction(async (tx) => {
       await authorize(tx, principal, input.workspaceId);
       const origin = originTurnId
@@ -315,7 +408,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         sql`select pg_advisory_xact_lock(hashtextextended(${`research-run:${input.workspaceId}:${input.commandId}`}, 0))`,
       );
       await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`research-run-dedup:${input.workspaceId}:${principal.id}:${canonical(requestIdentity(payload))}`}, 0))`,
+        sql`select pg_advisory_xact_lock(hashtextextended(${`research-run-dedup:${input.workspaceId}:${principal.id}:${inputIdentity}`}, 0))`,
       );
       const [receipt] = await tx
         .select()
@@ -339,73 +432,16 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         return detail(tx, input.workspaceId, receipt.runId);
       }
 
-      const recent = await tx
-        .select()
-        .from(researchRuns)
-        .where(
-          and(
-            eq(researchRuns.workspaceId, input.workspaceId),
-            eq(researchRuns.actorId, principal.id),
-            input.noteId ? eq(researchRuns.noteId, input.noteId) : isNull(researchRuns.noteId),
-            input.personId
-              ? eq(researchRuns.personId, input.personId)
-              : isNull(researchRuns.personId),
-            or(
-              eq(researchRuns.status, "queued"),
-              eq(researchRuns.status, "running"),
-              eq(researchRuns.status, "completed"),
-            ),
-          ),
-        )
-        .orderBy(desc(researchRuns.createdAt))
-        .limit(50);
-
-      const duplicate = recent.find(
-        (run) => canonical(requestIdentity(run.payload)) === canonical(requestIdentity(payload)),
-      );
-
       if (
-        duplicate &&
-        policy &&
-        canonical(researchRunPolicySchema.parse(duplicate.policy)) ===
-          canonical(researchRunPolicySchema.parse(policy))
+        input.summaryOrigin &&
+        !(await isSummaryResearchSourceCurrent(
+          tx,
+          principal,
+          input.workspaceId,
+          input.summaryOrigin,
+        ))
       ) {
-        const sameRequest =
-          canonical(requestIdentity(duplicate.payload)) === canonical(requestIdentity(payload));
-
-        const reusableActive = sameRequest && ["queued", "running"].includes(duplicate.status);
-
-        const reusableReport =
-          sameRequest && duplicate.status === "completed" && duplicate.report !== null;
-
-        if (reusableActive || reusableReport) {
-          await tx.insert(researchRunCommands).values({
-            workspaceId: input.workspaceId,
-            commandId: input.commandId,
-            runId: duplicate.id,
-            actorId: principal.id,
-            payload,
-          });
-
-          return detail(tx, input.workspaceId, duplicate.id);
-        }
-      }
-
-      if (origin && origin.status !== "running") {
-        throw new WorkspaceError(
-          "conflict",
-          "The originating assistant turn is no longer running.",
-        );
-      }
-
-      if (!policy) {
-        throw new WorkspaceError("conflict", "Research is not configured.");
-      }
-
-      const pinnedPolicy = researchRunPolicySchema.parse(policy);
-
-      if (input.subquestions.length + 1 > pinnedPolicy.maxQuestions) {
-        throw new WorkspaceError("conflict", "Research request exceeds the pinned question limit.");
+        throw new WorkspaceError("conflict", "The research summary source is no longer current.");
       }
 
       if (input.noteId) {
@@ -427,14 +463,12 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         }
       }
 
+      // Lock identity before semantic reuse as well as fresh admission.
       let personContext: { personRevision: number; contactRevision: number } | null = null;
 
       if (input.personId) {
         const [person] = await tx
-          .select({
-            id: people.id,
-            revision: people.revision,
-          })
+          .select({ revision: people.revision })
           .from(people)
           .where(
             and(
@@ -443,7 +477,7 @@ export function createResearchRunsRepository(db: Database | Transaction) {
               isNull(people.deletedAt),
             ),
           )
-          .for("share", { of: [people] })
+          .for("share")
           .limit(1);
 
         if (!person) {
@@ -466,6 +500,120 @@ export function createResearchRunsRepository(db: Database | Transaction) {
           personRevision: person.revision,
           contactRevision: contact?.revision ?? 0,
         };
+
+        if (
+          (input.expectedProfileRevision !== undefined &&
+            input.expectedProfileRevision !== personContext.personRevision) ||
+          (input.expectedContactRevision !== undefined &&
+            input.expectedContactRevision !== personContext.contactRevision)
+        ) {
+          throw new WorkspaceError(
+            "conflict",
+            "Research profile changed. Refresh before requesting research.",
+          );
+        }
+      }
+
+      const recent = await tx
+        .select()
+        .from(researchRuns)
+        .where(
+          and(
+            eq(researchRuns.workspaceId, input.workspaceId),
+            eq(researchRuns.actorId, principal.id),
+            input.noteId ? eq(researchRuns.noteId, input.noteId) : isNull(researchRuns.noteId),
+            input.personId
+              ? eq(researchRuns.personId, input.personId)
+              : isNull(researchRuns.personId),
+            or(
+              eq(researchRuns.status, "queued"),
+              eq(researchRuns.status, "running"),
+              eq(researchRuns.status, "completed"),
+            ),
+          ),
+        )
+        .orderBy(desc(researchRuns.createdAt))
+        .limit(50);
+
+      const pinnedPolicy = admissionPolicy ? researchRunPolicySchema.parse(admissionPolicy) : null;
+
+      const policyIdentity = pinnedPolicy && canonical(pinnedPolicy);
+
+      const duplicate =
+        pinnedPolicy &&
+        recent.find(
+          (run) =>
+            canonical(requestIdentity(run.payload)) === inputIdentity &&
+            run.personRevision === (personContext?.personRevision ?? null) &&
+            run.contactRevision === (personContext?.contactRevision ?? null) &&
+            canonical(researchRunPolicySchema.parse(run.policy)) === policyIdentity,
+        );
+
+      if (duplicate) {
+        const reusableActive = ["queued", "running"].includes(duplicate.status);
+
+        const storedFacts =
+          (
+            duplicate.payload as {
+              factQuestions?: ResearchRunDetail["factRequests"];
+            }
+          ).factQuestions ?? [];
+
+        const reportFresh = storedFacts.every((fact) => {
+          if (!fact.maxAgeDays) {
+            return true;
+          }
+
+          const cutoff = Date.now() - fact.maxAgeDays * 86_400_000;
+
+          const findings =
+            duplicate.report?.findings.filter(
+              (finding) => finding.questionId === fact.questionId,
+            ) ?? [];
+
+          return (
+            duplicate.createdAt.getTime() >= cutoff &&
+            findings.every((finding) =>
+              finding.citations.every((citation) => Date.parse(citation.retrievedAt) >= cutoff),
+            )
+          );
+        });
+
+        const reusableReport =
+          duplicate.status === "completed" && duplicate.report !== null && reportFresh;
+
+        if (reusableActive || reusableReport) {
+          await tx.insert(researchRunCommands).values({
+            workspaceId: input.workspaceId,
+            commandId: input.commandId,
+            runId: duplicate.id,
+            actorId: principal.id,
+            payload,
+          });
+
+          return detail(tx, input.workspaceId, duplicate.id);
+        }
+      }
+
+      if (origin && origin.status !== "running") {
+        throw new WorkspaceError(
+          "conflict",
+          "The originating assistant turn is no longer running.",
+        );
+      }
+
+      if (!pinnedPolicy) {
+        throw new WorkspaceError("conflict", "Research is not configured.");
+      }
+
+      if (input.factRequests && pinnedPolicy.executionVersion !== "research-workflow-v3") {
+        throw new WorkspaceError("conflict", "Profile facts require the investigation agent.");
+      }
+
+      if (
+        (input.factRequests?.length ?? input.subquestions.length + 1) > pinnedPolicy.maxQuestions
+      ) {
+        throw new WorkspaceError("conflict", "Research request exceeds the pinned question limit.");
       }
 
       if (originTurnId && input.noteId) {
@@ -511,9 +659,24 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         throw new WorkspaceError("conflict", "No supplied source URLs were provided.");
       }
 
-      const questions = [input.question, ...input.subquestions];
+      const questions = (
+        input.factRequests?.map((fact) => fact.question) ?? [input.question, ...input.subquestions]
+      ).map((question, ordinal) => ({
+        workspaceId: input.workspaceId,
+        runId: input.commandId,
+        id: crypto.randomUUID(),
+        operationId: crypto.randomUUID(),
+        ordinal,
+        question,
+      }));
+
+      const factQuestions = input.factRequests?.map((fact, ordinal) => ({
+        ...fact,
+        questionId: questions[ordinal]!.id,
+      }));
 
       await tx.insert(researchRuns).values({
+        traceContext: captureTraceContext(),
         workspaceId: input.workspaceId,
         id: input.commandId,
         actorId: principal.id,
@@ -523,21 +686,12 @@ export function createResearchRunsRepository(db: Database | Transaction) {
         personRevision: personContext?.personRevision ?? null,
         contactRevision: personContext?.contactRevision ?? null,
         question: input.question,
-        payload,
+        payload: factQuestions ? { ...payload, factQuestions } : payload,
         policy: pinnedPolicy,
         status: "queued",
         stage: "queued",
       });
-      await tx.insert(researchRunQuestions).values(
-        questions.map((question, ordinal) => ({
-          workspaceId: input.workspaceId,
-          runId: input.commandId,
-          id: crypto.randomUUID(),
-          operationId: crypto.randomUUID(),
-          ordinal,
-          question,
-        })),
-      );
+      await tx.insert(researchRunQuestions).values(questions);
 
       if (input.discoverSources) {
         await tx.insert(researchRunDiscoveries).values([
@@ -577,6 +731,127 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     });
   }
 
+  async function getStatus(
+    principal: Principal,
+    workspaceId: string,
+    runId: string,
+  ): Promise<ResearchRunStatusCompact> {
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const run = await statusRow(tx, workspaceId, runId);
+
+      const questions = await tx
+        .select({
+          question: researchRunQuestions.question,
+          outcome: researchRunQuestions.outcome,
+          error: researchRunQuestions.error,
+        })
+        .from(researchRunQuestions)
+        .where(
+          and(
+            eq(researchRunQuestions.workspaceId, workspaceId),
+            eq(researchRunQuestions.runId, runId),
+          ),
+        )
+        .orderBy(asc(researchRunQuestions.ordinal));
+
+      return researchRunStatusSchemaCompact.parse({
+        id: run.id,
+        question: run.question,
+        status: run.status,
+        stage: run.stage,
+        error: run.error,
+        updatedAt: run.updatedAt.toISOString(),
+        gaps: questions
+          .filter((question) => question.outcome === "pending" || question.outcome === "failed")
+          .map((question) => question.error ?? question.question),
+      });
+    });
+  }
+
+  async function status(principal: Principal, workspaceId: string, runId: string) {
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const run = await statusRow(tx, workspaceId, runId);
+
+      return researchRunListItemSchema.parse({
+        ...run,
+        updatedAt: run.updatedAt.toISOString(),
+      });
+    });
+  }
+
+  async function listCommandAcknowledgements(
+    principal: Principal,
+    workspaceId: string,
+    threadId: string,
+    operationIds: string[],
+  ) {
+    const boundedOperationIds = [...new Set(operationIds)].slice(0, 50);
+
+    if (boundedOperationIds.length === 0) {
+      return [];
+    }
+
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+
+      const rows = await tx
+        .select({
+          operationId: researchRunCommands.commandId,
+          runId: researchRunCommands.runId,
+          originTurnId: assistantTurns.id,
+          question: researchRuns.question,
+          status: researchRuns.status,
+          stage: researchRuns.stage,
+          updatedAt: researchRuns.updatedAt,
+        })
+        .from(researchRunCommands)
+        .innerJoin(
+          researchRuns,
+          and(
+            eq(researchRuns.workspaceId, researchRunCommands.workspaceId),
+            eq(researchRuns.id, researchRunCommands.runId),
+          ),
+        )
+        .innerJoin(
+          assistantTurns,
+          and(
+            eq(assistantTurns.workspaceId, researchRunCommands.workspaceId),
+            sql`${assistantTurns.id}::text = ${researchRunCommands.payload}->>'originTurnId'`,
+          ),
+        )
+        .innerJoin(
+          assistantThreads,
+          and(
+            eq(assistantThreads.workspaceId, assistantTurns.workspaceId),
+            eq(assistantThreads.id, assistantTurns.threadId),
+          ),
+        )
+        .where(
+          and(
+            eq(researchRunCommands.workspaceId, workspaceId),
+            eq(researchRunCommands.actorId, principal.id),
+            eq(researchRuns.actorId, principal.id),
+            eq(assistantTurns.actorId, principal.id),
+            eq(assistantThreads.actorId, principal.id),
+            eq(assistantThreads.id, threadId),
+            inArray(researchRunCommands.commandId, boundedOperationIds),
+          ),
+        );
+
+      const operationOrder = new Map(
+        boundedOperationIds.map((operationId, index) => [operationId, index]),
+      );
+
+      return rows.sort(
+        (left, right) =>
+          (operationOrder.get(left.operationId) ?? Number.MAX_SAFE_INTEGER) -
+          (operationOrder.get(right.operationId) ?? Number.MAX_SAFE_INTEGER),
+      );
+    });
+  }
+
   async function cancel(
     principal: Principal,
     workspaceId: string,
@@ -613,7 +888,12 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
       await tx
         .update(researchRuns)
-        .set({ status: "cancelled", stage: "finished", updatedAt: new Date() })
+        .set({
+          status: "cancelled",
+          stage: "finished",
+          dispatchCheckedAt: null,
+          updatedAt: new Date(),
+        })
         .where(
           and(
             eq(researchRuns.workspaceId, workspaceId),
@@ -716,6 +996,96 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     });
   }
 
+  function listRows(
+    tx: Transaction,
+    principal: Principal,
+    workspaceId: string,
+    input: ResearchRunListInput,
+  ) {
+    return tx
+      .select(browserRunFields)
+      .from(researchRuns)
+      .where(
+        and(
+          eq(researchRuns.workspaceId, workspaceId),
+          eq(researchRuns.actorId, principal.id),
+          input.personId
+            ? or(
+                eq(researchRuns.personId, input.personId),
+                inArray(
+                  researchRuns.id,
+                  tx
+                    .select({ runId: summaryResearchTargets.runId })
+                    .from(summaryResearchTargets)
+                    .where(
+                      and(
+                        eq(summaryResearchTargets.workspaceId, workspaceId),
+                        eq(summaryResearchTargets.kind, "assignment"),
+                        sql`${summaryResearchTargets.personIds} @> ${JSON.stringify([input.personId])}::jsonb`,
+                      ),
+                    ),
+                ),
+              )
+            : undefined,
+          input.noteId ? eq(researchRuns.noteId, input.noteId) : undefined,
+          input.threadId
+            ? or(
+                inArray(
+                  researchRuns.originTurnId,
+                  tx
+                    .select({ id: assistantTurns.id })
+                    .from(assistantTurns)
+                    .innerJoin(
+                      assistantThreads,
+                      and(
+                        eq(assistantThreads.workspaceId, assistantTurns.workspaceId),
+                        eq(assistantThreads.id, assistantTurns.threadId),
+                      ),
+                    )
+                    .where(
+                      and(
+                        eq(assistantTurns.workspaceId, workspaceId),
+                        eq(assistantThreads.id, input.threadId),
+                      ),
+                    ),
+                ),
+                inArray(
+                  researchRuns.id,
+                  tx
+                    .select({ runId: researchRunCommands.runId })
+                    .from(researchRunCommands)
+                    .innerJoin(
+                      assistantTurns,
+                      and(
+                        eq(assistantTurns.workspaceId, researchRunCommands.workspaceId),
+                        sql`${assistantTurns.id}::text = ${researchRunCommands.payload}->>'originTurnId'`,
+                      ),
+                    )
+                    .where(
+                      and(
+                        eq(researchRunCommands.workspaceId, workspaceId),
+                        eq(researchRunCommands.actorId, principal.id),
+                        eq(assistantTurns.threadId, input.threadId),
+                      ),
+                    ),
+                ),
+              )
+            : undefined,
+          input.status === "active"
+            ? or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running"))
+            : input.status === "finished"
+              ? or(
+                  eq(researchRuns.status, "completed"),
+                  eq(researchRuns.status, "failed"),
+                  eq(researchRuns.status, "cancelled"),
+                )
+              : undefined,
+        ),
+      )
+      .orderBy(desc(researchRuns.createdAt), desc(researchRuns.id))
+      .limit(input.limit);
+  }
+
   async function list(
     principal: Principal,
     workspaceId: string,
@@ -725,102 +1095,146 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
     return db.transaction(async (tx) => {
       await authorize(tx, principal, workspaceId);
-      const rows = await tx
-        .select({ id: researchRuns.id })
-        .from(researchRuns)
-        .leftJoin(
-          assistantTurns,
-          and(
-            eq(assistantTurns.workspaceId, researchRuns.workspaceId),
-            eq(assistantTurns.id, researchRuns.originTurnId),
-          ),
-        )
-        .leftJoin(
-          assistantThreads,
-          and(
-            eq(assistantThreads.workspaceId, assistantTurns.workspaceId),
-            eq(assistantThreads.id, assistantTurns.threadId),
-          ),
-        )
+      const rows = await listRows(tx, principal, workspaceId, input);
+
+      return details(
+        tx,
+        workspaceId,
+        rows.map((row) => row.id),
+      );
+    });
+  }
+
+  async function listItems(
+    principal: Principal,
+    workspaceId: string,
+    raw: ResearchRunListInput,
+  ): Promise<ResearchRunListItem[]> {
+    const input = researchRunListInputSchema.parse(raw);
+
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const rows = await listRows(tx, principal, workspaceId, input);
+
+      return rows.map((run) =>
+        researchRunListItemSchema.parse({ ...run, updatedAt: run.updatedAt.toISOString() }),
+      );
+    });
+  }
+
+  async function listCompact(
+    principal: Principal,
+    workspaceId: string,
+    raw: ResearchRunListInput,
+  ): Promise<ResearchRunStatusCompact[]> {
+    const input = researchRunListInputSchema.parse(raw);
+
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const rows = await listRows(tx, principal, workspaceId, input);
+
+      const ids = rows.map((row) => row.id);
+
+      if (!ids.length) {
+        return [];
+      }
+
+      const questions = await tx
+        .select({
+          runId: researchRunQuestions.runId,
+          question: researchRunQuestions.question,
+          outcome: researchRunQuestions.outcome,
+          error: researchRunQuestions.error,
+          ordinal: researchRunQuestions.ordinal,
+        })
+        .from(researchRunQuestions)
         .where(
           and(
-            eq(researchRuns.workspaceId, workspaceId),
-            eq(researchRuns.actorId, principal.id),
-            input.noteId ? eq(researchRuns.noteId, input.noteId) : undefined,
-            input.threadId
-              ? or(
-                  eq(assistantThreads.id, input.threadId),
-                  inArray(
-                    researchRuns.id,
-                    tx
-                      .select({ runId: researchRunCommands.runId })
-                      .from(researchRunCommands)
-                      .innerJoin(
-                        assistantTurns,
-                        and(
-                          eq(assistantTurns.workspaceId, researchRunCommands.workspaceId),
-                          sql`${assistantTurns.id}::text = ${researchRunCommands.payload}->>'originTurnId'`,
-                        ),
-                      )
-                      .where(
-                        and(
-                          eq(researchRunCommands.workspaceId, workspaceId),
-                          eq(researchRunCommands.actorId, principal.id),
-                          eq(assistantTurns.threadId, input.threadId),
-                        ),
-                      ),
-                  ),
-                )
-              : undefined,
-            input.status === "active"
-              ? or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running"))
-              : input.status === "finished"
-                ? or(
-                    eq(researchRuns.status, "completed"),
-                    eq(researchRuns.status, "failed"),
-                    eq(researchRuns.status, "cancelled"),
-                  )
-                : undefined,
+            eq(researchRunQuestions.workspaceId, workspaceId),
+            inArray(researchRunQuestions.runId, ids),
           ),
         )
-        .orderBy(desc(researchRuns.createdAt), desc(researchRuns.id))
-        .limit(input.limit);
+        .orderBy(asc(researchRunQuestions.ordinal));
 
-      return Promise.all(rows.map((row) => detail(tx, workspaceId, row.id)));
+      const gapsByRun = new Map<string, string[]>();
+
+      for (const question of questions) {
+        if (question.outcome === "pending" || question.outcome === "failed") {
+          gapsByRun.set(question.runId, [
+            ...(gapsByRun.get(question.runId) ?? []),
+            question.error ?? question.question,
+          ]);
+        }
+      }
+
+      return rows.map((run) => {
+        return researchRunStatusSchemaCompact.parse({
+          id: run.id,
+          question: run.question,
+          status: run.status,
+          stage: run.stage,
+          error: run.error,
+          updatedAt: run.updatedAt.toISOString(),
+          gaps: gapsByRun.get(run.id) ?? [],
+        });
+      });
     });
   }
 
   async function pendingDispatch(limit: number): Promise<ResearchRunExecutionKey[]> {
     const cutoff = new Date(Date.now() - 120_000);
 
-    const rows = await db
-      .select({ workspaceId: researchRuns.workspaceId, runId: researchRuns.id })
-      .from(researchRuns)
-      .where(
-        and(
-          or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running")),
-          or(isNull(researchRuns.dispatchCheckedAt), lt(researchRuns.dispatchCheckedAt, cutoff)),
-        ),
-      )
-      .orderBy(asc(researchRuns.dispatchCheckedAt), asc(researchRuns.createdAt))
-      .limit(Math.max(1, Math.min(limit, 100)));
+    return db.transaction(async (tx) => {
+      const rows = await tx
+        .select({ workspaceId: researchRuns.workspaceId, runId: researchRuns.id })
+        .from(researchRuns)
+        .where(
+          and(
+            or(
+              inArray(researchRuns.status, ["queued", "running"]),
+              and(
+                eq(researchRuns.status, "cancelled"),
+                isNull(researchRuns.cancellationDispatchedAt),
+              ),
+            ),
+            or(isNull(researchRuns.dispatchCheckedAt), lt(researchRuns.dispatchCheckedAt, cutoff)),
+          ),
+        )
+        .orderBy(
+          asc(sql`coalesce(${researchRuns.dispatchCheckedAt}, ${researchRuns.updatedAt})`),
+          asc(researchRuns.workspaceId),
+          asc(researchRuns.id),
+        )
+        .limit(Math.max(1, Math.min(limit, 100)))
+        .for("update", { skipLocked: true });
 
-    await Promise.all(
-      rows.map((key) =>
-        db
+      // Rotate before external dispatch, including failed cancellation attempts.
+      // The row lock keeps concurrent scans from claiming the same batch.
+      for (const key of rows) {
+        await tx
           .update(researchRuns)
           .set({ dispatchCheckedAt: new Date() })
           .where(
-            and(
-              eq(researchRuns.workspaceId, key.workspaceId),
-              eq(researchRuns.id, key.runId),
-              or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running")),
-            ),
-          ),
-      ),
-    );
+            and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)),
+          );
+      }
 
-    return rows;
+      return rows;
+    });
+  }
+
+  async function acknowledgeCancellation(key: ResearchRunExecutionKey) {
+    await db
+      .update(researchRuns)
+      .set({ cancellationDispatchedAt: new Date() })
+      .where(
+        and(
+          eq(researchRuns.workspaceId, key.workspaceId),
+          eq(researchRuns.id, key.runId),
+          eq(researchRuns.status, "cancelled"),
+          isNull(researchRuns.cancellationDispatchedAt),
+        ),
+      );
   }
 
   async function pendingDiscoverySettlement(limit: number) {
@@ -1032,6 +1446,66 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     return result !== undefined && result.status !== "capacity";
   }
 
+  const executionFields = {
+    status: researchRuns.status,
+    policy: researchRuns.policy,
+    traceContext: researchRuns.traceContext,
+  };
+
+  async function loadExecutionState(key: ResearchRunExecutionKey) {
+    const [state] = await db
+      .select(executionFields)
+      .from(researchRuns)
+      .where(and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)))
+      .limit(1);
+
+    return state ?? null;
+  }
+
+  async function loadAssignment(key: ResearchRunExecutionKey) {
+    const [run] = await db
+      .select({ ...executionFields, actorId: researchRuns.actorId, payload: researchRuns.payload })
+      .from(researchRuns)
+      .where(and(eq(researchRuns.workspaceId, key.workspaceId), eq(researchRuns.id, key.runId)))
+      .limit(1);
+
+    if (!run) {
+      return null;
+    }
+
+    const questions = await db
+      .select({ id: researchRunQuestions.id, question: researchRunQuestions.question })
+      .from(researchRunQuestions)
+      .where(
+        and(
+          eq(researchRunQuestions.workspaceId, key.workspaceId),
+          eq(researchRunQuestions.runId, key.runId),
+        ),
+      )
+      .orderBy(asc(researchRunQuestions.ordinal));
+
+    const input = run.payload as RequestResearchRun & {
+      factQuestions?: ResearchRunDetail["factRequests"];
+    };
+
+    return {
+      status: run.status,
+      actorId: run.actorId,
+      input,
+      policy: run.policy,
+      traceContext: run.traceContext,
+      questions: questions.map((question) => {
+        const factRequest = input.factQuestions?.find((fact) => fact.questionId === question.id);
+
+        return {
+          ...question,
+          ...(factRequest ? { key: factRequest.key } : {}),
+          ...(factRequest?.maxAgeDays !== undefined ? { maxAgeDays: factRequest.maxAgeDays } : {}),
+        };
+      }),
+    };
+  }
+
   async function loadWork(key: ResearchRunExecutionKey) {
     const [run] = await db
       .select()
@@ -1105,10 +1579,16 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     const questionById = new Map(questions.map((question) => [question.id, question.question]));
 
     const request = {
-      ...(run.payload as RequestResearchRun & { originTurnId?: string | null }),
+      ...(run.payload as RequestResearchRun & {
+        originTurnId?: string | null;
+        factQuestions?: ResearchRunDetail["factRequests"];
+      }),
     };
 
     delete request.originTurnId;
+    const factRequests = request.factQuestions ?? [];
+
+    delete request.factQuestions;
 
     return {
       status: run.status,
@@ -1117,18 +1597,27 @@ export function createResearchRunsRepository(db: Database | Transaction) {
       personName: person?.displayName ?? null,
       originTurnId: run.originTurnId,
       input: request,
+      factRequests,
       policy: run.policy,
+      traceContext: run.traceContext,
       discoveryState: run.discoveryState,
       discoveries,
-      questions: questions.map((question) => ({
-        id: question.id,
-        operationId: question.operationId,
-        question: question.question,
-        outcome: question.outcome,
-        inferenceState: question.inferenceState,
-        inferenceResult: question.inferenceResult,
-        inferenceUsage: question.inferenceUsage,
-      })),
+      questions: questions.map((question) => {
+        const factRequest = factRequests.find((fact) => fact.questionId === question.id) ?? null;
+
+        return {
+          id: question.id,
+          operationId: question.operationId,
+          question: question.question,
+          factRequest,
+          ...(factRequest ? { key: factRequest.key } : {}),
+          ...(factRequest?.maxAgeDays !== undefined ? { maxAgeDays: factRequest.maxAgeDays } : {}),
+          outcome: question.outcome,
+          inferenceState: question.inferenceState,
+          inferenceResult: question.inferenceResult,
+          inferenceUsage: question.inferenceUsage,
+        };
+      }),
       findings: findings.map((finding) =>
         researchRunFindingSchema.parse({
           id: finding.id,
@@ -1658,9 +2147,15 @@ export function createResearchRunsRepository(db: Database | Transaction) {
   return {
     request,
     get,
+    getStatus,
+    status,
+    listItems,
+    listCommandAcknowledgements,
     lookup,
     list,
+    listCompact,
     cancel,
+    acknowledgeCancellation,
     pendingDispatch,
     pendingDiscoverySettlement,
     pendingInferenceSettlement,
@@ -1670,6 +2165,8 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     saveSource,
     finish,
     reusableSources,
+    loadAssignment,
+    loadExecutionState,
     loadWork,
     claimDiscovery,
     markDiscoveryCompleted,
@@ -1681,3 +2178,5 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     assertRunnable,
   };
 }
+
+import { captureTraceContext } from "../../telemetry/context";

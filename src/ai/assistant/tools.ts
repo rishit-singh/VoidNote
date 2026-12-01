@@ -23,9 +23,9 @@ export const assistantToolSchemas = {
     .object({
       personIds: z.array(z.uuid()).min(1).max(30),
       fieldGroups: z
-        .array(z.enum(["identity", "professional", "publicLinks"]))
+        .array(z.enum(["identity", "professional", "publicLinks", "researchFacts"]))
         .min(1)
-        .max(3),
+        .max(4),
     })
     .strict()
     .refine((value) => new Set(value.personIds).size === value.personIds.length, {
@@ -110,7 +110,7 @@ export const assistantToolDescriptions: Record<LegacyAssistantToolName, string> 
   contacts_search:
     "Find authorized contacts by literal display-name prefix. Resolve ambiguous matches.",
   contacts_get:
-    "Read up to 30 resolved contacts in one call, selecting only needed field groups: identity, professional, publicLinks. Returns current revisions.",
+    "Read up to 30 resolved contacts in one call, selecting only needed field groups: identity, professional, publicLinks, researchFacts. Returns current profile revisions; researchFacts are bounded generated findings kept separate from authored fields. Use research_get for their full evidence.",
   artifact_create:
     "Save a requested note, text file, or annotation with source provenance and a scoped receipt.",
   artifact_get:

@@ -1,4 +1,5 @@
 import type { ResearchRunPolicy } from "../../config/research-runs";
+import type { TraceCarrier } from "../../telemetry/context";
 import type { researchAgentToolSchemas } from "./agent";
 import { type ResearchAgentScope } from "./agent";
 
@@ -12,6 +13,7 @@ export type ResearchAgentRunKey = {
 };
 
 export type ResearchAgentExecution = {
+  traceContext?: TraceCarrier | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   scope: ResearchAgentScope;
   policy: ResearchRunPolicy;
@@ -36,10 +38,11 @@ export type ResearchAgentPublication =
  */
 export interface ResearchAgentServices {
   execution(scope: ResearchAgentRunKey): Promise<ResearchAgentExecution>;
+  executionState(scope: ResearchAgentRunKey): Promise<Omit<ResearchAgentExecution, "scope">>;
   beginRun(scope: ResearchAgentRunKey): Promise<boolean>;
   isCancelled(scope: ResearchAgentRunKey): Promise<boolean>;
   executeTool(
-    name: ResearchAgentToolName,
+    name: ResearchAgentToolName | "memory_recall",
     input: unknown,
     context: ResearchAgentToolContext,
   ): Promise<unknown>;
@@ -48,7 +51,7 @@ export interface ResearchAgentServices {
     input: unknown,
     operationId: string,
   ): Promise<ResearchAgentPublication>;
-  failRun(scope: ResearchAgentScope, message: string): Promise<void>;
+  failRun(scope: ResearchAgentRunKey, message: string): Promise<void>;
   admitModelRequest(
     scope: ResearchAgentScope & { requestId: string; inputTokenBound: number },
     policy: ResearchRunPolicy,

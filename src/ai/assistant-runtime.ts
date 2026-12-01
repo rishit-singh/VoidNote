@@ -1,5 +1,6 @@
 import { createAssistantRepository } from "../db/assistant";
 import { createUsageRepository } from "../db/usage";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 import { executionTrace, tracedOperations } from "../telemetry/execution";
 import { AssistantAgent as AssistantRuntime, assistantAgentName } from "./assistant";
 import { createAssistantServices } from "./assistant-services";
@@ -67,8 +68,15 @@ export class AssistantAgent extends AssistantRuntime {
           withJobDatabase(this.env, (db) => createUsageRepository(db).recordInference(receipt)),
         );
         await this.ctx.storage.delete(key);
-      } catch {
+      } catch (error) {
         deferred = true;
+        reportDiagnostic({
+          operation: "assistant.inference_usage.settlement",
+          outcome: "deferred",
+          error,
+          scope: { workspaceId: receipt.workspaceId, requestId: receipt.requestId },
+          details: { stage: "record_usage" },
+        });
       }
     }
 
@@ -112,10 +120,12 @@ export async function dispatchAssistantOutbox(
         // Export/cleanup remains recoverable even while new inference is disabled.
         await agent.retryExport({ workspaceId: item.workspaceId, turnId: item.turnId });
       }
-    } catch {
-      console.warn("assistant.dispatch.deferred", {
-        workspaceId: item.workspaceId,
-        turnId: item.turnId,
+    } catch (error) {
+      reportDiagnostic({
+        operation: "assistant.outbox.dispatch",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: item.workspaceId, turnId: item.turnId },
       });
     }
   }

@@ -7,9 +7,13 @@ import {
   assistantArtifactSchema,
   assistantHistoryInputSchema,
   assistantHistorySchema,
+  assistantMessageSchema,
   assistantOutputLeaseSchema,
+  assistantOutputMessageScopeSchema,
   assistantOutputScopeSchema,
+  assistantOutputThreadScopeSchema,
   assistantScopeSchema,
+  assistantSendReceiptSchema,
   assistantThreadSchema,
   assistantTurnSchema,
   openAssistantThreadSchema,
@@ -26,8 +30,11 @@ import { createConversationSummaryRepository } from "@/db/conversation-summaries
 import {
   assistantPolicy,
   createAssistantOutputLease,
+  createAssistantThreadOutputLease,
   notifyAssistantTurn,
 } from "@/server/assistant";
+import { captureTraceContext } from "@/telemetry/context";
+import { enrichOperation } from "@/telemetry/operations";
 
 import { authenticatedProcedure as procedure, router } from "./init";
 
@@ -52,6 +59,18 @@ export const assistantRouter = router({
     .input(assistantOutputScopeSchema)
     .output(assistantOutputLeaseSchema)
     .mutation(({ ctx, input }) => createAssistantOutputLease(ctx.principal, input)),
+  outputThreadLease: procedure
+    .input(assistantOutputThreadScopeSchema)
+    .output(assistantOutputLeaseSchema)
+    .mutation(({ ctx, input }) => createAssistantThreadOutputLease(ctx.principal, input)),
+  outputMessage: procedure
+    .input(assistantOutputMessageScopeSchema)
+    .output(assistantMessageSchema.nullable())
+    .query(({ ctx, input }) =>
+      repository((repo) =>
+        repo.outputMessage(ctx.principal, input.workspaceId, input.threadId, input.turnId),
+      ),
+    ),
   availability: procedure
     .input(assistantScopeSchema)
     .output(z.object({ enabled: z.boolean(), reason: z.string().nullable() }))
@@ -98,15 +117,16 @@ export const assistantRouter = router({
     ),
   send: procedure
     .input(sendAssistantTurnSchema)
-    .output(assistantTurnSchema)
+    .output(assistantSendReceiptSchema)
     .mutation(async ({ ctx, input }) => {
+      enrichOperation({ "voidnote.request.input": input });
       const policy = assistantPolicy();
 
       if (!policy) {
         // Exact retry remains a read of the accepted command even after a flag
         // changes. The repository rejects a new acceptance without a policy.
         return repository((repo) =>
-          repo.requestTurn(
+          repo.requestTurnReceipt(
             ctx.principal,
             input.workspaceId,
             input.threadId,
@@ -118,13 +138,14 @@ export const assistantRouter = router({
       }
 
       const turn = await repository((repo) =>
-        repo.requestTurn(
+        repo.requestTurnReceipt(
           ctx.principal,
           input.workspaceId,
           input.threadId,
           input.turnId,
           input.text,
           policy,
+          captureTraceContext(),
         ),
       );
 

@@ -70,6 +70,140 @@ const operationIdFor = (tool: string, input: unknown) =>
   `${scope.operationId}:${tool}:${JSON.stringify(input)}`;
 
 void describe("research agent tool boundaries", () => {
+  void it("returns repair feedback for oversized UTF-8 publication envelopes without publishing", async () => {
+    let publications = 0;
+    const tools = createResearchAgentTools(
+      makePorts({
+        publishReport: () => {
+          publications += 1;
+          return Promise.resolve({ published: true });
+        },
+      }),
+      scope,
+      operationIdFor,
+    );
+    const request = {
+      answer: "An unresolved claim.",
+      quality: "insufficient-evidence" as const,
+      stopReason: "limit-reached" as const,
+      gaps: ["Need independent evidence."],
+      findings: [
+        {
+          questionId,
+          outcome: "insufficient-evidence" as const,
+          statement: null,
+          classification: null,
+          explanation: "界".repeat(16_000),
+          citations: [],
+        },
+      ],
+    };
+
+    // Character count fits the receipt limit; UTF-8 bytes do not.
+    assert.ok(JSON.stringify(request).length < 45_000);
+    const result = await tools.publish_report(request);
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.code, "invalid-input");
+      assert.match(result.message, /publication byte limit/);
+      assert.match(result.message, /Shorten/);
+    }
+    assert.equal(publications, 0);
+
+    // The same assignment remains publishable after the model follows feedback.
+    const corrected = {
+      ...request,
+      findings: [{ ...request.findings[0]!, explanation: "No independent evidence was found." }],
+    };
+    assert.deepEqual(await tools.publish_report(corrected), { ok: true, published: true });
+    assert.equal(publications, 1);
+  });
+
+  void it("applies the publication bound after adding resolved question text and receipt metadata", async () => {
+    let published = false;
+    const longQuestion = "Q".repeat(2000);
+    const tools = createResearchAgentTools(
+      makePorts({
+        publishReport: () => {
+          published = true;
+          return Promise.resolve({ published: true });
+        },
+      }),
+      { ...scope, questions: [{ id: questionId, question: longQuestion }] },
+      operationIdFor,
+    );
+    const result = await tools.publish_report({
+      answer: "Evidence is unavailable.",
+      quality: "insufficient-evidence",
+      stopReason: "limit-reached",
+      gaps: [],
+      findings: [
+        {
+          questionId,
+          outcome: "insufficient-evidence",
+          statement: null,
+          classification: null,
+          explanation: "x".repeat(43_000),
+          citations: [],
+        },
+      ],
+    });
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.match(result.message, /publication byte limit/);
+    }
+    assert.equal(published, false);
+  });
+
+  void it("enforces each requested fact's freshness before storing cited findings", async () => {
+    for (const ageDays of [2, 40]) {
+      let recorded = false;
+      const savedSource = {
+        ...source,
+        retrievedAt: new Date(Date.now() - ageDays * 86_400_000).toISOString(),
+      };
+      const tools = createResearchAgentTools(
+        makePorts({
+          evidence: { source: () => Promise.resolve(savedSource) },
+          recordFindings: () => {
+            recorded = true;
+            return Promise.resolve();
+          },
+        }),
+        {
+          ...scope,
+          timeframe: { mode: "current" },
+          questions: [{ id: questionId, key: "role", question: scope.question, maxAgeDays: 30 }],
+        },
+        operationIdFor,
+      );
+      const result = await tools.record_findings({
+        findings: [
+          {
+            questionId,
+            outcome: "supported",
+            statement: "A supported claim.",
+            classification: "direct-evidence",
+            explanation: "The source states this.",
+            citations: [
+              {
+                sourceId,
+                url: savedSource.url,
+                excerpt: "Evidence.",
+                startOffset: 0,
+                endOffset: 9,
+                retrievedAt: savedSource.retrievedAt,
+              },
+            ],
+          },
+        ],
+        gaps: [],
+      });
+      assert.equal(result.ok, ageDays < 30);
+      assert.equal(recorded, ageDays < 30);
+    }
+  });
+
   void it("supports lookup followed by exact bounded reads without guessed passage handles", async () => {
     const tools = createResearchAgentTools(
       makePorts({
@@ -473,8 +607,133 @@ void describe("research agent tool boundaries", () => {
     if (!result.ok) {
       assert.equal(
         result.message,
-        "Finding citations did not validate against permitted evidence.",
+        "Finding citations rejected: excerpt-not-found. Use exact excerpts and provenance from authorized snapshots; repeated excerpts require exact offsets.",
       );
+    }
+  });
+
+  void it("passes canonical citation offsets to both publication and draft persistence", async () => {
+    const saved: Array<Parameters<ResearchAgentToolPorts["publishReport"]>[1]["findings"]> = [];
+    const tools = createResearchAgentTools(
+      makePorts({
+        evidence: { source: () => Promise.resolve({ ...source, text: "🚀 prefix Evidence." }) },
+        publishReport: (_scope, input) => {
+          saved.push(input.findings);
+          return Promise.resolve({ published: true });
+        },
+        recordFindings: (_scope, input) => {
+          saved.push(input.findings);
+          return Promise.resolve();
+        },
+      }),
+      scope,
+      operationIdFor,
+    );
+    const findings = [
+      {
+        questionId,
+        outcome: "supported",
+        statement: "A supported claim.",
+        classification: "direct-evidence",
+        explanation: "The source states this.",
+        citations: [
+          {
+            sourceId,
+            url: source.url,
+            retrievedAt,
+            excerpt: "Evidence.",
+            startOffset: 0,
+            endOffset: 9,
+          },
+        ],
+      },
+    ];
+    const published = await tools.publish_report({
+      answer: "A supported claim.",
+      quality: "answered",
+      findings,
+      gaps: [],
+      stopReason: "evidence-sufficient",
+    });
+    const recorded = await tools.record_findings({ findings, gaps: [] });
+
+    assert.equal(published.ok, true);
+    assert.equal(recorded.ok, true);
+    assert.equal(saved.length, 2);
+    for (const persisted of saved) {
+      assert.deepEqual(persisted[0]?.citations, [
+        { ...findings[0]!.citations[0], startOffset: 10, endOffset: 19 },
+      ]);
+    }
+    assert.equal(findings[0]!.citations[0]!.startOffset, 0);
+  });
+
+  void it("rejects unsafe publication citations before persistence with content-free feedback", async () => {
+    for (const scenario of [
+      {
+        text: "Evidence. Evidence.",
+        excerpt: "Evidence.",
+        url: source.url,
+        reason: "ambiguous-excerpt-offset",
+      },
+      {
+        text: "Evidence.",
+        excerpt: "Private missing quote",
+        url: source.url,
+        reason: "excerpt-not-found",
+      },
+      {
+        text: "Evidence.",
+        excerpt: "Evidence.",
+        url: "https://other.example/",
+        reason: "unknown-or-mismatched-source",
+      },
+    ]) {
+      let published = false;
+      const tools = createResearchAgentTools(
+        makePorts({
+          evidence: { source: () => Promise.resolve({ ...source, text: scenario.text }) },
+          publishReport: () => {
+            published = true;
+            return Promise.resolve({ published: true });
+          },
+        }),
+        scope,
+        operationIdFor,
+      );
+      const result = await tools.publish_report({
+        answer: "A supported claim.",
+        quality: "answered",
+        findings: [
+          {
+            questionId,
+            outcome: "supported",
+            statement: "A supported claim.",
+            classification: "direct-evidence",
+            explanation: "The source states this.",
+            citations: [
+              {
+                sourceId,
+                url: scenario.url,
+                retrievedAt,
+                excerpt: scenario.excerpt,
+                startOffset: 1,
+                endOffset: 2,
+              },
+            ],
+          },
+        ],
+        gaps: [],
+        stopReason: "evidence-sufficient",
+      });
+
+      assert.equal(result.ok, false);
+      assert.equal(published, false);
+      if (!result.ok) {
+        assert.ok(result.message.includes(scenario.reason));
+        assert.equal(result.message.includes(scenario.excerpt), false);
+        assert.equal(result.message.includes(scenario.url), false);
+      }
     }
   });
 });

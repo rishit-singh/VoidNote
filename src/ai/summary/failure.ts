@@ -1,20 +1,23 @@
-import { SummaryOutputValidationError } from "./output";
+import { summaryRejections } from "./validation-error";
 
 /** Workflows wrap NonRetryableError across the durable step boundary. Match only
  * the application's fixed rejection text, never arbitrary provider diagnostics.
  */
 export function summaryPublicationFailureMessage(error: unknown): string | undefined {
   const message = error instanceof Error ? error.message : undefined;
-  const validationMessage = new SummaryOutputValidationError().message;
+  for (const rejection of Object.values(summaryRejections)) {
+    if (
+      message === rejection ||
+      message === `NonRetryableError: ${rejection}` ||
+      message === `Step threw a NonRetryableError with message "NonRetryableError: ${rejection}"`
+    ) {
+      const reason =
+        rejection === summaryRejections.historical
+          ? "The generated Summary did not pass source-evidence validation."
+          : rejection;
 
-  if (
-    error instanceof SummaryOutputValidationError ||
-    message === validationMessage ||
-    message === `NonRetryableError: ${validationMessage}` ||
-    message ===
-      `Step threw a NonRetryableError with message "NonRetryableError: ${validationMessage}"`
-  ) {
-    return "The generated Summary did not pass source-evidence validation. No automatic model retry was issued.";
+      return `${reason} No automatic model retry was issued.`;
+    }
   }
 
   return undefined;

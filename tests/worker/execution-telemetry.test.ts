@@ -3,6 +3,7 @@ import { before, test, type TestContext } from "node:test";
 import { fileURLToPath, URL } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, Response } from "miniflare";
+import { executionTrace } from "../../src/telemetry/execution";
 
 let script: string;
 before(async () => {
@@ -113,7 +114,7 @@ void test("nested persistence uses actual parents; concurrent durable executions
     assert.equal(child.parentSpanId, root.spanId);
     assert.equal(child.traceId, root.traceId);
     assert.equal(root.parentSpanId, undefined);
-    assert.ok(root.attributes.some((a) => a.value.stringValue === "invoke_agent"));
+    assert.ok(!root.attributes.some((a) => a.value.stringValue === "invoke_agent"));
     traceIds.add(root.traceId);
   }
   assert.equal(traceIds.size, 2);
@@ -162,6 +163,17 @@ void test("source failures expose a static stage without raw upstream errors", a
   assert.equal(attributes.get("voidnote.source_error_code"), "source_tls_failed");
 });
 
+void test("database transport failures retain the driver code without query or host content", async (t) => {
+  const { mf, bodies } = start(t);
+  const response = await mf.dispatchFetch("https://app.test/connection-failure");
+  assert.equal(response.status, 503);
+  const body = bodies[0]!;
+  assert.doesNotMatch(body, /PRIVATE|credentials|parameters/);
+  const failure = spans(body).find((span) => span.name === "research.persistence.save-finding")!;
+  const attributes = new Map(failure.attributes.map(({ key, value }) => [key, value.stringValue]));
+  assert.equal(attributes.get("voidnote.error.cause_code"), "CONNECTION_CLOSED");
+});
+
 void test("HTTP source diagnostics export bounded metadata without response content", async (t) => {
   const { mf, bodies } = start(t);
   const response = await mf.dispatchFetch("https://app.test/source-http-error");
@@ -170,7 +182,7 @@ void test("HTTP source diagnostics export bounded metadata without response cont
   assert.doesNotMatch(body, /PRIVATE response/);
   const failure = spans(body).find((span) => span.name === "research.run.retrieve")!;
   const attributes = new Map(failure.attributes.map(({ key, value }) => [key, value]));
-  assert.deepEqual(attributes.get("voidnote.source_http_status"), { intValue: "403" });
+  assert.deepEqual(attributes.get("voidnote.source_http_status"), { intValue: 403 });
   assert.deepEqual(attributes.get("voidnote.source_content_type"), { stringValue: "other" });
 });
 
@@ -223,4 +235,33 @@ void test("a stalled collector is bounded and cannot cause completed work to be 
   assert.ok(Date.now() - startTime < 4_000);
   assert.equal(bodies.length, 1);
   assert.equal(spans(bodies[0]!).length, 2);
+});
+
+void test("a rejected exporter fetch cannot change the completed business result", async () => {
+  const originalFetch = globalThis.fetch;
+  let exportAttempts = 0;
+  globalThis.fetch = () => {
+    exportAttempts += 1;
+    return Promise.reject(
+      Object.assign(new TypeError("PRIVATE collector failure"), {
+        cause: Object.assign(new Error("PRIVATE nested error"), { code: "ECONNRESET" }),
+      }),
+    );
+  };
+  const result = { status: "completed", text: "PRIVATE" };
+  try {
+    const actual = await executionTrace(
+      {
+        LOGFIRE_TOKEN: "TEST-secret",
+        LOGFIRE_BASE_URL: "https://collector.test",
+      },
+      { workspaceId: "11111111-1111-4111-8111-111111111111" },
+      "research.workflow",
+      () => Promise.resolve(result),
+    );
+    assert.equal(actual, result);
+    assert.equal(exportAttempts, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

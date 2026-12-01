@@ -25,7 +25,11 @@ ASSISTANT_MODEL=
 
 RESEARCH_ENABLED=false
 RESEARCH_MODEL=
+# Enable the current agent-backed research runtime alongside RESEARCH_ENABLED.
+RESEARCH_AGENT_ENABLED=false
 RESEARCH_DISCOVERY_ENABLED=false
+# Admit research from newly published summaries after the research migration.
+RESEARCH_AUTO_ENABLED=false
 FIRECRAWL_API_KEY=
 RESEARCH_SEARCH_UNIT_BOUND=
 

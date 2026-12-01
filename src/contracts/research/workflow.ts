@@ -1,7 +1,8 @@
 import { z } from "zod";
 
+import type { ResearchRunPolicy } from "../../config/research-runs";
 import type { ResearchAgentScope } from "./agent";
-import { evidenceLookupInputSchema } from "./agent";
+import { evidenceLookupInputSchema, evidenceReadInputSchema } from "./agent";
 import { researchRunFindingSchema } from "./runs";
 
 const researchWorkflowFindingSchema = researchRunFindingSchema
@@ -14,11 +15,41 @@ export const researchWorkflowCandidateSchema = z
   .object({
     answer: z.string().trim().min(1).max(12_000),
     quality: z.enum(["answered", "partial", "conflicting", "insufficient-evidence"]),
-    findings: z.array(researchWorkflowFindingSchema).max(12),
-    gaps: z.array(z.string().trim().min(1).max(500)).max(12),
-    stopReason: z.enum(["evidence-sufficient", "insufficient-evidence", "limit-reached"]),
+    findings: z
+      .array(researchWorkflowFindingSchema)
+      .max(12)
+      .describe(
+        "Required: exactly one finding per admitted question, with its questionId and exact snapshot citations. Prose in answer does not replace findings.",
+      ),
+    gaps: z
+      .array(z.string().trim().min(1).max(500))
+      .max(12)
+      .describe("Required: unresolved evidence gaps; use an empty array only when none remain."),
+    stopReason: z
+      .enum(["evidence-sufficient", "insufficient-evidence", "limit-reached"])
+      .describe("Required: why research ended."),
   })
   .strict();
+
+const referencedFindingSchema = researchWorkflowFindingSchema.extend({
+  citations: z
+    .array(
+      z.strictObject({
+        ref: z.string().min(1).max(128),
+        excerpt: researchRunFindingSchema.shape.citations.element.shape.excerpt,
+      }),
+    )
+    .max(8),
+});
+
+export const researchReferencedCandidateSchema = researchWorkflowCandidateSchema.extend({
+  findings: z
+    .array(referencedFindingSchema)
+    .max(12)
+    .describe(
+      "Required: exactly one finding per admitted question. Cite evidence by its shown ref and exact excerpt.",
+    ),
+});
 
 export const researchWorkflowPublicationResultSchema = z.discriminatedUnion("published", [
   z.object({ published: z.literal(true) }).strict(),
@@ -34,18 +65,7 @@ export type ResearchWorkflowCandidate = z.infer<typeof researchWorkflowCandidate
 
 export const researchWorkflowReadInputSchema = z
   .object({
-    reads: z
-      .array(
-        z
-          .object({
-            sourceId: z.uuid(),
-            startOffset: z.number().int().nonnegative(),
-            limit: z.number().int().min(1).max(4000),
-          })
-          .strict(),
-      )
-      .min(1)
-      .max(6),
+    reads: z.array(evidenceReadInputSchema).min(1).max(6),
   })
   .strict();
 
@@ -79,7 +99,8 @@ export type ResearchWorkflowFindingBatchInput = z.infer<
 
 export function researchWorkflowCandidateFeedback(
   scope: Pick<ResearchAgentScope, "questions">,
-  candidate: ResearchWorkflowCandidate,
+  candidate: ResearchWorkflowCandidate | z.infer<typeof researchReferencedCandidateSchema>,
+  investigatorPromptVersion?: ResearchRunPolicy["investigatorPromptVersion"],
 ): string[] {
   const required = new Set(scope.questions.map(({ id }) => id));
 
@@ -95,6 +116,16 @@ export function researchWorkflowCandidateFeedback(
     }
 
     seen.add(finding.questionId);
+
+    if (
+      investigatorPromptVersion !== undefined &&
+      finding.outcome === "supported" &&
+      (!finding.statement?.trim() || finding.citations.length === 0)
+    ) {
+      feedback.push(
+        `Supported finding ${finding.questionId} requires a nonblank statement and at least one citation.`,
+      );
+    }
   }
 
   for (const question of scope.questions) {

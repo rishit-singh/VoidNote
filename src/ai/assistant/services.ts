@@ -10,6 +10,8 @@ import type { AssistantMemoryMutation } from "../../contracts/assistant/lineage"
 import type { AssistantProfileMutation } from "../../contracts/assistant/lineage";
 import type { ConversationSummary } from "../../contracts/conversation-summaries";
 import type { Principal } from "../../contracts/workspace";
+import type { TraceCarrier } from "../../telemetry/context";
+import type { ResearchCommandAcknowledgement } from "./history";
 import type { AssistantToolName } from "./tools";
 
 export type AssistantTurnInput = { workspaceId: string; turnId: string };
@@ -20,6 +22,7 @@ export type AssistantExecution = {
   turn: AssistantTurn;
   text: string;
   policy: AssistantPolicy;
+  traceContext?: TraceCarrier | null;
 };
 
 export type AssistantCompletion = {
@@ -53,6 +56,14 @@ export type AssistantToolOutput = {
  */
 export interface AssistantServices {
   execution(workspaceId: string, turnId: string): Promise<AssistantExecution>;
+  outputThread(
+    principal: Principal,
+    workspaceId: string,
+    threadId: string,
+  ): Promise<{
+    threadId: string;
+    turn: Pick<AssistantTurn, "id" | "threadId" | "status"> | null;
+  } | null>;
   beginTurn(workspaceId: string, turnId: string): Promise<boolean>;
   completeTurn(
     workspaceId: string,
@@ -75,6 +86,12 @@ export interface AssistantServices {
    * dependencies are stale, invalidated, expired or no longer accessible.
    */
   history(workspaceId: string, threadId: string, limit: number): Promise<AssistantMessage[]>;
+  researchCommandAcknowledgements(
+    principal: Principal,
+    workspaceId: string,
+    threadId: string,
+    operationIds: string[],
+  ): Promise<ResearchCommandAcknowledgement[]>;
   /** Fresh authorized derived context. Revalidate the saved message dependencies;
    * this is not a current profile read, a new saved message, or a memory write.
    */

@@ -1,22 +1,31 @@
 "use client";
 
-import { MutationObserver, type QueryFilters } from "@tanstack/react-query";
+import { type InfiniteData, MutationObserver, type QueryFilters } from "@tanstack/react-query";
 
 import { queryPolicy } from "@/config/query";
 import {
+  type AssistantHistory,
+  assistantHistorySchema,
+  assistantMessageSchema,
   assistantOutputLeaseSchema,
   type AssistantOutputScope,
+  type AssistantOutputThreadScope,
+  type AssistantSendReceipt,
+  assistantSendReceiptSchema,
   type AssistantThread,
   type AssistantTurn,
+  assistantTurnSchema,
 } from "@/contracts/assistant";
 import { ApiError, asApiError, rpcCall } from "@/lib/api-error";
 import { getQueryRuntime, notifyQueryChange, type QueryRuntime } from "@/lib/query-runtime";
+import { isAssistantOutputConnected } from "@/queries/assistant-output";
 import {
   type AssistantCancellation,
   type AssistantRecoveryScope,
   pendingAssistant,
   type PendingAssistantTurn,
 } from "@/stores/pending-assistant";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 const ACTIVE_INTERVAL_MS = 1_500;
 const CONVERSATION_SUMMARY_INTERVAL_MS = 30_000;
@@ -48,35 +57,220 @@ export async function requestAssistantOutputLease(
   }
 }
 
+export async function requestAssistantThreadOutputLease(
+  scope: AssistantOutputThreadScope,
+  runtime = getQueryRuntime(),
+) {
+  if (runtime !== getQueryRuntime() || runtime.identity?.workspaceId !== scope.workspaceId) {
+    throw new Error("The Assistant output session changed.");
+  }
+
+  const mutation = new MutationObserver(
+    runtime.queryClient,
+    runtime.trpc.assistant.outputThreadLease.mutationOptions({ retry: false, gcTime: 0 }),
+  );
+  try {
+    const lease = await rpcCall(() => mutation.mutate(scope));
+    if (runtime !== getQueryRuntime()) {
+      throw new Error("The Assistant output session changed.");
+    }
+
+    return assistantOutputLeaseSchema.parse(lease);
+  } finally {
+    mutation.reset();
+  }
+}
+
 /** Socket terminal hints refresh SQL-backed records; they never publish text. */
 export async function refreshAssistantOutput(
-  scope: AssistantOutputScope & { noteId: string },
+  scope: AssistantOutputScope & {
+    noteId: string;
+    status: "succeeded" | "failed" | "cancelled" | "interrupted";
+  },
   runtime = getQueryRuntime(),
 ) {
   if (runtime !== getQueryRuntime() || runtime.identity?.workspaceId !== scope.workspaceId) {
     return;
   }
 
-  const filters: QueryFilters[] = [
-    runtime.trpc.assistant.history.queryFilter({
-      workspaceId: scope.workspaceId,
-      threadId: scope.threadId,
-    }),
-    runtime.trpc.assistant.history.infiniteQueryFilter({
-      workspaceId: scope.workspaceId,
-      threadId: scope.threadId,
-    }),
-    runtime.trpc.assistant.artifacts.queryFilter({
-      workspaceId: scope.workspaceId,
-      noteId: scope.noteId,
-    }),
-  ];
-  await Promise.all(filters.map((filter) => runtime.queryClient.cancelQueries(filter)));
+  const input = {
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    turnId: scope.turnId,
+  };
+  const historyFilter = runtime.trpc.assistant.history.infiniteQueryFilter({
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+  });
+  await runtime.queryClient.cancelQueries(historyFilter);
   if (runtime !== getQueryRuntime()) {
     return;
   }
 
-  await Promise.all(filters.map((filter) => runtime.queryClient.invalidateQueries(filter)));
+  const message = assistantMessageSchema
+    .nullable()
+    .parse(await rpcCall(() => runtime.client.assistant.outputMessage.query(input)));
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+
+  if (
+    message &&
+    (message.threadId !== scope.threadId ||
+      message.turnId !== scope.turnId ||
+      message.role !== "assistant")
+  ) {
+    throw new Error("Assistant output message does not match the requested turn.");
+  }
+
+  if (!message && scope.status === "succeeded") {
+    // A missing SQL publication is gap recovery, never a successful saved answer.
+    await runtime.queryClient.cancelQueries(historyFilter);
+    if (runtime === getQueryRuntime()) {
+      await runtime.queryClient.invalidateQueries(historyFilter);
+    }
+
+    throw new Error("Assistant output publication is not available yet.");
+  }
+
+  // A terminal hint carries no saved error or revision metadata. Failed runs may
+  // have no assistant message at all, so read the current SQL turn projection.
+  const failureHistory =
+    scope.status === "failed" || scope.status === "interrupted"
+      ? assistantHistorySchema.parse(
+          await rpcCall(() =>
+            runtime.client.assistant.history.query({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              limit: 30,
+            }),
+          ),
+        )
+      : null;
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+
+  if (failureHistory && failureHistory.thread.id !== scope.threadId) {
+    throw new Error("Assistant failure history does not match the requested thread.");
+  }
+
+  // A focus/page read may have started while the targeted request was in flight.
+  await runtime.queryClient.cancelQueries(historyFilter);
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+
+  runtime.queryClient.setQueriesData<InfiniteData<AssistantHistory>>(historyFilter, (current) => {
+    if (!current) {
+      return current;
+    }
+
+    const existingPage = message
+      ? current.pages.findIndex((page) => page.messages.some((entry) => entry.id === message.id))
+      : -1;
+    const userPage = message
+      ? current.pages.findIndex((page) =>
+          page.messages.some(
+            (entry) =>
+              entry.threadId === scope.threadId &&
+              entry.turnId === scope.turnId &&
+              entry.role === "user",
+          ),
+        )
+      : -1;
+    if (message && existingPage < 0 && userPage < 0) {
+      return current;
+    }
+
+    return {
+      ...current,
+      pages: current.pages.map((page, index) => {
+        if (page.thread.id !== scope.threadId) {
+          return page;
+        }
+
+        let inserted = false;
+        const messages = !message
+          ? page.messages
+          : page.messages.flatMap((entry) => {
+              if (entry.id === message.id) {
+                if (index === existingPage && !inserted) {
+                  inserted = true;
+
+                  return [message];
+                }
+
+                return [];
+              }
+
+              if (
+                existingPage < 0 &&
+                index === userPage &&
+                !inserted &&
+                entry.threadId === scope.threadId &&
+                entry.turnId === scope.turnId &&
+                entry.role === "user"
+              ) {
+                inserted = true;
+
+                return [entry, message];
+              }
+
+              return [entry];
+            });
+        let latestTurn = page.latestTurn;
+        if (
+          failureHistory &&
+          (latestTurn?.id === scope.turnId || (!latestTurn && page.activeTurn?.id === scope.turnId))
+        ) {
+          latestTurn = failureHistory.latestTurn ?? failureHistory.activeTurn;
+        } else if (latestTurn?.id === scope.turnId) {
+          latestTurn = { ...latestTurn, status: scope.status };
+        }
+
+        return {
+          ...page,
+          messages,
+          activeTurn:
+            page.activeTurn?.id === scope.turnId
+              ? (failureHistory?.activeTurn ?? null)
+              : page.activeTurn,
+          ...(latestTurn === undefined ? {} : { latestTurn }),
+        };
+      }),
+    };
+  });
+  // A missing owning user leaves the message's acceptance position unknown.
+  // Recover that scoped projection instead of inventing order from clocks/UUIDs.
+  await runtime.queryClient.invalidateQueries({
+    ...historyFilter,
+    predicate: (query) => {
+      const data = query.state.data as InfiniteData<AssistantHistory> | undefined;
+
+      return (
+        !data?.pages.length ||
+        (!!message &&
+          !data.pages.some((page) => page.messages.some((entry) => entry.id === message.id)))
+      );
+    },
+  });
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+
+  if (
+    message?.tools.some((tool) => tool.name === "artifact_create" && tool.status === "succeeded")
+  ) {
+    const artifactFilter = runtime.trpc.assistant.artifacts.queryFilter({
+      workspaceId: scope.workspaceId,
+      noteId: scope.noteId,
+    });
+    await runtime.queryClient.cancelQueries(artifactFilter);
+    if (runtime === getQueryRuntime()) {
+      await runtime.queryClient.invalidateQueries(artifactFilter);
+    }
+  }
 }
 
 export function assistantAvailabilityQueryOptions(workspaceId: string) {
@@ -122,7 +316,10 @@ export function assistantHistoryQueryOptions(workspaceId: string, threadId: stri
       trpc: { abortOnUnmount: true },
       getNextPageParam: (page) => page.nextCursor ?? undefined,
       refetchInterval: (query) =>
-        isAssistantTurnActive(query.state.data?.pages[0]?.activeTurn) ? ACTIVE_INTERVAL_MS : false,
+        isAssistantTurnActive(query.state.data?.pages[0]?.activeTurn) &&
+        !isAssistantOutputConnected(runtime, { workspaceId, threadId })
+          ? ACTIVE_INTERVAL_MS
+          : false,
     },
   );
   const queryFn = options.queryFn;
@@ -177,7 +374,14 @@ export function assistantHistoryQueryOptions(workspaceId: string, threadId: stri
                 await runtime.queryClient.invalidateQueries(filter);
               }
             }),
-          ).catch(() => {});
+          ).catch((error: unknown) => {
+            reportDiagnostic({
+              operation: "assistant.history-projections",
+              outcome: "failed",
+              error,
+              scope: { workspaceId, operationId: threadId },
+            });
+          });
         }
       }
 
@@ -216,7 +420,7 @@ type OpenInput = { workspaceId: string; threadId: string; noteId: string | null 
 type Dependencies = {
   getRuntime: () => QueryRuntime;
   open: (runtime: QueryRuntime, input: OpenInput) => Promise<AssistantThread>;
-  send: (runtime: QueryRuntime, input: SendInput) => Promise<AssistantTurn>;
+  send: (runtime: QueryRuntime, input: SendInput) => Promise<AssistantSendReceipt>;
   cancel: (
     runtime: QueryRuntime,
     input: { workspaceId: string; turnId: string },
@@ -225,6 +429,7 @@ type Dependencies = {
     runtime: QueryRuntime,
     scope: AssistantRecoveryScope,
     threadId: string,
+    detailUpdated?: boolean,
   ) => void | Promise<void>;
 };
 
@@ -263,11 +468,17 @@ const defaults: Dependencies = {
       mutation.reset();
     }
   },
-  notify: (runtime, scope, threadId) =>
+  notify: (runtime, scope, threadId, detailUpdated = false) =>
     notifyQueryChange(
       "assistant",
-      { workspaceId: scope.workspaceId, noteId: scope.noteId, id: threadId },
+      {
+        workspaceId: scope.workspaceId,
+        noteId: scope.noteId,
+        id: threadId,
+        ...(detailUpdated ? { kind: "turn-accepted" as const } : {}),
+      },
       runtime,
+      detailUpdated,
     ),
 };
 
@@ -282,6 +493,115 @@ function requireOwner(runtime: QueryRuntime, scope: AssistantRecoveryScope) {
 
 function currentOwner(runtime: QueryRuntime, dependencies: Dependencies) {
   return dependencies.getRuntime() === runtime;
+}
+
+function verifiedThread(runtime: QueryRuntime, command: PendingAssistantTurn) {
+  const threads = runtime.queryClient.getQueryData(
+    runtime.trpc.assistant.threads.queryKey({
+      workspaceId: command.workspaceId,
+      noteId: command.noteId,
+    }),
+  );
+  const matches = (thread: AssistantThread) =>
+    thread.id === command.threadId && thread.noteId === command.noteId;
+  const listed = threads?.find(matches);
+  if (listed) {
+    return listed;
+  }
+
+  for (const [, history] of runtime.queryClient.getQueriesData<InfiniteData<AssistantHistory>>(
+    runtime.trpc.assistant.history.infiniteQueryFilter({
+      workspaceId: command.workspaceId,
+      threadId: command.threadId,
+    }),
+  )) {
+    const thread = history?.pages[0]?.thread;
+    if (thread && matches(thread)) {
+      return thread;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Append only after the SQL predecessor, with the pre-send projection still
+ * current. A replay or missing predecessor needs scoped placement recovery.
+ */
+function mergeSendReceipt(
+  current: InfiniteData<AssistantHistory>,
+  receipt: AssistantSendReceipt,
+  previousLatestId: string | null | undefined,
+) {
+  const first = current.pages[0];
+  if (!first || first.thread.id !== receipt.threadId) {
+    return current;
+  }
+
+  const existingPage = current.pages.findIndex((page) =>
+    page.messages.some((message) => message.id === receipt.userMessage.id),
+  );
+  const latest = first.latestTurn ?? first.activeTurn;
+  const append =
+    existingPage < 0 &&
+    !receipt.replayed &&
+    (first.messages.at(-1)?.id ?? null) === receipt.previousMessageId &&
+    (receipt.previousMessageId !== null || receipt.acceptanceSequence === 1) &&
+    ((receipt.acceptanceSequence === 1 && !first.messages.length && !latest) ||
+      (previousLatestId !== undefined && (latest?.id ?? null) === previousLatestId)) &&
+    !isAssistantTurnActive(first.activeTurn);
+  const turn = assistantTurnSchema.parse(receipt);
+
+  return {
+    ...current,
+    pages: current.pages.map((page, index) => {
+      if (page.thread.id !== receipt.threadId) {
+        return page;
+      }
+
+      let inserted = false;
+      const messages = page.messages.flatMap((message) => {
+        if (message.id !== receipt.userMessage.id) {
+          return [message];
+        }
+
+        if (index === existingPage && !inserted) {
+          inserted = true;
+
+          return [receipt.userMessage];
+        }
+
+        return [];
+      });
+      if (index === 0 && append) {
+        messages.push(receipt.userMessage);
+      }
+
+      const currentTurn = page.latestTurn ?? page.activeTurn;
+      // Never regress running to queued, nor any terminal projection to active.
+      const advanceSame =
+        currentTurn?.id === turn.id &&
+        isAssistantTurnActive(currentTurn) &&
+        (currentTurn.status === "queued" || turn.status !== "queued");
+      const advance = append || advanceSame;
+
+      return {
+        ...page,
+        messages,
+        ...(advance
+          ? {
+              latestTurn: turn,
+              activeTurn:
+                page.activeTurn && page.activeTurn.id !== turn.id && !append
+                  ? page.activeTurn
+                  : isAssistantTurnActive(turn)
+                    ? turn
+                    : null,
+            }
+          : {}),
+      };
+    }),
+  };
 }
 
 /** Replay only a persisted, identical intent. Ordinary query retries never send a turn. */
@@ -326,51 +646,162 @@ async function sendOnce(
   const recovery = pendingAssistant(command);
   let accepted = false;
   try {
-    const thread = await dependencies.open(runtime, {
-      workspaceId: command.workspaceId,
-      threadId: command.threadId,
-      noteId: command.noteId,
-    });
-    if (!currentOwner(runtime, dependencies)) {
-      throw new Error("This message belongs to a previous workspace session.");
+    let thread = verifiedThread(runtime, command);
+    if (!thread) {
+      thread = await dependencies.open(runtime, {
+        workspaceId: command.workspaceId,
+        threadId: command.threadId,
+        noteId: command.noteId,
+      });
+      if (!currentOwner(runtime, dependencies)) {
+        throw new Error("This message belongs to a previous workspace session.");
+      }
+
+      if (thread.id !== command.threadId || thread.noteId !== command.noteId) {
+        throw new Error("Assistant thread does not match the requested scope.");
+      }
+
+      await runtime.queryClient.cancelQueries(
+        runtime.trpc.assistant.threads.queryFilter({
+          workspaceId: command.workspaceId,
+          noteId: command.noteId,
+        }),
+      );
+      if (!currentOwner(runtime, dependencies)) {
+        throw new Error("This message belongs to a previous workspace session.");
+      }
+
+      const opened = thread;
+      runtime.queryClient.setQueryData(
+        runtime.trpc.assistant.threads.queryKey({
+          workspaceId: command.workspaceId,
+          noteId: command.noteId,
+        }),
+        (threads: AssistantThread[] | undefined) => [
+          opened,
+          ...(threads ?? []).filter((item) => item.id !== opened.id),
+        ],
+      );
     }
 
-    await runtime.queryClient.cancelQueries(
-      runtime.trpc.assistant.threads.queryFilter({
-        workspaceId: command.workspaceId,
-        noteId: command.noteId,
-      }),
-    );
-    if (!currentOwner(runtime, dependencies)) {
-      throw new Error("This message belongs to a previous workspace session.");
-    }
-
-    runtime.queryClient.setQueryData(
-      runtime.trpc.assistant.threads.queryKey({
-        workspaceId: command.workspaceId,
-        noteId: command.noteId,
-      }),
-      (threads: AssistantThread[] | undefined) => [
-        thread,
-        ...(threads ?? []).filter((item) => item.id !== thread.id),
-      ],
-    );
-    const turn = await dependencies.send(runtime, {
+    const historyFilter = runtime.trpc.assistant.history.infiniteQueryFilter({
       workspaceId: command.workspaceId,
       threadId: command.threadId,
-      turnId: command.turnId,
-      text: command.text,
     });
+    const previousLatest = new Map(
+      runtime.queryClient
+        .getQueryCache()
+        .findAll(historyFilter)
+        .map((query) => {
+          const history = query.state.data as InfiniteData<AssistantHistory> | undefined;
+          const page = history?.pages[0];
+
+          return [
+            query.queryHash,
+            page ? (page.latestTurn?.id ?? page.activeTurn?.id ?? null) : undefined,
+          ];
+        }),
+    );
+    const receipt = assistantSendReceiptSchema.parse(
+      await dependencies.send(runtime, {
+        workspaceId: command.workspaceId,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        text: command.text,
+      }),
+    );
+    if (
+      receipt.id !== command.turnId ||
+      receipt.threadId !== command.threadId ||
+      receipt.userMessage.threadId !== command.threadId ||
+      receipt.userMessage.turnId !== command.turnId ||
+      receipt.userMessage.text !== command.text
+    ) {
+      throw new Error("Assistant acceptance does not match the pending message.");
+    }
+
     accepted = true;
+    const turn = assistantTurnSchema.parse(receipt);
     if (!currentOwner(runtime, dependencies)) {
       return turn;
     }
 
+    // Cancel stale reads, but never wait for a replacement network read to ack.
+    await runtime.queryClient.cancelQueries(historyFilter);
+    if (!currentOwner(runtime, dependencies)) {
+      return turn;
+    }
+
+    const historyKey = runtime.trpc.assistant.history.infiniteQueryKey({
+      workspaceId: command.workspaceId,
+      threadId: command.threadId,
+      limit: 30,
+    });
+    if (
+      receipt.acceptanceSequence === 1 &&
+      !receipt.replayed &&
+      !runtime.queryClient.getQueryData(historyKey) &&
+      !runtime.queryClient
+        .getQueriesData<InfiniteData<AssistantHistory>>(historyFilter)
+        .some(([, history]) =>
+          history?.pages.some(
+            (page) => page.messages.length > 0 || page.latestTurn || page.activeTurn,
+          ),
+        )
+    ) {
+      runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(historyKey, {
+        pages: [
+          {
+            thread,
+            messages: [receipt.userMessage],
+            activeTurn: isAssistantTurnActive(turn) ? turn : null,
+            latestTurn: turn,
+            nextCursor: null,
+          },
+        ],
+        pageParams: [undefined],
+      });
+    }
+
+    for (const query of runtime.queryClient.getQueryCache().findAll(historyFilter)) {
+      runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(query.queryKey, (current) =>
+        current ? mergeSendReceipt(current, receipt, previousLatest.get(query.queryHash)) : current,
+      );
+    }
+
     await recovery.acknowledge(command);
     if (currentOwner(runtime, dependencies)) {
-      // A receipt may describe an earlier state; refresh persisted history instead of
-      // overwriting it with the receipt or manufacturing an assistant message.
-      void Promise.resolve(dependencies.notify(runtime, command, command.threadId)).catch(() => {});
+      void runtime.queryClient
+        .invalidateQueries({
+          ...historyFilter,
+          predicate: (query) => {
+            const data = query.state.data as InfiniteData<AssistantHistory> | undefined;
+
+            const messages = data?.pages.flatMap((page) => page.messages) ?? [];
+
+            return (
+              !messages.some((message) => message.id === receipt.userMessage.id) ||
+              (receipt.replayed &&
+                receipt.status === "succeeded" &&
+                !messages.some(
+                  (message) => message.turnId === receipt.id && message.role === "assistant",
+                ))
+            );
+          },
+        })
+        .catch((error: unknown) => {
+          reportDiagnostic({
+            operation: "assistant.send-history-gap",
+            outcome: "failed",
+            error,
+            scope: { workspaceId: command.workspaceId, operationId: command.turnId },
+          });
+        });
+      void Promise.resolve()
+        .then(() => dependencies.notify(runtime, command, command.threadId, true))
+        .catch(() => {
+          // notifyQueryChange owns reporting its projection failures.
+        });
     }
 
     return turn;

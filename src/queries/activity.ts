@@ -10,7 +10,8 @@ export {
 
 export const ACTIVITY_PAGE_SIZE = 20;
 export const ACTIVITY_POLL_INTERVAL_MS = 20_000;
-export const ACTIVITY_HEALTHY_POLL_INTERVAL_MS = 60_000;
+// Recover a missed wake without competing with every healthy socket notification.
+export const ACTIVITY_HEALTHY_POLL_INTERVAL_MS = 5 * 60_000;
 
 export function activityPageQueryOptions(workspaceId: string, before?: string) {
   return getQueryRuntime().trpc.activity.list.queryOptions(
@@ -21,8 +22,9 @@ export function activityPageQueryOptions(workspaceId: string, before?: string) {
     },
     {
       enabled: !!workspaceId,
-      staleTime: queryPolicy.staleTimeMs,
-      refetchInterval: 45_000,
+      staleTime: before ? Infinity : queryPolicy.staleTimeMs,
+      refetchInterval: false,
+      ...(before ? { refetchOnWindowFocus: false, refetchOnReconnect: false } : {}),
       trpc: { abortOnUnmount: true },
     },
   );

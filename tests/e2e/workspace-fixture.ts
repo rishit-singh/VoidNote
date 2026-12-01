@@ -319,7 +319,10 @@ export class WorkspaceFixture {
       return;
     }
     this.requests.push(`${method} ${path}${url.search}`);
-    if (method === "GET" && path === "/api/researchRuns.list") {
+    if (
+      method === "GET" &&
+      (path === "/api/researchRuns.list" || path === "/api/researchRuns.listItems")
+    ) {
       const input = researchRunListInputSchema
         .extend({ workspaceId: z.uuid() })
         .parse(JSON.parse(url.searchParams.get("input") ?? "null"));
@@ -358,6 +361,19 @@ export class WorkspaceFixture {
     }
     if (method === "POST" && path === "/api/activity.subscribe") {
       const input = activityScopeSchema.parse(request.postDataJSON());
+      if (!this.session) {
+        // A request issued before sign-out may reach the transport after the session ends.
+        return route.fulfill({
+          status: 401,
+          json: {
+            error: {
+              message: "Signed out.",
+              code: -32001,
+              data: { code: "UNAUTHORIZED", httpStatus: 401, path: "activity.subscribe" },
+            },
+          },
+        });
+      }
       if (input.workspaceId !== this.session?.workspace.id) return block();
       await route.fulfill({
         status: 503,
@@ -451,16 +467,42 @@ export class WorkspaceFixture {
       });
       return;
     }
-    if (method === "GET" && ["/api/research.availability", "/api/research.list"].includes(path)) {
+    if (
+      method === "GET" &&
+      (path === "/api/researchRuns.availability" || path === "/api/research.availability")
+    ) {
+      const input = z
+        .object({ workspaceId: z.uuid() })
+        .strict()
+        .parse(JSON.parse(url.searchParams.get("input") ?? "null"));
+      if (input.workspaceId !== this.session?.workspace.id) return block();
+      await route.fulfill({
+        json: {
+          result: { data: { enabled: false, reason: "Research is disabled in this fixture." } },
+        },
+      });
+      return;
+    }
+    if (method === "GET" && path === "/api/research.contactHistory") {
+      const input = z
+        .object({ workspaceId: z.uuid(), personId: z.uuid() })
+        .strict()
+        .parse(JSON.parse(url.searchParams.get("input") ?? "null"));
+      if (
+        input.workspaceId !== this.session?.workspace.id ||
+        this.people.get(input.personId)?.workspaceId !== input.workspaceId
+      )
+        return block();
+      await route.fulfill({ json: { result: { data: [] } } });
+      return;
+    }
+    if (method === "GET" && path === "/api/research.list") {
       const input = z
         .object({ workspaceId: z.uuid(), personId: z.uuid().optional() })
         .strict()
         .parse(JSON.parse(url.searchParams.get("input") ?? "null"));
       if (input.workspaceId !== this.session?.workspace.id) return block();
-      const data = path.endsWith(".list")
-        ? []
-        : { enabled: false, reason: "Research is disabled in this fixture." };
-      await route.fulfill({ json: { result: { data } } });
+      await route.fulfill({ json: { result: { data: [] } } });
       return;
     }
     if (path === "/api/session" && method === "GET") {

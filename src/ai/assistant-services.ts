@@ -1,6 +1,6 @@
 import { assistantPolicySchema, readAssistantPolicy } from "../config/assistant";
 import { readResearchPolicy } from "../config/research";
-import { pinResearchRunPolicy } from "../config/research-runs";
+import { readResearchRunPolicy } from "../config/research-runs";
 import type { AssistantSource } from "../contracts/assistant";
 import { WorkspaceError } from "../contracts/workspace";
 import {
@@ -16,8 +16,10 @@ import {
   createResearchRunsRepository,
 } from "../db/research";
 import { createUsageRepository } from "../db/usage";
+import { reportDiagnostic } from "../telemetry/diagnostics";
 import { executionTrace } from "../telemetry/execution";
 import type { AssistantExecution, AssistantServices } from "./assistant";
+import type { ResearchCommandAcknowledgement } from "./assistant/history";
 import {
   assistantToolNamesForVersion,
   assistantToolSchemas,
@@ -64,6 +66,8 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
   return {
     execution,
+    outputThread: (principal, workspaceId, threadId) =>
+      repository((repo) => repo.outputThread(principal, workspaceId, threadId)),
     beginTurn: (workspaceId, turnId) => repository((repo) => repo.beginTurn(workspaceId, turnId)),
     completeTurn: (workspaceId, turnId, completion) =>
       repository((repo) => repo.completeTurn(workspaceId, turnId, completion)),
@@ -92,6 +96,17 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
     },
     history: (workspaceId, threadId, limit) =>
       repository((repo) => repo.contextHistory(workspaceId, threadId, limit)),
+    researchCommandAcknowledgements: (principal, workspaceId, threadId, operationIds) =>
+      withJobDatabase(
+        env,
+        (db) =>
+          createResearchRunsRepository(db).listCommandAcknowledgements(
+            principal,
+            workspaceId,
+            threadId,
+            operationIds,
+          ) as Promise<ResearchCommandAcknowledgement[]>,
+      ),
     contextSummary: (workspaceId, threadId) =>
       withJobDatabase(env, (db) =>
         createConversationSummaryRepository(db).contextSummary(workspaceId, threadId),
@@ -335,6 +350,29 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
               : assistantToolSchemasV6.research_get.parse(value);
 
           if (input.runId) {
+            if (input.section === "status") {
+              const run = await withJobDatabase(env, (db) =>
+                createResearchRunsRepository(db).getStatus(
+                  current.principal,
+                  context.workspaceId,
+                  input.runId,
+                ),
+              );
+
+              return {
+                summary: `Research is ${run.status}; stage: ${run.stage}.`,
+                data: {
+                  id: run.id,
+                  question: run.question,
+                  status: run.status,
+                  stage: run.stage,
+                  gaps: run.gaps,
+                  error: run.error,
+                },
+                sources: [],
+              };
+            }
+
             const run = await withJobDatabase(env, (db) =>
               createResearchRunsRepository(db).get(
                 current.principal,
@@ -355,51 +393,34 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
                 ? input.offset + findings.length
                 : null;
 
-            const data =
-              input.section === "status"
-                ? {
-                    id: run.id,
-                    question: run.question,
-                    status: run.status,
-                    stage: run.stage,
-                    gaps: run.gaps,
-                    error: run.error,
-                  }
-                : {
-                    id: run.id,
-                    question: run.question,
-                    status: run.status,
-                    stage: run.stage,
-                    ...(input.section === "report" ? { answer: run.report?.answer ?? null } : {}),
-                    findings,
-                    gaps: run.report?.gaps ?? run.gaps,
-                    error: run.error,
-                    coverage:
-                      nextOffset !== null
-                        ? "partial-page"
-                        : input.offset
-                          ? "final-page"
-                          : "complete",
-                    nextOffset,
-                  };
+            const data = {
+              id: run.id,
+              question: run.question,
+              status: run.status,
+              stage: run.stage,
+              ...(input.section === "report" ? { answer: run.report?.answer ?? null } : {}),
+              findings,
+              gaps: run.report?.gaps ?? run.gaps,
+              error: run.error,
+              coverage:
+                nextOffset !== null ? "partial-page" : input.offset ? "final-page" : "complete",
+              nextOffset,
+            };
 
             return {
               summary: `Research is ${run.status}; stage: ${run.stage}.`,
               data,
-              sources:
-                input.section === "status"
-                  ? []
-                  : uniqueResearchSources(
-                      findings.flatMap((finding) =>
-                        finding.citations.map((citation) => ({
-                          kind: "url" as const,
-                          id: citation.sourceId,
-                          url: citation.url,
-                          researchRunId: run.id,
-                          label: finding.question.slice(0, 300),
-                        })),
-                      ),
-                    ),
+              sources: uniqueResearchSources(
+                findings.flatMap((finding) =>
+                  finding.citations.map((citation) => ({
+                    kind: "url" as const,
+                    id: citation.sourceId,
+                    url: citation.url,
+                    researchRunId: run.id,
+                    label: finding.question.slice(0, 300),
+                  })),
+                ),
+              ),
             };
           }
 
@@ -461,6 +482,36 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
             ),
           );
 
+          if (run.status === "cancelled") {
+            try {
+              const { waitUntil } = await import("cloudflare:workers");
+
+              waitUntil(
+                dispatchResearchRun(
+                  env,
+                  { workspaceId: context.workspaceId, runId: run.id },
+                  true,
+                ).catch((error: unknown) => {
+                  reportDiagnostic({
+                    operation: "assistant.research_run.cancel",
+                    outcome: "deferred",
+                    error,
+                    scope: { workspaceId: context.workspaceId, runId: run.id },
+                    details: { stage: "runtime_cleanup" },
+                  });
+                }),
+              );
+            } catch (error) {
+              reportDiagnostic({
+                operation: "assistant.research_run.cancel",
+                outcome: "deferred",
+                error,
+                scope: { workspaceId: context.workspaceId, runId: run.id },
+                details: { stage: "schedule_cleanup" },
+              });
+            }
+          }
+
           return {
             summary: `Research is ${run.status}.`,
             data: { id: run.id, status: run.status, stage: run.stage },
@@ -472,7 +523,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
           const input = assistantToolSchemasV6.work_list.parse(value);
 
           const runs = await withJobDatabase(env, (db) =>
-            createResearchRunsRepository(db).list(current.principal, context.workspaceId, {
+            createResearchRunsRepository(db).listCompact(current.principal, context.workspaceId, {
               ...input,
               threadId: current.thread.id,
             }),
@@ -633,7 +684,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
           const result = await readers.getContacts(input.personIds, input.fieldGroups);
 
           return {
-            summary: `Read ${result.length} current saved contacts.`,
+            summary: `Read ${result.length} current saved contacts.${input.fieldGroups.includes("researchFacts") ? " Research findings are separate generated evidence; check their identity revisions and use research_get for full citations." : ""}`,
             data: result,
             sources: result.map((person) => ({
               kind: "person",
@@ -939,8 +990,6 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
           if (usesV6AssistantTools) {
             const input = assistantToolSchemasV6.research_dispatch.parse(value);
 
-            const configured = readResearchPolicy(env);
-
             const run = await withJobDatabase(env, (db) =>
               createResearchRunsRepository(db).request(
                 current.principal,
@@ -948,24 +997,33 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
                   ...input,
                   workspaceId: context.workspaceId,
                   commandId: context.operationId,
-                  noteId: input.noteId === undefined ? current.thread.noteId : input.noteId,
+                  // Nullable model arguments mean no explicit destination, not
+                  // permission to discard the originating note's lineage.
+                  noteId: input.noteId ?? current.thread.noteId,
                 },
-                configured && env.RESEARCH_RUN_WORKFLOW
-                  ? pinResearchRunPolicy(
-                      configured,
-                      env.RESEARCH_AGENT_ENABLED === "true"
-                        ? "research-workflow-v3"
-                        : "workflow-v1",
-                    )
-                  : null,
+                readResearchRunPolicy(env),
                 context.turnId,
               ),
             );
 
             if (run.status === "queued") {
-              await Promise.allSettled([
+              const [result] = await Promise.allSettled([
                 dispatchResearchRun(env, { workspaceId: context.workspaceId, runId: run.id }),
               ]);
+
+              if (result.status === "rejected") {
+                reportDiagnostic({
+                  operation: "assistant.research_run.dispatch",
+                  outcome: "deferred",
+                  error: result.reason,
+                  scope: {
+                    workspaceId: context.workspaceId,
+                    runId: run.id,
+                    operationId: context.operationId,
+                    turnId: context.turnId,
+                  },
+                });
+              }
             }
 
             return {
@@ -997,18 +1055,34 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
           // Acceptance is already durable. Failed acceleration is reconciled by
           // the scheduled dispatcher, never represented as failed acceptance.
-          await Promise.allSettled(
-            batch.items
-              .filter((item) => item.status === "queued")
-              .map((item) =>
-                dispatchResearchItem(env, {
-                  workspaceId: context.workspaceId,
-                  batchId: batch.id,
-                  personId: item.personId,
-                  generation: item.generation,
-                }),
-              ),
+          const queuedItems = batch.items.filter((item) => item.status === "queued");
+
+          const dispatches = await Promise.allSettled(
+            queuedItems.map((item) =>
+              dispatchResearchItem(env, {
+                workspaceId: context.workspaceId,
+                batchId: batch.id,
+                personId: item.personId,
+                generation: item.generation,
+              }),
+            ),
           );
+
+          dispatches.forEach((result) => {
+            if (result.status === "rejected") {
+              reportDiagnostic({
+                operation: "assistant.contact_research.dispatch",
+                outcome: "deferred",
+                error: result.reason,
+                scope: {
+                  workspaceId: context.workspaceId,
+                  operationId: context.operationId,
+                  turnId: context.turnId,
+                },
+                details: { stage: "item_dispatch" },
+              });
+            }
+          });
 
           return {
             summary: `Research ${batch.status}; findings are not ready until published.`,

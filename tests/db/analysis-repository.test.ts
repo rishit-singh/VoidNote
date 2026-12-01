@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { after, describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,9 +12,25 @@ import { platformTables } from "./platform-tables";
 
 import type { ContextReference, SummaryContext } from "../../src/ai/context";
 import { summaryPolicy, type SummaryPolicy } from "../../src/ai/runtime";
+import {
+  loadSummaryPrompt,
+  prepareSummaryContext,
+  publishSummary,
+} from "../../src/ai/summary/service";
+import { createSummaryBudgetRepository } from "../../src/db/summary-budget";
 import type { SummaryAnalysis } from "../../src/contracts/analysis";
 import { WorkspaceError } from "../../src/contracts/workspace";
 import { createAnalysisRepository } from "../../src/db/analysis";
+import { isSummaryResearchSourceCurrent } from "../../src/db/analysis/repository";
+import { pinResearchRunPolicy } from "../../src/config/research-runs";
+import {
+  admitSummaryResearch,
+  readSummaryResearchStatus,
+} from "../../src/db/research/summary-admission";
+import { researchRunCommands, researchRuns } from "../../src/db/research-runs-schema";
+import { appendApplicationEvent } from "../../src/db/activity";
+import { applicationEvents, eventDeliveries } from "../../src/db/activity-schema";
+import { consumeEventDelivery } from "../../src/events/runtime";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { createRecordingRepository } from "../../src/db/recording-repository";
 import { createWorkspaceRepository } from "../../src/db/repository";
@@ -192,6 +209,23 @@ function referenceFor(context: SummaryContext): ContextReference {
   };
 }
 
+function snapshotEnvironment() {
+  const objects = new Map<string, string>();
+  const env = {
+    HYPERDRIVE: { connectionString: url },
+    RECORDING_ARTIFACTS: {
+      put(key: string, body: string) {
+        objects.set(key, body);
+      },
+      get(key: string) {
+        const body = objects.get(key);
+        return body ? { size: Buffer.byteLength(body), text: () => Promise.resolve(body) } : null;
+      },
+    },
+  } as unknown as Parameters<typeof prepareSummaryContext>[0];
+  return { objects, env };
+}
+
 function analysisFor(context: SummaryContext): SummaryAnalysis {
   const passage = context.passages[0]!;
   const statement = {
@@ -251,6 +285,81 @@ async function waitForDatabaseBlock(waiterPid: number, blockerPid: number) {
 }
 
 void describe("summary job repository", () => {
+  void it("publishes a manifest atomically, replays automatic admission and fences stale research", async () => {
+    const f = await fixture();
+    const { job, context, reference, analysis } = await prepared(f);
+    const summary = await repo.publish(f.workspaceId, job.id, reference, analysis, {
+      version: "summary-research-v1",
+      coverage: "complete",
+      gaps: [],
+      people: [],
+      claims: [
+        {
+          key: "r1",
+          statement: "Check the release date.",
+          personKeys: [],
+          citations: analysis.quickSummary[0]!.citations,
+        },
+      ],
+    });
+    assert.ok(summary);
+    const [event] = await db
+      .select()
+      .from(applicationEvents)
+      .where(
+        and(eq(applicationEvents.workspaceId, f.workspaceId), eq(applicationEvents.id, summary.id)),
+      );
+    assert.equal(event?.payload.resultId, summary.id);
+    const origin = { summaryId: summary.id, snapshotId: context.snapshotId, targetKeys: ["r1"] };
+    const current = () =>
+      db.transaction((tx) =>
+        isSummaryResearchSourceCurrent(tx, f.principal, f.workspaceId, origin),
+      );
+    assert.equal(await current(), true);
+    const researchPolicy = pinResearchRunPolicy(
+      {
+        version: "research-v1",
+        promptVersion: "research-extract-v2",
+        provider: "workers-ai",
+        sourceProvider: "firecrawl",
+        model: "@cf/test/research",
+      },
+      "research-workflow-v3",
+    );
+    await admitSummaryResearch(db, event.payload, researchPolicy);
+    const first = await readSummaryResearchStatus(db, f.principal, f.workspaceId, summary.id);
+    const assignment = first.targets.find((target) => target.kind === "assignment")!;
+    assert.equal(assignment.status, "admitted");
+    assert.ok(assignment.runId);
+    await admitSummaryResearch(db, event.payload, researchPolicy);
+    assert.deepEqual(
+      await readSummaryResearchStatus(db, f.principal, f.workspaceId, summary.id),
+      first,
+    );
+    const commands = await db
+      .select()
+      .from(researchRunCommands)
+      .where(eq(researchRunCommands.workspaceId, f.workspaceId));
+    assert.equal(commands.length, 1);
+    const [run] = await db
+      .select()
+      .from(researchRuns)
+      .where(eq(researchRuns.workspaceId, f.workspaceId));
+    assert.deepEqual((run!.payload as { summaryOrigin: unknown }).summaryOrigin, origin);
+    assert.equal(run!.question, "Check the release date.");
+    await workspaceRepo.saveNote(f.principal, f.workspaceId, {
+      commandId: randomUUID(),
+      id: f.noteId,
+      expectedRevision: f.note.revision,
+      content: { title: "Changed after publication", transcript: f.note.transcript },
+    });
+    assert.equal(await current(), false);
+    assert.equal(
+      (await readSummaryResearchStatus(db, f.principal, f.workspaceId, summary.id)).summaryId,
+      summary.id,
+    );
+  });
+
   void it("coalesces duplicate automatic admissions and rejects obsolete source events", async () => {
     const f = await fixture();
     const source = { runId: f.runId, generation: 1 };
@@ -292,17 +401,78 @@ void describe("summary job repository", () => {
     assert.equal(next.source.generation, 2);
   });
 
-  void it("automatic delivery after a manual request does not create another paid intent", async () => {
+  void it("automatic delivery completes before its hint starts; a hanging or lost response leaves recovery intact", async () => {
     const f = await fixture();
     const manual = await f.request();
-    const automatic = await repo.request(
-      f.principal,
-      f.workspaceId,
-      { commandId: randomUUID(), noteId: f.noteId },
-      policy,
-      { runId: f.runId, generation: 1 },
+    const eventId = randomUUID();
+    await db.transaction((tx) =>
+      appendApplicationEvent(tx, {
+        id: eventId,
+        workspaceId: f.workspaceId,
+        actorId: f.principal.id,
+        operationId: f.runId,
+        executor: "workflow",
+        type: "transcript.ready",
+        noteId: f.noteId,
+        runId: f.runId,
+        generation: 1,
+      }),
     );
-    assert.equal(automatic.id, manual.id);
+    const [delivery] = await db
+      .select()
+      .from(eventDeliveries)
+      .where(
+        and(
+          eq(eventDeliveries.eventId, eventId),
+          eq(eventDeliveries.subscriber, "automatic-summary-v1"),
+        ),
+      );
+    assert.ok(delivery);
+    const hints: unknown[] = [];
+    const response = Promise.withResolvers<never>();
+    const env = {
+      HYPERDRIVE: { connectionString: url } as Hyperdrive,
+      SUMMARY_AUTO_ENABLED: "true",
+      SUMMARY_ENABLED: "true",
+      SUMMARY_MODEL: policy.model,
+      SUMMARY_AGENT: {
+        getByName(name: string) {
+          return {
+            startSummary(params: { workspaceId: string; jobId: string }): Promise<never> {
+              hints.push({ name, ...params });
+              return response.promise;
+            },
+            cancelSummary() {
+              return Promise.reject(new Error("Unexpected cancellation."));
+            },
+          };
+        },
+      },
+    };
+    const hint = await consumeEventDelivery(env, { deliveryId: delivery.id });
+    assert.ok(hint);
+    assert.deepEqual(hints, []);
+    const background = hint();
+    assert.deepEqual(hints, [
+      {
+        name: `summary:${f.workspaceId}:${manual.id}`,
+        workspaceId: f.workspaceId,
+        jobId: manual.id,
+      },
+    ]);
+    const [completed] = await db
+      .select()
+      .from(eventDeliveries)
+      .where(eq(eventDeliveries.id, delivery.id));
+    assert.equal(completed?.status, "completed");
+    assert.equal(completed.leaseUntil, null);
+    assert.equal(await consumeEventDelivery(env, { deliveryId: delivery.id }), undefined);
+    response.reject(new Error("Start response was lost."));
+    await background;
+    const recoverable = (await repo.pendingDispatch(100)).filter(
+      (job) => job.workspaceId === f.workspaceId,
+    );
+    assert.deepEqual(recoverable, [{ workspaceId: f.workspaceId, jobId: manual.id }]);
   });
 
   void it("deduplicates concurrent exact requests, pins policy, and rejects changed note/actor", async () => {
@@ -379,7 +549,10 @@ void describe("summary job repository", () => {
     const job = await f.request();
     queryCount = 0;
     const context = await repo.prepareContext(f.workspaceId, job.id);
-    assert.ok(queryCount <= 11, `snapshot used ${queryCount} queries`);
+    assert.ok(
+      queryCount <= 12,
+      `snapshot including workspace name discovery used ${queryCount} queries`,
+    );
     assert.deepEqual(context.people, [
       {
         personId: person.id,
@@ -401,6 +574,220 @@ void describe("summary job repository", () => {
       ["SPEAKER_00", "SPEAKER_01"],
     );
     assert.ok(context.passages.every((passage) => passage.attributionRevision > 0));
+  });
+
+  void it("pins only unique literal workspace mentions on v10 without assigning raw speakers", async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const mention = "Renée Park";
+    const text = `${mention} wrote it. Alex Li spoke with Adam and Al Stonehouse.`;
+    await sql`update transcript_utterances set text=${text}
+      where workspace_id=${f.workspaceId} and id=${f.utterances[0]!.id}`;
+    const [renee] = await db
+      .insert(schema.people)
+      .values(
+        [mention, "Alex Li", "aLEX   li", "Ada", "Al Stone", "Parked"].map((displayName) => ({
+          workspaceId: f.workspaceId,
+          id: randomUUID(),
+          revision: 3,
+          displayName,
+        })),
+      )
+      .returning();
+    await db.insert(schema.people).values([
+      { workspaceId: other.workspaceId, id: randomUUID(), revision: 1, displayName: mention },
+      {
+        workspaceId: f.workspaceId,
+        id: randomUUID(),
+        revision: 1,
+        displayName: mention,
+        deletedAt: new Date(),
+      },
+    ]);
+    const legacy = await f.request(randomUUID(), { ...policy, promptVersion: "summary-v9" });
+    const legacyContext = await repo.prepareContext(f.workspaceId, legacy.id);
+    assert.deepEqual(legacyContext.people, []);
+    await repo.pinContext(f.workspaceId, legacy.id, referenceFor(legacyContext));
+    const preparedJob = await prepared(f);
+    assert.deepEqual(preparedJob.context.people, [
+      { personId: renee!.id, revision: 3, displayName: mention, authoredDescription: "" },
+    ]);
+    assert.ok(preparedJob.context.passages.every((p) => p.assignment.kind === "unassigned"));
+    const newProfile = {
+      workspaceId: f.workspaceId,
+      id: randomUUID(),
+      revision: 1,
+      displayName: "Adam",
+    };
+    await db.insert(schema.people).values(newProfile);
+    assert.deepEqual(
+      await repo.pinContext(f.workspaceId, preparedJob.job.id, preparedJob.reference),
+      preparedJob.reference,
+    );
+    const pending = await prepared(f);
+    const summary = await repo.publish(
+      f.workspaceId,
+      preparedJob.job.id,
+      preparedJob.reference,
+      preparedJob.analysis,
+      {
+        version: "summary-research-v1",
+        coverage: "complete",
+        gaps: [],
+        people: [
+          {
+            key: "p1",
+            personId: renee!.id,
+            name: mention,
+            citations: [{ evidenceId: f.utterances[0]!.id, quote: mention }],
+          },
+        ],
+        claims: [
+          {
+            key: "r1",
+            statement: `${mention} wrote it.`,
+            personKeys: ["p1"],
+            citations: [{ evidenceId: f.utterances[0]!.id, quote: `${mention} wrote it.` }],
+          },
+        ],
+      },
+    );
+    assert.ok(summary);
+    const current = () =>
+      db.transaction((tx) =>
+        isSummaryResearchSourceCurrent(tx, f.principal, f.workspaceId, {
+          summaryId: summary.id,
+          snapshotId: preparedJob.job.id,
+          targetKeys: ["r1"],
+        }),
+      );
+    assert.equal(await current(), true);
+    await workspaceRepo.savePerson(f.principal, f.workspaceId, {
+      commandId: randomUUID(),
+      id: renee!.id,
+      expectedRevision: 3,
+      content: { displayName: mention, description: "Edited after the snapshot." },
+    });
+    assert.equal(await current(), false);
+    assert.equal(
+      await repo.publish(f.workspaceId, pending.job.id, pending.reference, pending.analysis),
+      null,
+    );
+    assert.equal(
+      (await repo.result(f.principal, f.workspaceId, preparedJob.job.id)).freshness,
+      "stale",
+    );
+  });
+
+  void it("keeps mandatory attribution and affordable mentions under optional byte pressure", async () => {
+    const f = await fixture();
+    const speaker = await assigned(f);
+    const text = "Ada quotes Vera Wang and Bea Jones.";
+    await corrections.command(f.principal, f.workspaceId, f.noteId, f.runId, {
+      kind: "edit",
+      commandId: randomUUID(),
+      utteranceId: f.utterances[0]!.id,
+      expectedRevision: 1,
+      text,
+      startSeconds: 0,
+      endSeconds: 5,
+    });
+    const affordableId = randomUUID();
+    await db.insert(schema.people).values([
+      { workspaceId: f.workspaceId, id: randomUUID(), revision: 1, displayName: "ADA" },
+      {
+        workspaceId: f.workspaceId,
+        id: randomUUID(),
+        revision: 1,
+        displayName: "Vera Wang",
+        description: '"'.repeat(2000),
+      },
+      {
+        workspaceId: f.workspaceId,
+        id: affordableId,
+        revision: 2,
+        displayName: "Bea Jones",
+        description: "Editor",
+      },
+    ]);
+    const job = await f.request(randomUUID(), { ...policy, maxContextBytes: 3000 });
+    const context = await repo.prepareContext(f.workspaceId, job.id);
+    assert.deepEqual(
+      context.people.map((p) => p.personId),
+      [speaker.id, affordableId].sort(),
+    );
+    assert.equal(context.people.find((p) => p.personId === speaker.id)?.mentionAmbiguous, true);
+    assert.ok(
+      context.passages.every(
+        (p) => p.assignment.kind === "person" && p.assignment.personId === speaker.id,
+      ),
+    );
+    assert.ok(new TextEncoder().encode(JSON.stringify(context)).byteLength <= 3000);
+    await repo.pinContext(f.workspaceId, job.id, referenceFor(context));
+  });
+
+  void it("keeps a complete transcript and a deterministic bounded set of optional mentions", async () => {
+    const f = await fixture();
+    const rows = Array.from({ length: 103 }, (_, index) => ({
+      workspaceId: f.workspaceId,
+      id: randomUUID(),
+      revision: 1,
+      displayName: `Person ${String(index).padStart(3, "0")}`,
+    }));
+    await db.insert(schema.people).values(rows);
+    const text = rows.map((row) => row.displayName).join(", ");
+    await sql`update transcript_utterances set text=${text}
+      where workspace_id=${f.workspaceId} and id=${f.utterances[0]!.id}`;
+    const { context } = await prepared(f);
+    assert.deepEqual(
+      context.people.map((profile) => profile.personId),
+      rows
+        .map((row) => row.id)
+        .sort()
+        .slice(0, 100),
+    );
+    assert.equal(context.passages[0]!.text, text);
+    assert.deepEqual(context.passages[0]!.assignment, { kind: "unassigned" });
+  });
+
+  void it("omits a mention whose profile changes while acquiring the snapshot locks", async () => {
+    const f = await fixture();
+    const id = randomUUID();
+    await db
+      .insert(schema.people)
+      .values({ workspaceId: f.workspaceId, id, revision: 1, displayName: "Friday" });
+    const job = await f.request();
+    const readerSql = postgres(url, { max: 1, prepare: false, connect_timeout: 5 });
+    const reader = createAnalysisRepository(drizzle(readerSql, { schema }));
+    const updated = Promise.withResolvers<number>();
+    const release = Promise.withResolvers<void>();
+    const writer = sql
+      .begin(async (connection) => {
+        const [backend] = await connection<{ pid: number }[]>`select pg_backend_pid() as pid`;
+        await connection`update people set display_name='Sunday', revision=2 where workspace_id=${f.workspaceId} and id=${id}`;
+        updated.resolve(backend!.pid);
+        await release.promise;
+      })
+      .catch((error: unknown) => {
+        updated.reject(error);
+        throw error;
+      });
+    let read: Promise<SummaryContext> | undefined;
+    try {
+      const writerPid = await updated.promise;
+      const [backend] = await readerSql<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      read = reader.prepareContext(f.workspaceId, job.id);
+      await waitForDatabaseBlock(backend!.pid, writerPid);
+      release.resolve();
+      const context = await read;
+      assert.deepEqual(context.people, []);
+      assert.equal(context.passages[0]!.text, f.utterances[0]!.text);
+      await repo.pinContext(f.workspaceId, job.id, referenceFor(context));
+    } finally {
+      release.resolve();
+      await Promise.allSettled([writer, read]);
+      await readerSql.end({ timeout: 5 });
+    }
   });
 
   void it("pins exact context identity and rejects changed checksums, object keys, and profile omissions", async () => {
@@ -741,7 +1128,10 @@ void describe("summary job repository", () => {
           eq(schema.transcriptUtterances.id, f.utterances[0]!.id),
         ),
       );
-    const oversizedTranscript = await f.request();
+    const oversizedTranscript = await f.request(randomUUID(), {
+      ...policy,
+      maxContextBytes: 64_000,
+    });
     queryCount = 0;
     await assert.rejects(
       repo.prepareContext(f.workspaceId, oversizedTranscript.id),
@@ -767,8 +1157,127 @@ void describe("summary job repository", () => {
       code("conflict"),
     );
     assert.ok(
-      queryCount <= 10,
+      queryCount <= 11,
       "oversize descriptions should fail after metadata-only profile read",
+    );
+  });
+
+  void it("stores all 178 corrected passages and publishes compact evidence from the pinned snapshot", async () => {
+    const f = await fixture();
+    const repeated =
+      "Vera Wang presented her latest collection and discussed the schedule for the next event.";
+    await db.insert(schema.transcriptUtterances).values(
+      Array.from({ length: 176 }, (_, i) => ({
+        workspaceId: f.workspaceId,
+        runId: f.runId,
+        id: randomUUID(),
+        sequence: i + 2,
+        text: repeated,
+        speakerLabel: "SPEAKER_00",
+        startSeconds: i + 10,
+        endSeconds: i + 11,
+      })),
+    );
+    await assigned(f);
+    const mentioned = randomUUID();
+    await db.insert(schema.people).values({
+      workspaceId: f.workspaceId,
+      id: mentioned,
+      revision: 1,
+      displayName: "Vera Wang",
+    });
+    const job = await f.request();
+    const { env, objects } = snapshotEnvironment();
+    const reference = await prepareSummaryContext(env, f.workspaceId, job.id);
+    const body = objects.get(reference.objectKey)!;
+    const context = JSON.parse(body) as SummaryContext;
+    assert.ok(Buffer.byteLength(body) > 64_000);
+    assert.equal(context.passages.length, 178);
+    assert.ok(reference.profiles.some((profile) => profile.personId === mentioned));
+    const prompt = await loadSummaryPrompt(env, f.workspaceId, job.id, reference);
+    assert.ok(Buffer.byteLength(prompt) < 64_000);
+    assert.ok(prompt.includes(repeated));
+    const summary = await publishSummary(env, f.workspaceId, job.id, reference, {
+      claims: [{ id: "c1", text: "Vera Wang presented her collection.", support: [3] }],
+      quickSummary: ["c1"],
+      detailedSummary: [],
+      decisions: [],
+      actionCandidates: [],
+      keywords: [],
+      uncertainties: [],
+      keyMoments: [{ title: "Collection", claimId: "c1" }],
+      researchTargets: {
+        version: "summary-research-v1",
+        coverage: "complete",
+        people: [],
+        claims: [],
+        gaps: [],
+      },
+    });
+    assert.deepEqual(summary?.analysis.keyMoments[0]?.significance.citations, [
+      {
+        evidenceId: context.passages[2]!.evidenceId,
+        quote: repeated,
+      },
+    ]);
+    assert.deepEqual(await repo.evidence(f.principal, f.workspaceId, job.id), {
+      reference,
+      maxContextBytes: policy.maxContextBytes,
+    });
+  });
+
+  void it("blocks excerpt expansion exceeding the Workflow checkpoint after the snapshot fits", async () => {
+    const f = await fixture();
+    await db.insert(schema.transcriptUtterances).values(
+      Array.from({ length: 4 }, (_, i) => ({
+        workspaceId: f.workspaceId,
+        runId: f.runId,
+        id: randomUUID(),
+        sequence: i + 2,
+        text: "a. ".repeat(30_000),
+        speakerLabel: "SPEAKER_00",
+        startSeconds: i + 10,
+        endSeconds: i + 11,
+      })),
+    );
+    const job = await f.request();
+    const { env } = snapshotEnvironment();
+    const reference = await prepareSummaryContext(env, f.workspaceId, job.id);
+    await assert.rejects(
+      loadSummaryPrompt(env, f.workspaceId, job.id, reference),
+      /prompt checkpoint bytes exceeds capacity/,
+    );
+  });
+
+  void it("checks the pin at paid admission and preserves an already-issued uncertain receipt", async () => {
+    const f = await fixture();
+    const first = await prepared(f);
+    const second = await prepared(f);
+    const claim = (jobId: string) =>
+      createSummaryBudgetRepository(db).claimInference({
+        workspaceId: f.workspaceId,
+        jobId,
+        model: policy.model,
+        inputTokenBound: 3000,
+        maxOutputTokens: policy.maxOutputTokens,
+      });
+    await claim(first.job.id);
+    await corrections.command(f.principal, f.workspaceId, f.noteId, f.runId, {
+      kind: "edit",
+      commandId: randomUUID(),
+      utteranceId: f.utterances[0]!.id,
+      expectedRevision: 0,
+      text: "The date changed.",
+      startSeconds: 0,
+      endSeconds: 5,
+    });
+    await assert.rejects(claim(first.job.id), /already admitted/);
+    await assert.rejects(claim(second.job.id), /source changed before inference/);
+    assert.deepEqual(
+      [
+        ...(await sql`select request_id, settled_at from inference_usage where workspace_id=${f.workspaceId}`),
+      ],
+      [{ request_id: first.job.id, settled_at: null }],
     );
   });
 

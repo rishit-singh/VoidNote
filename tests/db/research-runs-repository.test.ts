@@ -3,15 +3,18 @@ import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 
 import { researchPolicySchema } from "../../src/config/research";
 import { pinResearchRunPolicy } from "../../src/config/research-runs";
 import type { ResearchRunDetail, RequestResearchRun } from "../../src/contracts/research/runs";
+import { researchRunListItem } from "../../src/contracts/research/runs";
 import { createResearchRunsRepository } from "../../src/db/research/runs";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { applicationEvents, eventDeliveries } from "../../src/db/activity-schema";
 import { researchRunCommands } from "../../src/db/research-runs-schema";
 import { workspaceMemberships } from "../../src/db/schema";
+import * as schema from "../../src/db/schema";
 import {
   db,
   note,
@@ -93,16 +96,88 @@ before(setupDatabase);
 after(teardownDatabase);
 
 void describe("research-run repository persistence", () => {
-  void it("replays exact command receipts and rejects command-ID payload reuse", async () => {
+  void it("projects browser lists/status without report evidence in two scoped selects", async () => {
     const fixture = await acceptedRun();
+    await runs.claim(fixture.key);
+    await runs.finish(fixture.key, {
+      status: "completed",
+      report: report("Saved narrative ".repeat(2_000)),
+    });
+    const detail = await runs.get(fixture.principal, fixture.workspaceId, fixture.accepted.id);
+    const statements: string[] = [];
+    const measured = createResearchRunsRepository(
+      drizzle(sql, {
+        schema,
+        logger: {
+          logQuery: (query) => {
+            statements.push(query);
+          },
+        },
+      }),
+    );
+    const filters = { status: "all" as const, limit: 20 };
+    const items = await measured.listItems(fixture.principal, fixture.workspaceId, filters);
+    assert.deepEqual(items, [researchRunListItem(detail)]);
+    assert.equal(statements.filter((query) => query.startsWith("select ")).length, 2);
+    assert.ok(statements.every((query) => !query.includes("research_run_findings")));
+    assert.ok(statements.every((query) => !query.includes("research_run_questions")));
+    assert.ok(JSON.stringify(items).length < JSON.stringify(detail).length / 10);
+    assert.equal("report" in items[0]!, false);
+    assert.equal("findings" in items[0]!, false);
+    assert.equal(items[0]!.status, "completed");
+    assert.equal(items[0]!.quality, "insufficient-evidence");
+
+    statements.length = 0;
+    assert.deepEqual(
+      await measured.status(fixture.principal, fixture.workspaceId, fixture.accepted.id),
+      items[0],
+    );
+    assert.equal(statements.filter((query) => query.startsWith("select ")).length, 2);
+    assert.deepEqual(
+      await runs.list(fixture.principal, fixture.workspaceId, filters),
+      [detail],
+      "Legacy list still includes the complete saved report.",
+    );
+    const stranger = await workspace();
+    for (const read of [
+      () => measured.listItems(stranger.principal, fixture.workspaceId, filters),
+      () => measured.status(stranger.principal, fixture.workspaceId, fixture.accepted.id),
+    ]) {
+      await assert.rejects(read, (error: { code?: string }) => error.code === "forbidden");
+    }
+    await assert.rejects(
+      measured.status(fixture.principal, fixture.workspaceId, randomUUID()),
+      (error: { code?: string }) => error.code === "not_found",
+    );
+    await db
+      .update(workspaceMemberships)
+      .set({ revokedAt: new Date() })
+      .where(eq(workspaceMemberships.userId, fixture.principal.id));
+    await assert.rejects(
+      measured.status(fixture.principal, fixture.workspaceId, fixture.accepted.id),
+      (error: { code?: string }) => error.code === "forbidden",
+    );
+  });
+
+  void it("replays exact command receipts and rejects command-ID payload reuse", async () => {
+    const historical = pinResearchRunPolicy(directPolicy, "research-workflow-v3");
+    const current = pinResearchRunPolicy({
+      ...historical,
+      investigatorPromptVersion: "fact-check-v1",
+    });
+    const fixture = await acceptedRun({}, historical);
     const replay = await runs.request(fixture.principal, fixture.input, null);
 
     assert.deepEqual(replay, fixture.accepted);
+    assert.deepEqual(
+      await runs.request(fixture.principal, fixture.input, current),
+      fixture.accepted,
+    );
     await assert.rejects(
       runs.request(
         fixture.principal,
         { ...fixture.input, question: "A different question with the same command ID." },
-        directPolicy,
+        current,
       ),
       (error: { code?: string }) => error.code === "conflict",
     );
@@ -113,6 +188,21 @@ void describe("research-run repository persistence", () => {
       .where(eq(researchRunCommands.workspaceId, fixture.workspaceId));
     assert.equal(receipts.length, 1);
     assert.equal(receipts[0]?.runId, fixture.accepted.id);
+    const newCommand = () =>
+      runs.request(fixture.principal, { ...fixture.input, commandId: randomUUID() }, current);
+    const afterRollout = await newCommand();
+    assert.notEqual(afterRollout.id, fixture.accepted.id);
+    assert.equal((await newCommand()).id, afterRollout.id);
+    const rollback = await runs.request(
+      fixture.principal,
+      { ...fixture.input, commandId: randomUUID() },
+      historical,
+    );
+    assert.equal(
+      rollback.id,
+      fixture.accepted.id,
+      "The newer intervening pin cannot hide a reusable run.",
+    );
   });
 
   void it("reuses one active run for concurrent semantic requests with distinct command IDs", async () => {
@@ -230,6 +320,48 @@ void describe("research-run repository persistence", () => {
         status: "active",
         limit: 6,
       });
+      const compactTasks = await runs.listCompact(scope.principal, scope.workspaceId, {
+        threadId: thread.id,
+        status: "active",
+        limit: 6,
+      });
+      assert.deepEqual(
+        await runs.listItems(scope.principal, scope.workspaceId, {
+          threadId: thread.id,
+          status: "active",
+          limit: 6,
+        }),
+        tasks.map(researchRunListItem),
+      );
+      assert.deepEqual(
+        compactTasks.map(({ id, question, status, stage, gaps, error, updatedAt }) => ({
+          id,
+          question,
+          status,
+          stage,
+          gaps,
+          error,
+          updatedAt,
+        })),
+        tasks.map(({ id, question, status, stage, gaps, error, updatedAt }) => ({
+          id,
+          question,
+          status,
+          stage,
+          gaps,
+          error,
+          updatedAt,
+        })),
+      );
+      assert.deepEqual(await runs.getStatus(scope.principal, scope.workspaceId, accepted.id), {
+        id: tasks.find((task) => task.id === accepted.id)!.id,
+        question: tasks.find((task) => task.id === accepted.id)!.question,
+        status: "queued",
+        stage: "queued",
+        gaps: tasks.find((task) => task.id === accepted.id)!.gaps,
+        error: null,
+        updatedAt: tasks.find((task) => task.id === accepted.id)!.updatedAt,
+      });
       assert.ok(tasks.some((task) => task.id === accepted.id));
       await assistant.completeTurn(scope.workspaceId, turnId, {
         text: "Accepted.",
@@ -238,6 +370,91 @@ void describe("research-run repository persistence", () => {
       });
     }
     assert.equal(new Set(acceptedIds).size, 1);
+  });
+
+  void it("resolves bounded command receipts to the accepted run within the requesting thread", async () => {
+    const scope = await workspace();
+    const assistant = createAssistantRepository(db);
+    const thread = await assistant.openThread(
+      scope.principal,
+      scope.workspaceId,
+      randomUUID(),
+      null,
+    );
+    const turnIds = [randomUUID(), randomUUID()];
+    const acceptedRuns: ResearchRunDetail[] = [];
+    const commandIds = [randomUUID(), randomUUID()];
+
+    for (let index = 0; index < turnIds.length; index += 1) {
+      const turnId = turnIds[index]!;
+      await assistant.requestTurn(
+        scope.principal,
+        scope.workspaceId,
+        thread.id,
+        turnId,
+        "Research the requested claim.",
+        { version: 1, model: "fixture", maxSteps: 3 },
+      );
+      await assistant.beginTurn(scope.workspaceId, turnId);
+      acceptedRuns.push(
+        await runs.request(
+          scope.principal,
+          request(scope.workspaceId, { commandId: commandIds[index]! }),
+          directPolicy,
+          turnId,
+        ),
+      );
+      await assistant.completeTurn(scope.workspaceId, turnId, {
+        text: "Accepted.",
+        tools: [],
+        sources: [],
+      });
+    }
+
+    assert.equal(acceptedRuns[1]?.id, acceptedRuns[0]?.id);
+    const key = { workspaceId: scope.workspaceId, runId: acceptedRuns[0]!.id };
+    assert.equal(await runs.claim(key), true);
+    assert.equal(
+      await runs.finish(key, {
+        status: "completed",
+        report: report("The accepted work completed."),
+      }),
+      true,
+    );
+
+    const acknowledgements = await runs.listCommandAcknowledgements(
+      scope.principal,
+      scope.workspaceId,
+      thread.id,
+      [commandIds[1]!, randomUUID()],
+    );
+    assert.equal(acknowledgements.length, 1);
+    assert.deepEqual(acknowledgements[0], {
+      operationId: commandIds[1],
+      runId: acceptedRuns[0]!.id,
+      originTurnId: turnIds[1],
+      question: acceptedRuns[0]!.question,
+      status: "completed",
+      stage: "finished",
+      updatedAt: acknowledgements[0]!.updatedAt,
+    });
+    assert.ok(acknowledgements[0].updatedAt instanceof Date);
+    assert.deepEqual(
+      await runs.listCommandAcknowledgements(scope.principal, scope.workspaceId, randomUUID(), [
+        commandIds[1]!,
+      ]),
+      [],
+    );
+    const otherScope = await workspace();
+    assert.deepEqual(
+      await runs.listCommandAcknowledgements(
+        otherScope.principal,
+        otherScope.workspaceId,
+        thread.id,
+        [commandIds[1]!],
+      ),
+      [],
+    );
   });
 
   void it("validates assistant artifacts against the exact saved research run, source and URL", async () => {
@@ -567,9 +784,12 @@ void describe("research-run repository persistence", () => {
     assert.equal(events.length, 1);
     assert.equal(events[0]?.id, fixture.accepted.id);
     assert.equal(events[0]?.type, "research.completed");
-    assert.equal(deliveries.length, 1);
-    assert.equal(deliveries[0]?.eventId, fixture.accepted.id);
-    assert.equal(deliveries[0]?.subscriber, "activity-v1");
+    assert.equal(deliveries.length, 2);
+    assert.ok(deliveries.every((delivery) => delivery.eventId === fixture.accepted.id));
+    assert.deepEqual(deliveries.map((delivery) => delivery.subscriber).sort(), [
+      "activity-v1",
+      "research-memory-v1",
+    ]);
   });
 
   void it("returns distinct matching runs when one run has multiple matching findings", async () => {

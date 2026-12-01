@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { createResearchAgentOperationsRepository } from "../../db/research/agent-operations";
 import { createUsageRepository } from "../../db/usage";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { type ResearchRunEnvironment, withResearchRunDatabase } from "./runs/environment";
 
 const inferenceUsage = z.object({
@@ -46,6 +47,23 @@ export async function settleResearchAgentOperations(env: ResearchRunEnvironment)
       }),
     ),
   );
+
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const operation = pending[index]!;
+
+      reportDiagnostic({
+        operation: "research.agent.usage_settlement",
+        outcome: "retry",
+        error: result.reason,
+        scope: {
+          workspaceId: operation.workspaceId,
+          operationId: operation.operationId,
+        },
+        details: { stage: "persist_usage" },
+      });
+    }
+  });
 
   return {
     attempted: pending.length,

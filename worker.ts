@@ -1,6 +1,7 @@
 import handler from "./.open-next/worker.js";
 import { instrumentWorker } from "./src/telemetry/worker";
-import { traceOperation } from "./src/telemetry/operations";
+import { enrichOperation, traceOperation } from "./src/telemetry/operations";
+import { reportDiagnostic } from "./src/telemetry/diagnostics";
 import { dispatchRecordingOutbox } from "./recording-workflow";
 import { dispatchSummaryOutbox } from "./src/ai/summary";
 import { dispatchAssistantOutbox } from "./src/ai/assistant-runtime";
@@ -25,12 +26,36 @@ export { ConversationSummaryWorkflow } from "./src/ai/conversation-summaries";
 // Worker contract rather than its generated catch-all internal return types.
 const applicationHandler: ExportedHandler<CloudflareEnv> = handler;
 
+function requestRoute(path: string): string {
+  if (
+    /^\/api\/(?:health|session|activity\/output|assistant\/output|auth\/sign-in|auth\/sign-out)$/.test(
+      path,
+    )
+  )
+    return path;
+  if (path.startsWith("/api/processing-callback/"))
+    return "/api/processing-callback/:workspace/:run";
+  if (path.startsWith("/api/recording-media/"))
+    return "/api/recording-media/:workspace/:note/:recording";
+  if (path.startsWith("/api/workspaces/")) return "/api/workspaces/:workspace/:resource";
+  if (path.startsWith("/api/")) return "/api/:procedure";
+  return "application page or asset";
+}
+
 // One Workers-native telemetry provider wraps the actual OpenNext request
 // lifecycle. Next's Node development server deliberately does not register it.
 export default instrumentWorker<CloudflareEnv>({
   ...applicationHandler,
   async fetch(request, env, ctx) {
     return traceOperation("worker.fetch", async () => {
+      const url = new URL(request.url);
+      const route = requestRoute(url.pathname);
+      enrichOperation({
+        "request.id": crypto.randomUUID(),
+        "http.request.method": request.method,
+        "http.route": route,
+        "voidnote.request.purpose": `${request.method} ${route}`,
+      });
       if (new URL(request.url).pathname === "/api/activity/output") {
         return activityOutputResponse(request, env);
       }
@@ -39,6 +64,11 @@ export default instrumentWorker<CloudflareEnv>({
       }
 
       if (!applicationHandler.fetch) {
+        reportDiagnostic({
+          operation: "worker.fetch",
+          outcome: "failed",
+          details: { reason: "application_handler_missing" },
+        });
         return new Response("Application handler unavailable.", { status: 503 });
       }
 
@@ -46,28 +76,57 @@ export default instrumentWorker<CloudflareEnv>({
     });
   },
   async scheduled(_event, env) {
+    const dispatchers = [
+      ["events.dispatch", dispatchApplicationEvents],
+      ["recording.dispatch", dispatchRecordingOutbox],
+      ["summary.dispatch", dispatchSummaryOutbox],
+      ["assistant.dispatch", dispatchAssistantOutbox],
+      ["research.reconcile", reconcileResearch],
+      ["research.runs.reconcile", reconcileResearchRuns],
+      ["assistant.artifacts.dispatch", dispatchAssistantArtifacts],
+      ["conversation.summary.reconcile", reconcileConversationSummaries],
+    ] as const;
     await traceOperation("worker.scheduled", () =>
-      Promise.all([
-        dispatchApplicationEvents(env),
-        dispatchRecordingOutbox(env),
-        dispatchSummaryOutbox(env),
-        dispatchAssistantOutbox(env),
-        reconcileResearch(env),
-        reconcileResearchRuns(env),
-        dispatchAssistantArtifacts(env),
-        reconcileConversationSummaries(env),
-      ]),
+      Promise.all(
+        dispatchers.map(async ([operation, dispatch]) => {
+          try {
+            await traceOperation(`worker.scheduled.${operation}`, async () => {
+              await dispatch(env);
+            });
+          } catch (error) {
+            reportDiagnostic({
+              operation,
+              outcome: "retry",
+              error,
+              details: { stage: "scheduled_dispatch" },
+            });
+            throw error;
+          }
+        }),
+      ),
     );
   },
-  async queue(batch, env) {
+  async queue(batch, env, ctx) {
     for (const message of batch.messages) {
+      let hint: (() => Promise<void>) | undefined;
       try {
-        await traceOperation("worker.queue.delivery", () =>
+        hint = await traceOperation("worker.queue.delivery", () =>
           consumeEventDelivery(env, message.body),
         );
-        message.ack();
-      } catch {
+      } catch (error) {
+        reportDiagnostic({
+          operation: "worker.queue.delivery",
+          outcome: "retry",
+          error,
+          details: { stage: "consume", attempt: message.attempts },
+        });
         message.retry();
+        continue;
+      }
+
+      message.ack();
+      if (hint) {
+        ctx.waitUntil(hint());
       }
     }
   },

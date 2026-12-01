@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { renderSummaryPrompt } from "../src/ai/summary/instructions";
 import { summaryModelOutputSchema } from "../src/ai/summary/output";
+import { SUMMARY_PROMPT_VERSION } from "../src/contracts/analysis/summaries";
 import { summaryQualityFixtures } from "../tests/db/fixtures/summary-quality";
 import {
   evaluateSummaryQuality,
@@ -108,7 +109,7 @@ async function main() {
     (args.length === 2 || args[2] === "--prompt-version")
   ) {
     const source = fixture(args[1]);
-    const promptVersion = args.length === 4 ? args[3]! : "summary-v1";
+    const promptVersion = args.length === 4 ? args[3]! : SUMMARY_PROMPT_VERSION;
     const prompt = renderSummaryPrompt(promptVersion, source.context);
     // Export generation inputs without the authored answers or reviewer rubric.
     print({
@@ -142,7 +143,7 @@ async function main() {
   }
   if (args.length !== 1 || !args[0] || args[0].startsWith("--")) {
     throw new Error(
-      "Usage: bun run eval:summary <artifact.json> | --list | --case <id> | --control <id> <kind>",
+      "Usage: bun run eval:summary <artifact.json> | --list | --case <id> [--prompt-version <version>] | --control <id> <kind>",
     );
   }
   const submission = await readSubmission(args[0]);

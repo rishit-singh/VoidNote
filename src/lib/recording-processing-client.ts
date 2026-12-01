@@ -6,6 +6,7 @@ import { skipToken } from "@tanstack/react-query";
 import {
   MAX_RECORDING_BYTES,
   MAX_RECORDING_SECONDS,
+  PROCESSING_RUN_HEADER,
   RECORDING_SIZE_LABEL,
   RECORDING_UPLOAD_PART_BYTES,
   recordingInputSchema,
@@ -15,6 +16,7 @@ import {
   type ProcessingRun,
   type RemoteRecording,
 } from "@/contracts/recording-processing";
+import { idSchema } from "@/contracts/workspace";
 import { getQueryRuntime, notifyQueryChange, type QueryRuntime } from "@/lib/query-runtime";
 import {
   acknowledgeRecordingProcessing,
@@ -29,7 +31,7 @@ import { recordingDuration } from "@/lib/recording-duration";
 import { useNoteStore } from "@/stores/use-note-store";
 import { isOwnedSession, useRecordingStore } from "@/stores/use-recording-store";
 
-export async function recordingRequest<T>(path: string, schema: z.ZodType<T>, init?: RequestInit) {
+async function recordingResponse<T>(path: string, schema: z.ZodType<T>, init?: RequestInit) {
   const response = await fetch(path, { ...init, credentials: "same-origin", cache: "no-store" });
   const data: unknown = await response.json().catch(() => null);
   if (!response.ok) {
@@ -38,7 +40,26 @@ export async function recordingRequest<T>(path: string, schema: z.ZodType<T>, in
       error.success ? error.data.error : "Could not process the recording. Please retry.",
     );
   }
-  return schema.parse(data);
+  return { data: schema.parse(data), headers: response.headers };
+}
+
+export async function recordingRequest<T>(path: string, schema: z.ZodType<T>, init?: RequestInit) {
+  return (await recordingResponse(path, schema, init)).data;
+}
+
+type RecordingScope = { workspaceId: string; noteId: string; recordingId: string };
+
+async function uploadReceipt(scope: RecordingScope, path: string, init: RequestInit) {
+  const { data, headers } = await recordingResponse(path, recordingSchema, init);
+  if (
+    data.status !== "ready" ||
+    data.id !== scope.recordingId ||
+    data.workspaceId !== scope.workspaceId ||
+    data.noteId !== scope.noteId
+  ) {
+    throw new Error("Upload acknowledgement does not match this recording.");
+  }
+  return idSchema.nullable().parse(headers.get(PROCESSING_RUN_HEADER));
 }
 
 /** All recording consumers share this key; only the shell enables polling. */
@@ -179,10 +200,58 @@ export async function refreshRecordingProcessing(
   await notifyQueryChange("recordings", scope, runtime);
 }
 
+async function acceptProcessingReceipt(
+  runtime: QueryRuntime,
+  input: RecordingScope,
+  runId: string,
+  key: string,
+  owned: () => boolean,
+) {
+  if (!owned()) return;
+  // Even an exact replay can return an older run snapshot. Retain only acknowledgement
+  // evidence; never replace a newer/terminal query projection with that receipt.
+  updateProcessingJob(key, {
+    busy: false,
+    stage: "accepted",
+    progress: null,
+    error: null,
+    acceptance: { recordingId: input.recordingId, runId, receivedAt: Date.now() },
+  });
+  // Both queue recovery and explicit Retry use this boundary. A successful direct
+  // retry must settle its durable intent too, or reload will replay it again.
+  const local = useRecordingStore.getState().sessions[input.recordingId];
+  if (
+    local &&
+    runtime.identity &&
+    local.userId === runtime.identity.userId &&
+    local.workspaceId === input.workspaceId &&
+    local.noteId === input.noteId
+  ) {
+    const submitted = await acknowledgeRecordingProcessing({
+      id: input.recordingId,
+      userId: runtime.identity.userId,
+      workspaceId: input.workspaceId,
+      noteId: input.noteId,
+    });
+    if (submitted && owned())
+      useRecordingStore.setState(({ sessions }) => {
+        const current = sessions[input.recordingId];
+        if (!current || current.status !== "finalized" || !isOwnedSession(current))
+          return { sessions };
+        return {
+          sessions: {
+            ...sessions,
+            [current.id]: { ...current, processing: "submitted" },
+          },
+        };
+      });
+  }
+}
+
 /** The immutable recording identity is also the exact, replayable start command ID. */
 export async function submitRecordingProcessing(
   runtime: QueryRuntime,
-  input: { workspaceId: string; noteId: string; recordingId: string },
+  input: RecordingScope,
   key: string,
   owned: () => boolean,
 ) {
@@ -199,46 +268,15 @@ export async function submitRecordingProcessing(
       noteId: input.noteId,
       command: { id: input.recordingId, recordingId: input.recordingId },
     });
-    if (!owned()) return;
-    // Even an exact replay can return an older run snapshot. Retain only acknowledgement
-    // evidence; never replace a newer/terminal query projection with that receipt.
-    updateProcessingJob(key, {
-      busy: false,
-      stage: "accepted",
-      progress: null,
-      error: null,
-      acceptance: { recordingId: run.recordingId, runId: run.id, receivedAt: Date.now() },
-    });
-    // Both queue recovery and explicit Retry use this boundary. A successful direct
-    // retry must settle its durable intent too, or reload will replay it again.
-    const local = useRecordingStore.getState().sessions[input.recordingId];
     if (
-      local &&
-      runtime.identity &&
-      local.userId === runtime.identity.userId &&
-      local.workspaceId === input.workspaceId &&
-      local.noteId === input.noteId
+      run.recordingId !== input.recordingId ||
+      run.noteId !== input.noteId ||
+      run.workspaceId !== input.workspaceId
     ) {
-      const submitted = await acknowledgeRecordingProcessing({
-        id: input.recordingId,
-        userId: runtime.identity.userId,
-        workspaceId: input.workspaceId,
-        noteId: input.noteId,
-      });
-      if (submitted && owned())
-        useRecordingStore.setState(({ sessions }) => {
-          const current = sessions[input.recordingId];
-          if (!current || current.status !== "finalized" || !isOwnedSession(current))
-            return { sessions };
-          return {
-            sessions: {
-              ...sessions,
-              [current.id]: { ...current, processing: "submitted" },
-            },
-          };
-        });
+      throw new Error("Processing acknowledgement does not match this recording.");
     }
-    return run;
+    await acceptProcessingReceipt(runtime, input, run.id, key, owned);
+    if (owned()) return run;
   } catch (error) {
     if (owned())
       updateProcessingJob(key, {
@@ -353,6 +391,7 @@ export function queueRecordingProcessing(id: string): Promise<void> {
         !owned() ||
         local.userId !== account.user.id ||
         local.workspaceId !== account.workspace.id ||
+        local.processing === "submitted" ||
         local.status !== "finalized"
       )
         return;
@@ -420,10 +459,12 @@ export function queueRecordingProcessing(id: string): Promise<void> {
         command: input,
       });
       check();
+      const scope = { workspaceId: local.workspaceId, noteId: local.noteId, recordingId: id };
+      let acceptedRunId: string | null = null;
       if (recording.status !== "ready") {
         if (blob.size <= RECORDING_UPLOAD_PART_BYTES) {
           report({ progress: "Uploading audio…" });
-          await recordingRequest(`${root}/recordings/${id}/audio`, recordingSchema, {
+          acceptedRunId = await uploadReceipt(scope, `${root}/recordings/${id}/audio`, {
             method: "PUT",
             headers: { "Content-Type": input.mimeType },
             body: blob,
@@ -452,18 +493,17 @@ export function queueRecordingProcessing(id: string): Promise<void> {
             }
           check();
           report({ progress: "Finishing upload…" });
-          await recordingRequest(uploadRoot, recordingSchema, { method: "POST" });
+          acceptedRunId = await uploadReceipt(scope, uploadRoot, { method: "POST" });
         }
       }
       check();
-      // One run per recording: reuse the recording identity even after a lost response.
-      startAttempted = true;
-      await submitRecordingProcessing(
-        runtime,
-        { workspaceId: local.workspaceId, noteId: local.noteId, recordingId: id },
-        key,
-        owned,
-      );
+      if (acceptedRunId) {
+        await acceptProcessingReceipt(runtime, scope, acceptedRunId, key, owned);
+      } else {
+        // Old servers and already-ready legacy recordings have no upload receipt.
+        startAttempted = true;
+        await submitRecordingProcessing(runtime, scope, key, owned);
+      }
       check();
     } catch (error) {
       report({

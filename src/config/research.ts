@@ -29,7 +29,9 @@ export const researchPolicySchema = z.object({
     .default(DEFAULT_RESEARCH_MAX_RESPONSE_BYTES),
   sourceTimeoutMs: z.number().int().min(1000).max(30_000).default(10_000),
   maxRedirects: z.number().int().min(0).max(5).default(3),
-  maxOutputTokens: z.number().int().min(256).max(8192).default(2048),
+  // Full reports include per-question findings and exact citation provenance.
+  // The 2048-token extraction-era default truncated valid report JSON in V3.
+  maxOutputTokens: z.number().int().min(256).max(8192).default(8192),
   maxInputTokens: z.number().int().min(4000).max(256_000).default(64_000),
   contextWindowTokens: z.number().int().min(8000).max(512_000).default(128_000),
   extractionTimeoutMs: z.number().int().min(1000).max(180_000).default(90_000),

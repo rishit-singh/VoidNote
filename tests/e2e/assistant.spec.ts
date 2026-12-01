@@ -6,7 +6,8 @@ import { z } from "zod";
 import {
   assistantArtifactListItemSchema,
   assistantOutputLeaseSchema,
-  assistantOutputScopeSchema,
+  assistantOutputThreadScopeSchema,
+  assistantOutputMessageScopeSchema,
   assistantHistoryInputSchema,
   assistantScopeSchema,
   openAssistantThreadSchema,
@@ -42,10 +43,16 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
     commands: [] as z.infer<typeof sendAssistantTurnSchema>[],
     opens: [] as z.infer<typeof openAssistantThreadSchema>[],
     artifactReads: 0,
+    artifactListReads: 0,
     loseNextResponse: false,
     enabled: true,
     outputEnabled: false,
-    outputLeases: [] as { scope: z.infer<typeof assistantOutputScopeSchema>; ticket: string }[],
+    outputLeases: [] as {
+      scope: z.infer<typeof assistantOutputThreadScopeSchema>;
+      ticket: string;
+    }[],
+    outputMessageReads: 0,
+    historyReads: 0,
     conversationSummary: null as ConversationSummary | null,
     conversationSummaryReads: 0,
     mutationProcedures: [] as string[],
@@ -71,9 +78,9 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         state.conversationSummaryReads++;
         return ok(conversationSummarySchema.nullable().parse(state.conversationSummary));
       }
-      case "/api/assistant.outputLease": {
+      case "/api/assistant.outputThreadLease": {
         expect(request.method()).toBe("POST");
-        const scope = assistantOutputScopeSchema.parse(raw);
+        const scope = assistantOutputThreadScopeSchema.parse(raw);
         if (!state.outputEnabled) {
           return route.fulfill({
             status: 501,
@@ -88,14 +95,24 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         }
         expect(owner).toBe(true);
         expect(scope.threadId).toBe(state.thread?.id);
-        expect(scope.turnId).toBe(state.turn?.id);
-        expect(["queued", "running"]).toContain(state.turn?.status);
         const lease = assistantOutputLeaseSchema.parse({
           ticket: randomBytes(32).toString("hex"),
           expiresAt: new Date(Date.now() + 30_000).toISOString(),
         });
         state.outputLeases.push({ scope, ticket: lease.ticket });
         return ok(lease);
+      }
+      case "/api/assistant.outputMessage": {
+        expect(request.method()).toBe("GET");
+        const scope = assistantOutputMessageScopeSchema.parse(raw);
+        expect(owner).toBe(true);
+        expect(scope.threadId).toBe(state.thread?.id);
+        state.outputMessageReads++;
+        return ok(
+          state.messages.find(
+            (message) => message.turnId === scope.turnId && message.role === "assistant",
+          ) ?? null,
+        );
       }
       case "/api/assistant.availability":
         assistantScopeSchema.strict().parse(raw);
@@ -132,6 +149,7 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
           .parse(raw);
         expect(input.threadId).toBe(state.thread?.id);
         expect(owner).toBe(true);
+        state.historyReads++;
         return ok({
           thread: state.thread,
           messages: input.cursor ? state.earlierMessages : state.messages,
@@ -145,8 +163,14 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         const input = sendAssistantTurnSchema.strict().parse(raw);
         expect(owner).toBe(true);
         expect(input.threadId).toBe(state.thread?.id);
+        const replayed = state.messages.some(
+          (message) => message.turnId === input.turnId && message.role === "user",
+        );
         state.commands.push(input);
-        if (!state.turn) {
+        if (
+          !state.turn ||
+          (state.turn.id !== input.turnId && !["queued", "running"].includes(state.turn.status))
+        ) {
           state.turn = {
             id: input.turnId,
             threadId: input.threadId,
@@ -170,7 +194,16 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
           state.loseNextResponse = false;
           return route.abort("failed");
         }
-        return ok(state.turn);
+        const index = state.messages.findIndex(
+          (message) => message.turnId === input.turnId && message.role === "user",
+        );
+        return ok({
+          ...state.turn,
+          userMessage: state.messages[index],
+          acceptanceSequence: index + 1,
+          previousMessageId: state.messages[index - 1]?.id ?? null,
+          replayed,
+        });
       }
       case "/api/assistant.cancel": {
         const input = assistantScopeSchema.extend({ turnId: z.uuid() }).strict().parse(raw);
@@ -180,6 +213,7 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
       }
       case "/api/assistant.artifacts":
         assistantScopeSchema.extend({ noteId: z.uuid().optional() }).strict().parse(raw);
+        state.artifactListReads++;
         return ok(
           owner
             ? state.artifacts.map((artifact) => assistantArtifactListItemSchema.parse(artifact))
@@ -405,7 +439,10 @@ for (const width of [1440, 390]) {
     const sendSnapshot = (text: string) =>
       sockets[0]!.send(
         JSON.stringify({
-          type: "snapshot",
+          type: "reset",
+          streamId: "scrolling-output",
+          from: 0,
+          next: text.length,
           turnId: f.state.turn!.id,
           text,
         }),
@@ -479,6 +516,13 @@ for (const width of [1440, 390]) {
     await expect(draft).toContainText("Final streamed ending.");
     await expect.poll(bottomGap).toBeLessThanOrEqual(1);
     f.finish();
+    sockets[0]!.send(
+      JSON.stringify({
+        type: "terminal",
+        turnId: f.state.turn.id,
+        status: "succeeded",
+      }),
+    );
     await expect(draft).toBeHidden();
     await expect(
       panel.getByText("The team chose Friday. I saved the requested follow-up.", { exact: true }),
@@ -569,7 +613,11 @@ test("a saved derived conversation summary retains its range and sources after r
   expect(f.state.messages).toHaveLength(20);
   expect(f.state.commands).toHaveLength(0);
   expect(f.state.opens).toHaveLength(0);
-  expect(f.state.mutationProcedures).toEqual([]);
+  expect(
+    f.state.mutationProcedures.every(
+      (procedure) => procedure === "/api/assistant.outputThreadLease",
+    ),
+  ).toBe(true);
   expect(workspace.mutations).toHaveLength(0);
 });
 
@@ -640,7 +688,12 @@ test("reload replays an uncertain turn exactly and preserves newer typing; Stop 
   panel = await open();
   await expect.poll(() => state.commands.length).toBe(2);
   expect(state.commands[1]).toEqual(state.commands[0]);
-  expect(state.opens[1]).toEqual(state.opens[0]);
+  expect(
+    state.opens.every(
+      (input) =>
+        input.threadId === state.opens[0]!.threadId && input.noteId === state.opens[0]!.noteId,
+    ),
+  ).toBe(true);
   await expect(panel.getByRole("textbox", { name: "Message Assistant" })).toHaveValue(
     "Keep this next question.",
   );
@@ -702,7 +755,7 @@ test("a persisted interrupted turn remains visible after reopening", async ({
   expect(state.commands).toHaveLength(1);
 });
 
-test("provisional output replaces snapshots and reconnects read-only, then yields to saved SQL history", async ({
+test("thread output recovers with reset and yields only to targeted saved SQL messages", async ({
   page,
   workspace,
 }) => {
@@ -715,7 +768,7 @@ test("provisional output replaces snapshots and reconnects read-only, then yield
     const url = new URL(socket.url());
     const lease = f.state.outputLeases.at(-1)!;
     expect(Object.fromEntries(url.searchParams)).toEqual(lease.scope);
-    expect(socket.protocols()).toEqual(["voidnote-output-v1", lease.ticket]);
+    expect(socket.protocols()).toEqual(["voidnote-output-v2", lease.ticket]);
     socket.onMessage((message) => {
       sentMessages.push(message);
     });
@@ -732,12 +785,22 @@ test("provisional output replaces snapshots and reconnects read-only, then yield
   await expect.poll(() => sockets.length).toBe(1);
   const draft = panel.getByRole("article", { name: "Draft response — not yet saved", exact: true });
   sockets[0]!.send(
-    JSON.stringify({ type: "snapshot", turnId: f.state.turn!.id, text: "First provisional text" }),
+    JSON.stringify({
+      type: "reset",
+      streamId: "response",
+      from: 0,
+      next: 2,
+      turnId: f.state.turn!.id,
+      text: "First provisional text",
+    }),
   );
   await expect(draft.getByText("First provisional text", { exact: true })).toBeVisible();
   sockets[0]!.send(
     JSON.stringify({
-      type: "snapshot",
+      type: "reset",
+      streamId: "response",
+      from: 0,
+      next: 5,
       turnId: f.state.turn!.id,
       text: "## Replacement provisional text\n\n**Streamed safely.**",
     }),
@@ -749,38 +812,86 @@ test("provisional output replaces snapshots and reconnects read-only, then yield
   await expect(draft.getByText("First provisional text", { exact: true })).toBeHidden();
   expect(f.state.messages.filter((message) => message.role === "assistant")).toHaveLength(0);
   await sockets[0]!.close({ code: 1000 });
-  await expect(draft).toBeHidden();
+  await expect(draft).toBeVisible();
   await expect.poll(() => sockets.length).toBe(2);
   expect(f.state.outputLeases).toHaveLength(2);
   expect(f.state.outputLeases[1]!.ticket).not.toBe(f.state.outputLeases[0]!.ticket);
   sockets[1]!.send(
     JSON.stringify({
-      type: "snapshot",
+      type: "reset",
+      streamId: "response",
+      from: 0,
+      next: 8,
       turnId: f.state.turn!.id,
       text: "Renewed provisional text",
     }),
   );
   await expect(draft.getByText("Renewed provisional text", { exact: true })).toBeVisible();
-  sockets[1]!.send(
-    JSON.stringify({ type: "terminal", turnId: f.state.turn!.id, status: "succeeded" }),
-  );
-  await expect.poll(() => closed.has(sockets[1]!)).toBe(true);
+  await panel.getByRole("button", { name: "Close Ask", exact: true }).click();
+  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  await expect(draft.getByText("Renewed provisional text", { exact: true })).toBeVisible();
+  expect(sockets).toHaveLength(2);
   await expect(draft).toBeVisible();
   await expect(panel.getByText("Completed", { exact: true })).toBeHidden();
   expect(f.state.turn?.status).toBe("queued");
   expect(f.state.messages.filter((message) => message.role === "assistant")).toHaveLength(0);
+  const historyBeforeTerminal = f.state.historyReads;
   f.finish();
+  sockets[1]!.send(
+    JSON.stringify({ type: "terminal", turnId: f.state.turn!.id, status: "succeeded" }),
+  );
   await expect(
     panel.getByText("The team chose Friday. I saved the requested follow-up."),
   ).toBeVisible();
   await expect(draft).toBeHidden();
   expect(f.state.commands).toHaveLength(1);
   expect(f.state.opens).toHaveLength(1);
-  expect(sentMessages).toHaveLength(0);
+  expect(f.state.outputMessageReads).toBe(1);
+  expect(f.state.historyReads).toBe(historyBeforeTerminal);
+  expect(closed.has(sockets[1]!)).toBe(false);
+  expect(
+    sentMessages.map((message) => (JSON.parse(String(message)) as { type: string }).type),
+  ).toEqual(expect.arrayContaining(["resume", "ack"]));
+  expect(f.state.outputLeases).toHaveLength(2);
+  const historyBeforeSecondSend = f.state.historyReads;
+  await expect.poll(() => f.state.artifactListReads).toBeGreaterThan(1);
+  const artifactsBeforeSecondSend = f.state.artifactListReads;
+  await panel.getByRole("textbox", { name: "Message Assistant" }).fill("And the next decision?");
+  // These reads start after durable acknowledgement. Waiting for both responses
+  // crosses the notification wave before asserting that it excluded other reads.
+  const acceptanceRefresh = Promise.all([
+    page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/api/assistant.threads",
+    ),
+    page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/api/assistant.conversationSummary",
+    ),
+  ]);
+  await panel.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => f.state.commands.length).toBe(2);
+  await expect(panel.getByText("Queued", { exact: true })).toBeVisible();
+  await expect(panel.getByText("And the next decision?", { exact: true })).toHaveCount(1);
+  await Promise.all((await acceptanceRefresh).map((response) => response.finished()));
+  expect(f.state.opens).toHaveLength(1);
+  expect(f.state.historyReads).toBe(historyBeforeSecondSend);
+  expect(f.state.artifactListReads).toBe(artifactsBeforeSecondSend);
+  sockets[1]!.send(
+    JSON.stringify({
+      type: "reset",
+      streamId: "second-response",
+      from: 0,
+      next: 4,
+      turnId: f.state.turn!.id,
+      text: "Second turn on the same socket",
+    }),
+  );
+  await expect(draft).toContainText("Second turn on the same socket");
+  expect(sockets).toHaveLength(2);
+  expect(closed.has(sockets[1]!)).toBe(false);
   expect(f.state.outputLeases).toHaveLength(2);
 });
 
-test("Stop clears provisional output and closes its read-only socket", async ({
+test("Stop clears provisional output and retains the read-only thread socket", async ({
   page,
   workspace,
 }) => {
@@ -800,7 +911,10 @@ test("Stop clears provisional output and closes its read-only socket", async ({
   await expect.poll(() => sockets.length).toBe(1);
   sockets[0]!.send(
     JSON.stringify({
-      type: "snapshot",
+      type: "reset",
+      streamId: "cancelled-response",
+      from: 0,
+      next: 3,
       turnId: f.state.turn!.id,
       text: "This is still provisional",
     }),
@@ -809,7 +923,7 @@ test("Stop clears provisional output and closes its read-only socket", async ({
   await expect(draft).toBeVisible();
   await panel.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(draft).toBeHidden();
-  await expect.poll(() => closed).toBe(true);
+  expect(closed).toBe(false);
   await expect.poll(() => f.state.turn?.status).toBe("cancelled");
   expect(f.state.commands).toHaveLength(1);
   expect(f.state.messages.filter((message) => message.role === "assistant")).toHaveLength(0);

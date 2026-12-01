@@ -1,5 +1,27 @@
 # Guidance changes
 
+## 2026-11-29 — Grounded implementation planning
+
+- Linked the canonical planning skill: preserve approved product destinations,
+  reconcile old/new contracts and consumers, and state exact implementation
+  owners before editing. Avoid duplicating its planning rules here.
+
+## 2026-11-29 — Provider request construction in the target runtime
+
+- Hosted Firecrawl retrieval failed before network I/O because Workers rejects
+  `redirect: "error"`, while mocked fetch tests accepted it. Provider transport
+  checks should exercise request construction in the target runtime, retaining
+  a controlled outbound service for deterministic assertions.
+
+## 2026-11-28 — Explicit failure ownership and safe reporting
+
+- Reconciled failure handling: unexpected errors propagate or reach an identified
+  reporter; expected fallbacks are classified, best-effort failures remain visible,
+  and reporting avoids sensitive payloads and duplicate logs.
+- Added a lightweight AST audit for review candidates rather than a blanket
+  swallowed-error lint rule, which would misclassify parsers and cancellation/
+  telemetry boundaries. See `bun scripts/audit-swallowed-errors.ts`.
+
 ## 2026-11-23 — Server defaults and explicit field clears
 
 - Numbered-title review reproduced an initial save overwriting a newer title clear

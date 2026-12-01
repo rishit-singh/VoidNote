@@ -5,9 +5,11 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { dispatchResearchItem } from "@/ai/research";
 import { readResearchPolicy } from "@/config/research";
 import type { RequestResearch, ResearchBatch } from "@/contracts/research";
+import type { ContactResearchHistoryEntry } from "@/contracts/research/contact-history";
 import type { Principal } from "@/contracts/workspace";
 import { withDatabase } from "@/db/client";
-import { createResearchRepository } from "@/db/research";
+import { createContactResearchHistoryRepository, createResearchRepository } from "@/db/research";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 function environment() {
   return getCloudflareContext().env;
@@ -51,9 +53,17 @@ function notify(batch: ResearchBatch) {
 
   ctx.waitUntil(
     work.then((results) => {
-      if (results.some((result) => result.status === "rejected")) {
-        console.warn("Research runtime notification deferred.");
-      }
+      results.forEach((result) => {
+        if (result.status === "rejected") {
+          reportDiagnostic({
+            operation: "contact_research.dispatch",
+            outcome: "deferred",
+            error: result.reason,
+            scope: { workspaceId: batch.workspaceId },
+            details: { stage: "item_dispatch" },
+          });
+        }
+      });
     }),
   );
 }
@@ -74,6 +84,16 @@ export function readContactResearch(principal: Principal, workspaceId: string, b
 
 export function listContactResearch(principal: Principal, workspaceId: string, personId?: string) {
   return repository((repo) => repo.list(principal, workspaceId, personId));
+}
+
+export async function listContactResearchHistory(
+  principal: Principal,
+  workspaceId: string,
+  personId: string,
+): Promise<ContactResearchHistoryEntry[]> {
+  return withDatabase((db) =>
+    createContactResearchHistoryRepository(db).list(principal, workspaceId, personId),
+  );
 }
 
 export async function cancelContactResearch(

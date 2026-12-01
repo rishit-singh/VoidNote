@@ -279,6 +279,9 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
       if (name === "@/db/assistant") {
         return { createAssistantRepository: unexpectedRuntimeService };
       }
+      if (name === "@/db/research") {
+        return { readSummaryResearchStatus: unexpectedRuntimeService };
+      }
       if (name === "@/db/activity") {
         return {
           createActivityRepository: () => ({
@@ -538,6 +541,26 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     assert.deepEqual(await response.json(), { result: { data: [] } });
     assert.equal(serviceCalls, 1);
     assert.equal(authentications, 1);
+  });
+
+  void it("rejects externally supplied Summary origins before research admission", async () => {
+    const response = await handle(
+      request(
+        "researchRuns.request",
+        {
+          workspaceId,
+          commandId: runId,
+          question: "An unrelated question with borrowed Summary provenance",
+          discoverSources: true,
+          summaryOrigin: { summaryId: noteId, snapshotId: noteId, targetKeys: ["r1"] },
+        },
+        true,
+      ),
+    );
+    assert.equal(response.status, 400);
+    assert.equal(authentications, 1);
+    assert.equal(opened, 0);
+    assert.deepEqual(calls, []);
   });
 
   void it("rejects unauthenticated research run requests and reads before runtime services", async () => {
@@ -820,9 +843,31 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     repositoryResult = () => {
       throw new Error("postgres credentials/private query");
     };
-    const failed = await handle(request("workspace.session"));
+    const reported: unknown[][] = [];
+    const originalConsoleError = console.error;
+    let failed: Response | undefined;
+    try {
+      console.error = (...args: unknown[]) => {
+        reported.push(args);
+      };
+      failed = await handle(request("workspace.session"));
+    } finally {
+      console.error = originalConsoleError;
+    }
+    assert.ok(failed);
     assert.equal(failed.status, 500);
     assert.doesNotMatch(await failed.text(), /credentials|private query|stack/);
+    assert.equal(
+      reported.filter(
+        ([prefix, diagnostic]) =>
+          prefix === "[voidnote:diagnostic]" &&
+          typeof diagnostic === "object" &&
+          diagnostic !== null &&
+          "operation" in diagnostic &&
+          diagnostic.operation === "trpc.workspace.session",
+      ).length,
+      1,
+    );
     assert.equal(opened, closed);
   });
 

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 
 import { eventPolicy, eventRetrySeconds } from "../../config/events";
+import { captureTraceContext } from "../../telemetry/context";
 import {
   activityItemSchema,
   applicationEventInputSchema,
@@ -20,7 +21,13 @@ export async function appendApplicationEvent(tx: Transaction, value: Application
   const event = applicationEventInputSchema.parse(value);
   const [inserted] = await tx
     .insert(applicationEvents)
-    .values({ workspaceId: event.workspaceId, id: event.id, type: event.type, payload: event })
+    .values({
+      workspaceId: event.workspaceId,
+      id: event.id,
+      type: event.type,
+      payload: event,
+      traceContext: captureTraceContext(),
+    })
     .onConflictDoNothing()
     .returning({ id: applicationEvents.id });
 
@@ -47,9 +54,17 @@ export async function appendApplicationEvent(tx: Transaction, value: Application
     return;
   }
 
-  const subscribers: Array<"activity-v1" | "automatic-summary-v1"> = ["activity-v1"];
+  const subscribers: Array<
+    "activity-v1" | "automatic-summary-v1" | "automatic-research-v1" | "research-memory-v1"
+  > = ["activity-v1"];
   if (event.type === "transcript.ready" || event.type === "transcript.corrected") {
     subscribers.push("automatic-summary-v1");
+  }
+  if (event.type === "summary.published") {
+    subscribers.push("automatic-research-v1");
+  }
+  if (event.type === "research.completed" && event.runId) {
+    subscribers.push("research-memory-v1");
   }
   await tx.insert(eventDeliveries).values(
     subscribers.map((subscriber) => ({
@@ -303,6 +318,7 @@ export function createActivityRepository(db: Database) {
           leaseId,
           attempts: row.attempts + 1,
           event: applicationEventInputSchema.parse(event.payload),
+          traceContext: event.traceContext,
         };
       });
     },

@@ -11,7 +11,7 @@ type OutputSession = Parameters<typeof observeAssistantOutput>[0];
 type Handlers = Parameters<OutputSession["connect"]>[2];
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function fixture(lease?: OutputSession["lease"]) {
+function fixture(lease?: OutputSession["lease"], onTerminal?: OutputSession["onTerminal"]) {
   let now = Date.parse("2026-11-25T12:00:00.000Z");
   let timerId = 0;
   const timers = new Map<number, { at: number; callback: () => void }>();
@@ -53,9 +53,11 @@ function fixture(lease?: OutputSession["lease"]) {
       state.text = text;
       texts.push(text);
     },
-    onTerminal: () => {
-      state.terminals++;
-    },
+    onTerminal:
+      onTerminal ??
+      (() => {
+        state.terminals++;
+      }),
   });
   return {
     scope,
@@ -181,6 +183,28 @@ void it("terminal success only refreshes saved records; failure/cancellation/int
     } finally {
       f.stop();
     }
+  }
+});
+
+void it("reports a failed terminal refresh without reopening or failing the output session", async () => {
+  const originalError = console.error;
+  const reports: unknown[][] = [];
+  console.error = (...args: unknown[]) => reports.push(args);
+  const f = fixture(undefined, () => Promise.reject(new Error("refresh failed")));
+  try {
+    await flush();
+    f.terminal("succeeded");
+    await flush();
+    assert.equal(f.sockets[0]!.closed, true);
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0]![0], "[voidnote:diagnostic]");
+    assert.equal(
+      (reports[0]![1] as { operation: string }).operation,
+      "assistant-output.terminal-refresh",
+    );
+  } finally {
+    f.stop();
+    console.error = originalError;
   }
 });
 

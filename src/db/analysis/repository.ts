@@ -9,6 +9,8 @@ import {
   summaryContextSchema,
 } from "../../ai/context";
 import { type SummaryPolicy, summaryPolicySchema } from "../../ai/runtime";
+import { containsDisplayName } from "../../ai/summary/draft";
+import { StaleSummarySourceError, SummaryCapacityError } from "../../ai/summary/preparation";
 import {
   type AnalysisJob,
   analysisJobSchema,
@@ -23,7 +25,13 @@ import {
   type SummaryOverview,
   type TranscriptVersion,
 } from "../../contracts/analysis";
+import {
+  type SummaryResearchTargets,
+  summaryResearchTargetsSchema,
+} from "../../contracts/analysis/research-targets";
+import { summaryUsesMentionProfiles } from "../../contracts/analysis/summaries";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
+import { captureTraceContext } from "../../telemetry/context";
 import { appendApplicationEvent } from "../activity";
 import type { Database } from "../repository";
 import {
@@ -339,22 +347,46 @@ async function terminal(
   return updated!;
 }
 
-async function lockProfiles(tx: Transaction, workspaceId: string, personIds: string[]) {
-  if (!personIds.length) {
-    return [];
-  }
+const maxSnapshotProfiles = 100;
 
-  return tx
-    .select({
-      personId: people.id,
-      revision: people.revision,
-      deletedAt: people.deletedAt,
-      bytes: sql<number>`octet_length(${people.displayName}) + octet_length(${people.description})`,
-    })
-    .from(people)
-    .where(and(eq(people.workspaceId, workspaceId), inArray(people.id, personIds)))
-    .orderBy(asc(people.id))
-    .for("share");
+/** Count all live namesakes before the candidate limit. A literal substring is
+ * only a SQL prefilter: the full name must occur within one passage at Unicode
+ * word boundaries before its profile can enter the snapshot. */
+async function transcriptProfileCandidates(
+  tx: Transaction,
+  workspaceId: string,
+  assignedIds: string[],
+  passages: EvidencePassage[],
+) {
+  const transcript = passages.map((passage) => passage.text).join("\n");
+  const assigned = inArray(people.id, assignedIds);
+  const candidates = await tx.execute<{
+    id: string;
+    revision: number;
+    name: string;
+    ambiguous: boolean;
+    assigned: boolean;
+  }>(sql`
+    with names as (
+      select ${people.id} as id, ${people.revision} as revision, ${people.displayName} as name,
+        ${assigned} as assigned,
+        count(*) over (partition by lower(normalize(btrim(regexp_replace(
+          ${people.displayName}, '[[:space:]]+', ' ', 'g'
+        )), NFC))) > 1 as ambiguous,
+        octet_length(${people.description}) as description_bytes
+      from ${people}
+      where ${people.workspaceId} = ${workspaceId} and ${people.deletedAt} is null
+    )
+    select id, revision, name, ambiguous, assigned from names
+    where assigned or (not ambiguous and name <> '' and strpos(${transcript}, name) > 0)
+    order by assigned desc, description_bytes, id
+    limit ${maxSnapshotProfiles + assignedIds.length}
+  `);
+
+  return candidates.filter(
+    (row) =>
+      row.assigned || passages.some((passage) => containsDisplayName(passage.text, row.name)),
+  );
 }
 
 async function referenceCurrent(tx: Transaction, locked: LockedJob, reference: ContextReference) {
@@ -367,13 +399,47 @@ async function referenceCurrent(tx: Transaction, locked: LockedJob, reference: C
     return false;
   }
 
-  const rows = await lockProfiles(
-    tx,
-    locked.job.workspaceId,
-    reference.profiles.map((profile) => profile.personId),
-  );
+  if (!reference.profiles.length) {
+    return true;
+  }
+
+  const rows = await tx
+    .select({ personId: people.id, revision: people.revision, deletedAt: people.deletedAt })
+    .from(people)
+    .where(
+      and(
+        eq(people.workspaceId, locked.job.workspaceId),
+        inArray(
+          people.id,
+          reference.profiles.map((profile) => profile.personId),
+        ),
+      ),
+    )
+    .orderBy(asc(people.id))
+    .for("share");
 
   return rows.every((row) => row.deletedAt === null) && sameProfiles(rows, reference.profiles);
+}
+
+/** Claim and source checks share the publication lock order and one transaction.
+ * Checking receipts first preserves an uncertain submission even if the source
+ * has since changed. A rejected fresh claim rolls back with this transaction. */
+export async function claimCurrentSummary(
+  tx: Transaction,
+  workspaceId: string,
+  jobId: string,
+  claim: (policy: SummaryPolicy) => Promise<void>,
+) {
+  const locked = await lockJob(tx, workspaceId, jobId);
+  requireAvailable(locked);
+  if (!active(locked.job) || !locked.job.context) {
+    throw new WorkspaceError("conflict", "Summary execution is not active with pinned evidence.");
+  }
+
+  await claim(locked.job.policy);
+  if (!(await referenceCurrent(tx, locked, locked.job.context))) {
+    throw new StaleSummarySourceError();
+  }
 }
 
 async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryContext> {
@@ -405,15 +471,16 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
         run.correctionsMaterializedAt ? eq(transcriptSegments.active, true) : undefined,
       ),
     );
-  if (!size || size.count === 0 || size.count > policy.maxPassages) {
-    throw new WorkspaceError(
-      "conflict",
-      "Transcript exceeds the complete-context passage budget or is empty.",
-    );
+  if (!size || size.count === 0) {
+    throw new WorkspaceError("not_found", "The transcript has no passages.");
+  }
+
+  if (size.count > policy.maxPassages) {
+    throw new SummaryCapacityError("passage count", size.count, policy.maxPassages);
   }
 
   if (size.bytes > policy.maxContextBytes) {
-    throw new WorkspaceError("conflict", "Transcript exceeds the complete-context byte budget.");
+    throw new SummaryCapacityError("transcript bytes", size.bytes, policy.maxContextBytes);
   }
 
   let passages: EvidencePassage[];
@@ -494,43 +561,17 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
     );
   }
 
-  const personIds = [
+  const assignedIds = [
     ...new Set(
       passages.flatMap((passage) =>
         passage.assignment.kind === "person" ? [passage.assignment.personId] : [],
       ),
     ),
   ];
-  if (personIds.length > 100) {
-    throw new WorkspaceError("conflict", "Transcript exceeds the complete-context profile budget.");
+  if (assignedIds.length > maxSnapshotProfiles) {
+    throw new SummaryCapacityError("profile count", assignedIds.length, maxSnapshotProfiles);
   }
 
-  // Lock only metadata and byte lengths first, so authored descriptions are not
-  // transferred until their combined size is known to fit the pinned budget.
-  const profileMetadata = await lockProfiles(tx, job.workspaceId, personIds);
-  if (profileMetadata.length !== personIds.length || profileMetadata.some((row) => row.deletedAt)) {
-    throw new WorkspaceError("conflict", "A referenced person is unavailable.");
-  }
-
-  if (
-    profileMetadata.reduce((bytes, profile) => bytes + profile.bytes, size.bytes) >
-    policy.maxContextBytes
-  ) {
-    throw new WorkspaceError("conflict", "Profiles exceed the complete-context byte budget.");
-  }
-
-  const profileRows = personIds.length
-    ? await tx
-        .select({
-          personId: people.id,
-          revision: people.revision,
-          displayName: people.displayName,
-          authoredDescription: people.description,
-        })
-        .from(people)
-        .where(and(eq(people.workspaceId, job.workspaceId), inArray(people.id, personIds)))
-        .orderBy(asc(people.id))
-    : [];
   const context = summaryContextSchema.parse({
     schemaVersion: 1,
     snapshotId: job.id,
@@ -539,21 +580,189 @@ async function contextFor(tx: Transaction, locked: LockedJob): Promise<SummaryCo
     noteRevision: note.revision,
     title: note.title,
     passages,
-    people: profileRows.map(({ personId, revision, displayName, authoredDescription }) => ({
-      personId,
-      revision,
-      displayName,
-      authoredDescription,
-    })),
+    people: [],
     agenda: null,
     relatedConversations: [],
     coverage: { complete: true, passageCount: passages.length },
   });
-  if (new TextEncoder().encode(JSON.stringify(context)).byteLength > policy.maxContextBytes) {
-    throw new WorkspaceError("conflict", "Transcript exceeds the complete-context byte budget.");
+  const encoder = new TextEncoder();
+  let contextBytes = encoder.encode(JSON.stringify(context)).byteLength;
+  if (contextBytes > policy.maxContextBytes) {
+    throw new SummaryCapacityError("snapshot bytes", contextBytes, policy.maxContextBytes);
   }
 
-  return context;
+  const candidates = summaryUsesMentionProfiles(policy.promptVersion)
+    ? await transcriptProfileCandidates(tx, job.workspaceId, assignedIds, passages)
+    : [];
+  const mentions = new Map(candidates.map((candidate) => [candidate.id, candidate]));
+  const candidateIds = [...new Set([...assignedIds, ...mentions.keys()])];
+  if (!candidateIds.length) {
+    return context;
+  }
+
+  // Lock all selected rows together in ID order. Size escaped descriptions
+  // server-side; only transfer the ones known to fit the actual JSON budget.
+  const metadata = await tx
+    .select({
+      personId: people.id,
+      revision: people.revision,
+      displayName: people.displayName,
+      deletedAt: people.deletedAt,
+      descriptionBytes: sql<number>`octet_length(to_json(${people.description})::text) - 2`,
+    })
+    .from(people)
+    .where(and(eq(people.workspaceId, job.workspaceId), inArray(people.id, candidateIds)))
+    .orderBy(asc(people.id))
+    .for("share");
+  const assigned = new Set(assignedIds);
+  // Discovery sees one READ COMMITTED statement snapshot. Reuse that decision
+  // only for the same live row revision under lock; an optional edit or delete
+  // needn't invalidate independent transcript evidence. Required rows cannot drop.
+  const available = metadata.filter(
+    (row) =>
+      !row.deletedAt &&
+      (!summaryUsesMentionProfiles(policy.promptVersion) ||
+        mentions.get(row.personId)?.revision === row.revision),
+  );
+  if (available.filter((row) => assigned.has(row.personId)).length !== assigned.size) {
+    throw new WorkspaceError("conflict", "A referenced person changed or is unavailable.");
+  }
+
+  const profiles = available.map(({ personId, displayName, revision, descriptionBytes }) => {
+    const profile = {
+      personId,
+      revision,
+      displayName,
+      ...(mentions.get(personId)?.ambiguous ? { mentionAmbiguous: true as const } : {}),
+      authoredDescription: "",
+    };
+
+    return {
+      profile,
+      required: assigned.has(personId),
+      bytes: encoder.encode(JSON.stringify(profile)).byteLength + descriptionBytes,
+    };
+  });
+  // Mandatory assignments first, then fit as many optional mentions as possible.
+  // Stable sort preserves the locked ID order on ties.
+  profiles.sort((a, b) => Number(b.required) - Number(a.required) || a.bytes - b.bytes);
+  for (const { profile, required, bytes } of profiles) {
+    const nextBytes = contextBytes + bytes + Number(context.people.length > 0);
+    if (nextBytes > policy.maxContextBytes || context.people.length === maxSnapshotProfiles) {
+      if (required) {
+        throw new SummaryCapacityError("snapshot bytes", nextBytes, policy.maxContextBytes);
+      }
+
+      break;
+    }
+
+    context.people.push(profile);
+    contextBytes = nextBytes;
+  }
+
+  if (context.people.length) {
+    const selected = new Map(context.people.map((profile) => [profile.personId, profile]));
+    const descriptions = await tx
+      .select({ personId: people.id, description: people.description })
+      .from(people)
+      .where(and(eq(people.workspaceId, job.workspaceId), inArray(people.id, [...selected.keys()])))
+      .orderBy(asc(people.id));
+    context.people = descriptions.map(({ personId, description }) => ({
+      ...selected.get(personId)!,
+      authoredDescription: description,
+    }));
+  }
+
+  // Preserve the schema validation and canonical field order of historical snapshots.
+  return summaryContextSchema.parse(context);
+}
+
+/** Use inside the caller's publication/admission transaction to retain the source fence. */
+export async function loadSummaryResearchSource(
+  tx: Transaction,
+  principal: Principal,
+  workspaceId: string,
+  summaryId: string,
+  requireCurrent = true,
+) {
+  const denied = await membershipError(tx, principal, workspaceId);
+  if (denied) {
+    throw denied;
+  }
+
+  const [summary] = await tx
+    .select()
+    .from(noteSummaries)
+    .where(
+      and(
+        eq(noteSummaries.workspaceId, workspaceId),
+        eq(noteSummaries.id, idSchema.parse(summaryId)),
+      ),
+    )
+    .limit(1);
+  if (!summary) {
+    throw new WorkspaceError("not_found", "Summary is unavailable.");
+  }
+
+  const locked = await lockJob(tx, workspaceId, summary.jobId, principal);
+  requireAvailable(locked);
+  const reference = contextReferenceSchema.parse(locked.job.context);
+  const [latest] = await tx
+    .select({ id: noteSummaries.id })
+    .from(noteSummaries)
+    .where(
+      and(eq(noteSummaries.workspaceId, workspaceId), eq(noteSummaries.noteId, summary.noteId)),
+    )
+    .orderBy(desc(noteSummaries.version))
+    .limit(1);
+  if (
+    requireCurrent &&
+    (locked.job.status !== "succeeded" ||
+      latest?.id !== summaryId ||
+      !(await referenceCurrent(tx, locked, reference)))
+  ) {
+    throw new WorkspaceError("conflict", "Summary research source is stale.");
+  }
+
+  return {
+    summary: publicSummary(summary),
+    reference,
+    maxContextBytes: summaryPolicySchema.parse(locked.job.policy).maxContextBytes,
+    researchTargets: summary.researchTargets
+      ? summaryResearchTargetsSchema.parse(summary.researchTargets)
+      : null,
+  };
+}
+
+/** Call within the owning run transaction before admission or publication.
+ * Acquire this source fence before research/person mutation locks, matching
+ * Summary publication's note -> transcript -> analysis -> profile lock order.
+ */
+export async function isSummaryResearchSourceCurrent(
+  tx: Transaction,
+  principal: Principal,
+  workspaceId: string,
+  origin: { summaryId: string; snapshotId: string; targetKeys: string[] },
+) {
+  try {
+    const source = await loadSummaryResearchSource(tx, principal, workspaceId, origin.summaryId);
+    const keys = new Set(source.researchTargets?.claims.map((claim) => claim.key));
+
+    return (
+      source.reference.snapshotId === origin.snapshotId &&
+      origin.targetKeys.length > 0 &&
+      origin.targetKeys.every((key) => keys.has(key))
+    );
+  } catch (error) {
+    if (
+      error instanceof WorkspaceError &&
+      ["not_found", "forbidden", "conflict"].includes(error.code)
+    ) {
+      return false;
+    }
+
+    throw error;
+  }
 }
 
 export function createAnalysisRepository(db: Database) {
@@ -836,6 +1045,7 @@ export function createAnalysisRepository(db: Database) {
               generation: run.transcriptGeneration,
             },
             policy: summaryPolicySchema.parse(policy),
+            traceContext: captureTraceContext(),
           })
           .onConflictDoNothing();
         const [job] = await tx
@@ -1080,6 +1290,19 @@ export function createAnalysisRepository(db: Database) {
           throw new WorkspaceError("conflict", "Analysis context is already pinned.");
         }
 
+        if (locked.job.context && summaryUsesMentionProfiles(locked.job.policy.promptVersion)) {
+          // A replay checks the original pin. People subsequently added to the
+          // workspace cannot change the membership of an immutable snapshot.
+          if (!active(locked.job) || !(await referenceCurrent(tx, locked, reference))) {
+            throw new WorkspaceError(
+              "conflict",
+              "The pinned analysis context is no longer current.",
+            );
+          }
+
+          return locked.job.context;
+        }
+
         const context = await contextFor(tx, locked);
         const checksum = createHash("sha256").update(JSON.stringify(context)).digest("hex");
         if (
@@ -1111,6 +1334,7 @@ export function createAnalysisRepository(db: Database) {
       jobId: string,
       value: ContextReference,
       valueAnalysis: SummaryAnalysis,
+      researchTargets: SummaryResearchTargets | null = null,
     ): Promise<SavedSummary | null> {
       return db.transaction(async (tx) => {
         const locked = await lockJob(tx, workspaceId, jobId);
@@ -1173,6 +1397,9 @@ export function createAnalysisRepository(db: Database) {
             snapshotId: reference.snapshotId,
             source: locked.job.source,
             analysis,
+            researchTargets: researchTargets
+              ? summaryResearchTargetsSchema.parse(researchTargets)
+              : null,
             provenance: {
               model: policy.model,
               promptVersion: policy.promptVersion,

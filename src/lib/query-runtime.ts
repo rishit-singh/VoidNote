@@ -9,6 +9,9 @@ import { RPC_BASE_PATH } from "@/config/api";
 import { queryPolicy } from "@/config/query";
 import type { ActivityItem } from "@/contracts/activity";
 import type { AppRouter } from "@/contracts/rpc";
+import { disposeAssistantOutputRuntime } from "@/queries/assistant-output";
+import { invalidateResearchRunQueries } from "@/queries/research-run-invalidation";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 import { ApiError, asApiError } from "./api-error";
 
@@ -74,6 +77,7 @@ export function getQueryRuntime(): QueryRuntime {
     const previous = browserRuntime;
     browserRuntime = createQueryRuntime(identity);
     if (previous) {
+      disposeAssistantOutputRuntime(previous);
       void previous.queryClient.cancelQueries();
       previous.queryClient.clear();
     }
@@ -98,6 +102,7 @@ const changeSchema = z.object({
   id: z.uuid().optional(),
   noteId: z.uuid().optional(),
   runId: z.uuid().optional(),
+  kind: z.literal("turn-accepted").optional(),
 });
 
 type Change = z.infer<typeof changeSchema>;
@@ -120,30 +125,28 @@ function invalidate(runtime: QueryRuntime, change: Change, detailUpdated = false
   const scope = { workspaceId: change.workspaceId };
 
   if (change.resource === "researchRuns") {
+    return invalidateResearchRunQueries(
+      runtime,
+      change.workspaceId,
+      change.id ? [change.id] : undefined,
+      () => runtime === getQueryRuntime(),
+    );
+  }
+
+  if (change.resource === "research") {
+    const input = {
+      ...scope,
+      ...(change.id ? { personId: change.id } : {}),
+    };
+
     const filters: QueryFilters[] = [
-      trpc.researchRuns.list.queryFilter(scope),
-      trpc.researchRuns.get.queryFilter({
-        ...scope,
-        ...(change.id ? { runId: change.id } : {}),
-      }),
+      trpc.research.list.queryFilter(input),
+      trpc.research.contactHistory.queryFilter(input),
     ];
 
     return Promise.all(filters.map((filter) => cache.cancelQueries(filter))).then(async () => {
       if (runtime === getQueryRuntime()) {
         await Promise.all(filters.map((filter) => cache.invalidateQueries(filter)));
-      }
-    });
-  }
-
-  if (change.resource === "research") {
-    const filter = trpc.research.list.queryFilter({
-      ...scope,
-      ...(change.id ? { personId: change.id } : {}),
-    });
-
-    return cache.cancelQueries(filter).then(async () => {
-      if (runtime === getQueryRuntime()) {
-        await cache.invalidateQueries(filter);
       }
     });
   }
@@ -162,22 +165,30 @@ function invalidate(runtime: QueryRuntime, change: Change, detailUpdated = false
               ...scope,
               ...(change.noteId ? { noteId: change.noteId } : {}),
             }),
-            trpc.assistant.history.queryFilter({
-              ...scope,
-              ...(change.id ? { threadId: change.id } : {}),
-            }),
-            trpc.assistant.history.infiniteQueryFilter({
-              ...scope,
-              ...(change.id ? { threadId: change.id } : {}),
-            }),
+            ...(change.kind === "turn-accepted" && detailUpdated
+              ? []
+              : [
+                  trpc.assistant.history.queryFilter({
+                    ...scope,
+                    ...(change.id ? { threadId: change.id } : {}),
+                  }),
+                  trpc.assistant.history.infiniteQueryFilter({
+                    ...scope,
+                    ...(change.id ? { threadId: change.id } : {}),
+                  }),
+                ]),
             trpc.assistant.conversationSummary.queryFilter({
               ...scope,
               ...(change.id ? { threadId: change.id } : {}),
             }),
-            trpc.assistant.artifacts.queryFilter({
-              ...scope,
-              ...(change.noteId ? { noteId: change.noteId } : {}),
-            }),
+            ...(change.kind === "turn-accepted"
+              ? []
+              : [
+                  trpc.assistant.artifacts.queryFilter({
+                    ...scope,
+                    ...(change.noteId ? { noteId: change.noteId } : {}),
+                  }),
+                ]),
           ];
 
     return Promise.all(
@@ -362,7 +373,23 @@ export async function notifyQueryChange(
 
   const change = changeSchema.parse({ resource, ...input });
   channel?.postMessage({ userId: runtime.identity.userId, change });
-  await invalidate(runtime, change, detailUpdated);
+  try {
+    await invalidate(runtime, change, detailUpdated);
+  } catch (error) {
+    reportDiagnostic({
+      operation: "query.invalidate",
+      outcome: "failed",
+      error,
+      scope: {
+        workspaceId: change.workspaceId,
+        ...(change.id ? { operationId: change.id } : {}),
+        ...(change.noteId ? { noteId: change.noteId } : {}),
+        ...(change.runId ? { runId: change.runId } : {}),
+      },
+      details: { reason: change.resource },
+    });
+    throw error;
+  }
 }
 
 /** Saved events are invalidation hints; authorized queries still own the records. */
@@ -410,6 +437,10 @@ export async function applyActivityChanges(
       case "research.failed":
         if (item.runId) {
           add("researchRuns", item.runId);
+          if (item.personId) {
+            add("research", item.personId);
+            add("contacts", item.personId);
+          }
         } else {
           add("research", item.personId ?? undefined);
           add("contacts", item.personId ?? undefined);
@@ -420,7 +451,56 @@ export async function applyActivityChanges(
   }
 
   // Each browser receives its own feed; avoid rebroadcasting the same page.
-  await Promise.all([...changes.values()].map((change) => invalidate(runtime, change)));
+  const runChanges = [...changes.values()].filter((change) => change.resource === "researchRuns");
+  if (runChanges.length) {
+    for (const [key, change] of changes) {
+      if (change.resource === "researchRuns") {
+        changes.delete(key);
+      }
+    }
+  }
+
+  const refreshes = [...changes.values()].map(async (change) => {
+    try {
+      await invalidate(runtime, change);
+    } catch (error) {
+      reportDiagnostic({
+        operation: "query.activity-invalidate",
+        outcome: "failed",
+        error,
+        scope: {
+          workspaceId,
+          ...(change.id ? { operationId: change.id } : {}),
+          ...(change.noteId ? { noteId: change.noteId } : {}),
+          ...(change.runId ? { runId: change.runId } : {}),
+        },
+        details: { reason: change.resource },
+      });
+      throw error;
+    }
+  });
+
+  if (runChanges.length) {
+    refreshes.push(
+      invalidateResearchRunQueries(
+        runtime,
+        workspaceId,
+        runChanges.flatMap((change) => (change.id ? [change.id] : [])),
+        () => runtime === getQueryRuntime(),
+      ).catch((error: unknown) => {
+        reportDiagnostic({
+          operation: "query.activity-invalidate",
+          outcome: "failed",
+          error,
+          scope: { workspaceId },
+          details: { reason: "researchRuns" },
+        });
+        throw error;
+      }),
+    );
+  }
+
+  await Promise.all(refreshes);
 }
 
 /** Only the persistent provider owns the cross-tab listener. Messages carry no records. */
@@ -445,7 +525,20 @@ export function watchQueryChanges() {
       return;
     }
 
-    void invalidate(runtime, parsed.data.change);
+    void invalidate(runtime, parsed.data.change).catch((error: unknown) => {
+      reportDiagnostic({
+        operation: "query.broadcast-invalidate",
+        outcome: "failed",
+        error,
+        scope: {
+          workspaceId: parsed.data.change.workspaceId,
+          ...(parsed.data.change.id ? { operationId: parsed.data.change.id } : {}),
+          ...(parsed.data.change.noteId ? { noteId: parsed.data.change.noteId } : {}),
+          ...(parsed.data.change.runId ? { runId: parsed.data.change.runId } : {}),
+        },
+        details: { reason: parsed.data.change.resource },
+      });
+    });
   };
 
   return () => {

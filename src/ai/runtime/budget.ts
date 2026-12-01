@@ -1,3 +1,7 @@
+import { summaryUsesExcerptIds } from "../../contracts/analysis/summaries";
+import { WorkspaceError } from "../../contracts/workspace";
+import { estimateInferenceInputTokens } from "../inference/pricing";
+import { SummaryCapacityError } from "../summary/preparation";
 import type { SummaryPolicy } from "./policy";
 
 // Checked 2026-11-23 against the Cloudflare model entry. Reserve the entire
@@ -15,15 +19,22 @@ export type SummaryUsage = { inputTokens: number; outputTokens: number };
 // Conservative text-only estimate: one token per UTF-8 byte of the final SDK
 // prompt + tool schemas, plus room for provider chat/tool framing. This is an
 // admission estimate, not a tokenizer or a provider-side dollar cap.
-const REQUEST_FRAMING_TOKENS = 2048;
+export function summaryInputTokenBound(
+  request: { prompt: unknown; tools?: unknown },
+  policy?: Pick<SummaryPolicy, "promptVersion" | "model" | "maxOutputTokens">,
+): number {
+  const compact = policy && summaryUsesExcerptIds(policy.promptVersion);
+  if (compact && policy.model !== summaryBudgetPricing.model) {
+    throw new WorkspaceError(
+      "conflict",
+      "The selected Summary model has no configured input window.",
+    );
+  }
 
-export function summaryInputTokenBound(request: { prompt: unknown; tools?: unknown }): number {
-  const bytes = new TextEncoder().encode(
-    JSON.stringify({ prompt: request.prompt, tools: request.tools }),
-  ).byteLength;
-  const bound = bytes + REQUEST_FRAMING_TOKENS;
-  if (bound > summaryBudgetPricing.contextWindowTokens) {
-    throw new Error("Summary request exceeds the supported input allowance.");
+  const bound = estimateInferenceInputTokens(request);
+  const limit = summaryBudgetPricing.contextWindowTokens - (compact ? policy.maxOutputTokens : 0);
+  if (bound > limit) {
+    throw new SummaryCapacityError("model input token bound", bound, limit);
   }
 
   return bound;

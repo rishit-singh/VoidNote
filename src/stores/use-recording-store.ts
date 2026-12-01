@@ -13,6 +13,7 @@ import type { LocalRecordingSession } from "@/lib/recording-schemas";
 import { withCaptureLock } from "@/lib/recorder";
 import { useNoteStore } from "@/stores/use-note-store";
 import type { RecoveryHydration } from "@/stores/workspace-recovery";
+import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 export function isOwnedSession(session: LocalRecordingSession) {
   const state = useNoteStore.getState();
@@ -181,6 +182,14 @@ export const useRecordingStore = create<RecordingStore>((set, get) => {
             return { sessions: merged, error: null, hydration: "ready", hydratedEpoch: epoch };
           });
         } catch (error) {
+          if (useNoteStore.getState().epoch === epoch) {
+            reportDiagnostic({
+              operation: "recording.hydrate",
+              outcome: "failed",
+              error,
+              scope: { workspaceId: owner.workspace.id },
+            });
+          }
           if (useNoteStore.getState().epoch === epoch)
             set({
               hydration: "error",
@@ -216,6 +225,17 @@ export const useRecordingStore = create<RecordingStore>((set, get) => {
           });
         });
       } catch (error) {
+        if (useNoteStore.getState().epoch === epoch) {
+          reportDiagnostic({
+            operation: "recording.discard",
+            outcome: "failed",
+            error,
+            scope: {
+              workspaceId: get().sessions[id]?.workspaceId,
+              noteId: get().sessions[id]?.noteId,
+            },
+          });
+        }
         if (useNoteStore.getState().epoch === epoch)
           set({
             error: error instanceof Error ? error.message : "Local audio could not be discarded.",

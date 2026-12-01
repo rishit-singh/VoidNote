@@ -82,6 +82,44 @@ function artifactInput(overrides: Partial<CreateAssistantArtifact> = {}): Create
 }
 
 void describe("assistant persistence and execution fences", () => {
+  void it("thread output follows acceptance sequence across clock regression and enforces live membership", async () => {
+    const f = await fixture();
+    assert.deepEqual(await assistant.outputThread(f.principal, f.workspaceId, f.thread.id), {
+      threadId: f.thread.id,
+      turn: null,
+    });
+    const first = randomUUID();
+    const second = randomUUID();
+    await assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, first, "First", policy);
+    await assistant.beginTurn(f.workspaceId, first);
+    await assistant.completeTurn(f.workspaceId, first, output);
+    await db
+      .update(assistantTurns)
+      .set({ createdAt: new Date("2099-01-01") })
+      .where(eq(assistantTurns.id, first));
+    await assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, second, "Second", policy);
+    assert.deepEqual(await assistant.outputThread(f.principal, f.workspaceId, f.thread.id), {
+      threadId: f.thread.id,
+      turn: { id: second, threadId: f.thread.id, status: "queued" },
+    });
+    const saved = await assistant.outputMessage(f.principal, f.workspaceId, f.thread.id, first);
+    assert.equal(saved?.text, output.text);
+    await db
+      .update(schema.workspaceMemberships)
+      .set({ revokedAt: new Date() })
+      .where(
+        and(
+          eq(schema.workspaceMemberships.workspaceId, f.workspaceId),
+          eq(schema.workspaceMemberships.userId, f.principal.id),
+        ),
+      );
+    assert.equal(await assistant.outputThread(f.principal, f.workspaceId, f.thread.id), null);
+    assert.equal(
+      await assistant.outputMessage(f.principal, f.workspaceId, f.thread.id, first),
+      null,
+    );
+  });
+
   void it("owns threads per principal even when both users are workspace members", async () => {
     const f = await fixture();
     const peer = await workspace();
@@ -111,12 +149,37 @@ void describe("assistant persistence and execution fences", () => {
   void it("accepts one turn and user message under concurrent exact retries; disabled replay retains policy", async () => {
     const f = await fixture();
     const turnId = randomUUID();
+    const traceContext = {
+      traceparent: "00-11111111111111111111111111111111-2222222222222222-01",
+      tracestate: "vendor=original",
+    };
     const accepted = await Promise.all(
       Array.from({ length: 4 }, () =>
-        assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, turnId, "Question", policy),
+        assistant.requestTurnReceipt(
+          f.principal,
+          f.workspaceId,
+          f.thread.id,
+          turnId,
+          "Question",
+          policy,
+          traceContext,
+        ),
       ),
     );
     assert.ok(accepted.every((turn) => turn.id === turnId && turn.status === "queued"));
+    assert.equal(accepted.filter((receipt) => !receipt.replayed).length, 1);
+    assert.ok(accepted.every((receipt) => receipt.acceptanceSequence === 1));
+    assert.ok(accepted.every((receipt) => receipt.previousMessageId === null));
+    assert.ok(
+      accepted.every(
+        (receipt) =>
+          receipt.userMessage.id === accepted[0]!.userMessage.id &&
+          receipt.userMessage.text === "Question",
+      ),
+    );
+    assert.deepEqual((await assistant.history(f.principal, f.workspaceId, f.thread.id)).messages, [
+      accepted[0]!.userMessage,
+    ]);
     const replay = await assistant.requestTurn(
       f.principal,
       f.workspaceId,
@@ -124,9 +187,16 @@ void describe("assistant persistence and execution fences", () => {
       turnId,
       "Question",
       null,
+      { traceparent: "00-33333333333333333333333333333333-4444444444444444-01" },
     );
     assert.equal(replay.id, turnId);
     assert.deepEqual((await assistant.execution(f.workspaceId, turnId))?.policy, policy);
+    assert.deepEqual(
+      (await assistant.execution(f.workspaceId, turnId))?.traceContext,
+      traceContext,
+    );
+    assert.equal("traceContext" in replay, false);
+    assert.equal("userMessage" in replay, false);
     assert.equal(
       (await assistant.history(f.principal, f.workspaceId, f.thread.id)).messages.length,
       1,
@@ -144,6 +214,118 @@ void describe("assistant persistence and execution fences", () => {
       assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, randomUUID(), "New", null),
       code("service_unavailable"),
     );
+  });
+
+  void it("send receipts return committed rows and acceptance sequence on disabled replay with a newer active turn", async () => {
+    const f = await fixture();
+    const first = await assistant.requestTurnReceipt(
+      f.principal,
+      f.workspaceId,
+      f.thread.id,
+      randomUUID(),
+      "  First  ",
+      policy,
+    );
+    await assistant.beginTurn(f.workspaceId, first.id);
+    await assistant.completeTurn(f.workspaceId, first.id, output);
+    const second = await assistant.requestTurnReceipt(
+      f.principal,
+      f.workspaceId,
+      f.thread.id,
+      randomUUID(),
+      "Second",
+      policy,
+    );
+    await db
+      .update(assistantMessages)
+      .set({ createdAt: new Date("2000-01-01T00:00:00.000Z") })
+      .where(eq(assistantMessages.id, first.userMessage.id));
+    const replay = await assistant.requestTurnReceipt(
+      f.principal,
+      f.workspaceId,
+      f.thread.id,
+      first.id,
+      "First",
+      null,
+    );
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.status, "succeeded");
+    assert.equal(replay.acceptanceSequence, 1);
+    assert.equal(replay.previousMessageId, null);
+    assert.equal(second.acceptanceSequence, 3);
+    assert.equal(replay.userMessage.id, first.userMessage.id);
+    assert.equal(replay.userMessage.text, "First");
+    assert.equal(replay.userMessage.createdAt, "2000-01-01T00:00:00.000Z");
+    const history = await assistant.history(f.principal, f.workspaceId, f.thread.id);
+    assert.deepEqual(
+      history.messages.map((message) => message.text),
+      ["First", "Saved answer", "Second"],
+    );
+    assert.deepEqual(history.messages[0], replay.userMessage);
+    assert.equal(second.previousMessageId, history.messages[1]!.id);
+    assert.equal(history.activeTurn?.id, second.id);
+    assert.equal(history.latestTurn?.id, second.id);
+    await assistant.cancelTurn(f.principal, f.workspaceId, second.id);
+    const third = await assistant.requestTurnReceipt(
+      f.principal,
+      f.workspaceId,
+      f.thread.id,
+      randomUUID(),
+      "Third",
+      policy,
+    );
+    assert.equal(third.previousMessageId, second.userMessage.id);
+    const secondReplay = await assistant.requestTurnReceipt(
+      f.principal,
+      f.workspaceId,
+      f.thread.id,
+      second.id,
+      "Second",
+      null,
+    );
+    assert.equal(secondReplay.previousMessageId, second.previousMessageId);
+    assert.equal(secondReplay.acceptanceSequence, second.acceptanceSequence);
+    assert.equal(secondReplay.replayed, true);
+  });
+
+  void it("failure to persist the user message rolls back turn acceptance and allows the exact retry", async () => {
+    const f = await fixture();
+    const turnId = randomUUID();
+    await sql.unsafe(
+      `alter table assistant_messages add constraint test_fail_user_message check (workspace_id <> '${f.workspaceId}'::uuid)`,
+    );
+    try {
+      await assert.rejects(
+        assistant.requestTurnReceipt(
+          f.principal,
+          f.workspaceId,
+          f.thread.id,
+          turnId,
+          "Question",
+          policy,
+        ),
+        (error: unknown) =>
+          error instanceof Error &&
+          error.cause instanceof Error &&
+          "code" in error.cause &&
+          error.cause.code === "23514",
+      );
+    } finally {
+      await sql`alter table assistant_messages drop constraint test_fail_user_message`;
+    }
+    const history = await assistant.history(f.principal, f.workspaceId, f.thread.id);
+    assert.equal(history.messages.length, 0);
+    assert.equal(history.activeTurn, null);
+    const receipt = await assistant.requestTurnReceipt(
+      f.principal,
+      f.workspaceId,
+      f.thread.id,
+      turnId,
+      "Question",
+      policy,
+    );
+    assert.equal(receipt.replayed, false);
+    assert.equal(receipt.acceptanceSequence, 1);
   });
 
   void it("allows only one concurrent execution claim and one immutable output", async () => {

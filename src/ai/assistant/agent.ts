@@ -24,12 +24,28 @@ import {
   type AssistantProfileMutation,
   assistantProfileMutationSchema,
 } from "../../contracts/assistant/lineage";
-import type { AssistantOutputScope } from "../../contracts/assistant/output";
+import type {
+  AssistantOutputScope,
+  AssistantOutputThreadScope,
+} from "../../contracts/assistant/output";
 import { conversationSummarySchema } from "../../contracts/conversation-summaries";
 import { WorkspaceError } from "../../contracts/workspace";
+import { createAgentTelemetry } from "../../telemetry/agent";
+import { type TraceCarrier, withTraceContext } from "../../telemetry/context";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { executionTrace } from "../../telemetry/execution";
 import { assistantModelEvidence } from "./evidence";
-import { AssistantOutput, readAssistantOutputText } from "./output";
+import {
+  projectAssistantHistory,
+  type ResearchCommandAcknowledgement,
+  researchHistoryOperationIds,
+} from "./history";
+import {
+  AssistantOutput,
+  AssistantThreadOutput,
+  readAssistantOutputRange,
+  readAssistantOutputText,
+} from "./output";
 import type {
   AssistantCompletion,
   AssistantExecution,
@@ -168,6 +184,7 @@ type PendingExport =
 
 type ActiveExecution = {
   turnId: string;
+  traceContext?: TraceCarrier | null;
   principalId?: string;
   policy: AssistantPolicy;
   begun: boolean;
@@ -207,7 +224,9 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   #contextLimitedStep = -1;
   #exporting: Promise<boolean> | null = null;
   #output: AssistantOutput | null = null;
+  #threadOutput: AssistantThreadOutput | null = null;
   #refreshedSkillVersion: string | null = null;
+  #telemetry: ReturnType<typeof createAgentTelemetry>;
 
   async createOutputLease(input: AssistantOutputScope & { actorId: string }) {
     return this.#outputTransport().createLease(input);
@@ -217,6 +236,33 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     input: AssistantOutputScope & { ticket: string },
   ): Promise<ReadableStream<Uint8Array>> {
     return this.#outputTransport().open(input);
+  }
+
+  async createThreadOutputLease(input: AssistantOutputThreadScope & { actorId: string }) {
+    return this.#threadOutputTransport().createLease(input);
+  }
+
+  async openAcceptedThreadOutput(
+    input: AssistantOutputThreadScope & { ticket: string; connectionId: string },
+  ) {
+    return this.#threadOutputTransport().open(input);
+  }
+
+  async reauthorizeThreadOutput(input: {
+    workspaceId: string;
+    threadId: string;
+    connectionId: string;
+    ticket: string;
+  }) {
+    return this.#threadOutputTransport().reauthorize(input);
+  }
+
+  async acknowledgeThreadOutput(input: unknown) {
+    return this.#threadOutputTransport().acknowledge(input);
+  }
+
+  resetThreadOutput(connectionId: string) {
+    return this.#threadOutputTransport().reset(connectionId);
   }
 
   #outputTransport(): AssistantOutput {
@@ -244,9 +290,37 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     return this.#output;
   }
 
+  #threadOutputTransport(): AssistantThreadOutput {
+    this.#threadOutput ??= new AssistantThreadOutput({
+      thread: (scope) =>
+        this.createServices().outputThread(
+          { id: scope.actorId, email: null },
+          scope.workspaceId,
+          scope.threadId,
+        ),
+      range: (turnId, from, lastTextId, signal) =>
+        readAssistantOutputRange(
+          {
+            streams: this.streams,
+            inspect: () => this.inspectSubmission(turnId),
+            streamInfo: (requestId) => this._resumableStream.latestStreamInfoForRequest(requestId),
+            flush: () => this._resumableStream.flushBuffer(),
+            message: (id) => this.session.getMessage(id),
+          },
+          turnId,
+          from,
+          lastTextId,
+          signal,
+        ),
+    });
+
+    return this.#threadOutput;
+  }
+
   override onChunk(): void {
     // Coalesced by the adapter, after Think has stored this native chunk.
     this.#output?.wake();
+    this.#threadOutput?.wake();
   }
 
   /** Main supplies application-owned service ports; no live database handle is
@@ -333,9 +407,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   async startTurn(input: AssistantTurnInput): Promise<ThinkSubmissionInspection | null> {
     const params = turnInputSchema.parse(input);
 
-    const operation = this.#starting.then(() =>
-      executionTrace(this.env, params, "assistant.start", () => this.#start(params)),
-    );
+    const operation = this.#starting.then(() => this.#start(params));
 
     this.#starting = operation.catch(() => undefined);
 
@@ -349,6 +421,18 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
     this.#assertIdentity(input, execution);
 
+    return withTraceContext(execution.traceContext, () =>
+      executionTrace(this.env, input, "assistant.start", () =>
+        this.#startExecution(input, execution, services),
+      ),
+    );
+  }
+
+  async #startExecution(
+    input: AssistantTurnInput,
+    execution: AssistantExecution,
+    services: AssistantServices,
+  ): Promise<ThinkSubmissionInspection | null> {
     if (this.state.active?.pending) {
       const exportingTurnId = this.state.active.turnId;
 
@@ -405,6 +489,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
         ...this.state,
         active: {
           turnId: input.turnId,
+          traceContext: execution.traceContext ?? null,
           principalId: execution.principal.id,
           policy,
           begun: false,
@@ -450,12 +535,20 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       {
         submissionId: input.turnId,
         idempotencyKey: `assistant:${input.workspaceId}:${input.turnId}`,
-        metadata: { turnId: input.turnId },
+        metadata: { turnId: input.turnId, traceContext: this.#active().traceContext ?? null },
       },
     );
   }
 
   override async beforeTurn(context: TurnContext): Promise<TurnConfig> {
+    return withTraceContext(this.#active().traceContext, () =>
+      executionTrace(this.env, this.#turnInput(), "assistant.prepare", () =>
+        this.#prepareTurn(context),
+      ),
+    );
+  }
+
+  async #prepareTurn(context: TurnContext): Promise<TurnConfig> {
     const input = this.#turnInput();
 
     const active = this.#active();
@@ -508,20 +601,39 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       policy.skillVersion === "assistant-skills-v5" ||
       policy.skillVersion === "assistant-skills-v6";
 
-    const priorMessages = history.filter(
+    const priorHistory = history.filter((message) => message.turnId !== input.turnId);
+
+    const priorMessages = priorHistory.filter(
       (message) =>
-        message.turnId !== input.turnId &&
-        (!summary || !coveredMessages.has(message.id) || (grounded && message.role === "user")),
+        !summary || !coveredMessages.has(message.id) || (grounded && message.role === "user"),
     );
+
+    const researchOperationIds =
+      policy.historyVersion === "receipts-v1" ? researchHistoryOperationIds(priorHistory) : [];
+
+    let acknowledgements: ResearchCommandAcknowledgement[] = [];
+
+    if (researchOperationIds.length > 0) {
+      acknowledgements = await services.researchCommandAcknowledgements(
+        execution.principal,
+        input.workspaceId,
+        execution.thread.id,
+        researchOperationIds,
+      );
+      await this.#checkActive(input.turnId);
+    }
 
     // History preserves conversational continuity, not current answer provenance.
     // Only evidence explicitly retrieved in this turn is published with its answer.
-    const messages = priorMessages.map((message) => ({
-      role: message.role,
-      content: grounded
-        ? message.text
-        : `[Historical conversation; not a current contact/profile read.]\n${message.text}\nHistorical source dependencies: ${JSON.stringify(message.sources)}`,
-    }));
+    const messages =
+      policy.historyVersion === "receipts-v1"
+        ? projectAssistantHistory(priorMessages, acknowledgements, policy.maxHistoryMessages)
+        : priorMessages.map((message) => ({
+            role: message.role,
+            content: grounded
+              ? message.text
+              : `[Historical conversation; not a current contact/profile read.]\n${message.text}\nHistorical source dependencies: ${JSON.stringify(message.sources)}`,
+          }));
 
     if (summary) {
       messages.unshift({
@@ -597,7 +709,15 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       throw new Error("Assistant model must resolve before budget admission.");
     }
 
+    this.#telemetry = createAgentTelemetry(this.env, {
+      ...input,
+      threadId: execution.thread.id,
+      agentName: "assistant",
+      ...(active.traceContext ? { traceContext: active.traceContext } : {}),
+    });
+
     return {
+      ...(this.#telemetry ? { telemetry: this.#telemetry.options } : {}),
       model: wrapLanguageModel({
         model: context.model,
         middleware: {
@@ -804,8 +924,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     const turnId = this.#active().turnId;
 
     const run = () =>
-      executionTrace(this.env, this.#turnInput(), `assistant.tool.${name}`, () =>
-        this.#runTool(name, input, toolCallId, turnId),
+      withTraceContext(this.#active().traceContext, () =>
+        executionTrace(this.env, this.#turnInput(), `assistant.tool.${name}`, () =>
+          this.#runTool(name, input, toolCallId, turnId),
+        ),
       );
 
     if (!writeTools.has(name)) {
@@ -973,6 +1095,17 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         },
         scope.turnId,
       );
+      reportDiagnostic({
+        operation: "assistant.tool",
+        outcome: "deferred",
+        error,
+        scope: {
+          workspaceId: scope.workspaceId,
+          turnId: scope.turnId,
+          operationId,
+        },
+        details: { stage: "outcome_uncertain", reason: name },
+      });
 
       return {
         status: "uncertain",
@@ -984,6 +1117,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
   override async onChatResponse(result: ChatResponseResult): Promise<void> {
     this.#output?.wake();
+    this.#threadOutput?.wake();
     const active = this.state.active;
 
     if (!active || result.requestId !== active.requestId) {
@@ -1070,6 +1204,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     submission: ThinkSubmissionInspection,
   ): Promise<void> {
     this.#output?.wake();
+    this.#threadOutput?.wake();
     const active = this.state.active;
 
     if (!active || submission.submissionId !== active.turnId) {
@@ -1111,6 +1246,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     this.#assertIdentity(params, execution);
     await this.createServices().cancelTurn(params.workspaceId, params.turnId);
     this.#output?.wake();
+    this.#threadOutput?.wake();
 
     if (this.state.active?.turnId === params.turnId) {
       this.#updateActive({ cancelled: true });
@@ -1143,8 +1279,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return this.#exporting;
     }
 
-    const operation = executionTrace(this.env, params, "assistant.publish", () =>
-      this.#flushPending(params),
+    const telemetry = this.#telemetry;
+
+    const operation = withTraceContext(this.#active().traceContext, () =>
+      executionTrace(this.env, params, "assistant.publish", () => this.#flushPending(params)),
     );
 
     this.#exporting = operation;
@@ -1155,6 +1293,8 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       if (this.#exporting === operation) {
         this.#exporting = null;
       }
+
+      await telemetry?.flush();
     }
   }
 
@@ -1201,6 +1341,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       }
 
       this.#output?.wake();
+      this.#threadOutput?.wake();
 
       return true;
     } catch (error) {
@@ -1219,6 +1360,13 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         return this.#flushPending(params);
       }
 
+      reportDiagnostic({
+        operation: "assistant.export",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: params.workspaceId, turnId: params.turnId },
+        details: { stage: "persist_terminal" },
+      });
       await this.schedule(30, "reconcileAssistantExport");
 
       return false;
@@ -1243,6 +1391,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       try {
         await this.retryExport(this.#turnInput());
       } catch {
+        // retryExport reports persistence/scheduling failures before this boundary.
         // Durable pending payload is retried by explicit reconciliation.
       }
     }

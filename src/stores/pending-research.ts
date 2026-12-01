@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { requestResearchRunSchema } from "@/contracts/research/runs";
 
 import {
   requestResearchSchema,
@@ -8,6 +9,16 @@ import {
 
 const scopeSchema = z.object({ userId: z.uuid(), workspaceId: z.uuid(), personId: z.uuid() });
 const operationSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("request-run"), input: requestResearchRunSchema }),
+  z.object({
+    kind: z.literal("cancel-run"),
+    input: z
+      .object({
+        workspaceId: z.uuid(),
+        runId: z.uuid(),
+      })
+      .strict(),
+  }),
   z.object({ kind: z.literal("request"), input: requestResearchSchema }),
   z.object({ kind: z.literal("retry"), input: retryResearchSchema }),
   z.object({ kind: z.literal("cancel"), input: researchScopeSchema }),
@@ -19,9 +30,10 @@ const commandSchema = z.object({
   rejection: z.string().max(1000).nullable(),
 });
 const savedSchema = scopeSchema.extend({
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   draft: z.object({ questions: z.string().max(5000), urls: z.string().max(10_000) }),
   pending: commandSchema.nullable(),
+  acceptedRunId: z.uuid().nullable().default(null),
 });
 export type ResearchRecoveryScope = z.infer<typeof scopeSchema>;
 export type ResearchOperation = z.infer<typeof operationSchema>;
@@ -38,6 +50,8 @@ function validateOwner(scope: ResearchRecoveryScope, command: PendingResearchCom
   const { operation } = command;
   if (
     operation.input.workspaceId !== scope.workspaceId ||
+    (operation.kind === "request-run" &&
+      (operation.input.personId !== scope.personId || operation.input.commandId !== command.id)) ||
     (operation.kind === "request" &&
       (operation.input.people.length !== 1 ||
         operation.input.people[0]?.personId !== scope.personId ||
@@ -50,8 +64,10 @@ function validateOwner(scope: ResearchRecoveryScope, command: PendingResearchCom
 }
 
 /**
- * Tab-local v1 recovery, owned by a verified user/workspace/person. Only form drafts
- * and exact unacknowledged operations are saved. Reload resumes the original payload;
+ * Tab-local v2 recovery, owned by a verified user/workspace/person. V1 commands
+ * decode unchanged at the existing key; writes upgrade only the envelope.
+ * Form drafts, exact unacknowledged operations, and accepted run identities are saved.
+ * Reload resumes the original payload;
  * acknowledgement removes that operation alone and never rewrites the draft.
  * Changing accounts leaves outgoing recovery intact. Invalid hydration blocks writes.
  */
@@ -70,7 +86,7 @@ export function pendingResearch(input: ResearchRecoveryScope) {
         ? savedSchema.parse(JSON.parse(raw) as unknown)
         : savedSchema.parse({
             ...scope,
-            version: 1,
+            version: 2,
             draft: { questions: "", urls: "" },
             pending: null,
           });
@@ -101,7 +117,7 @@ export function pendingResearch(input: ResearchRecoveryScope) {
     return result.saved;
   };
   const write = (saved: SavedResearch) => {
-    sessionStorage.setItem(key, JSON.stringify(savedSchema.parse(saved)));
+    sessionStorage.setItem(key, JSON.stringify(savedSchema.parse({ ...saved, version: 2 })));
     cachedRaw = undefined;
     for (const listener of listeners.get(key) ?? []) listener();
   };
@@ -125,7 +141,12 @@ export function pendingResearch(input: ResearchRecoveryScope) {
       const saved = read();
       if (saved.pending) return saved.pending;
       const pending = commandSchema.parse({
-        id: operation.kind === "cancel" ? crypto.randomUUID() : operation.input.requestId,
+        id:
+          operation.kind === "cancel" || operation.kind === "cancel-run"
+            ? crypto.randomUUID()
+            : operation.kind === "request-run"
+              ? operation.input.commandId
+              : operation.input.requestId,
         operation,
         status: "pending",
         rejection: null,
@@ -134,9 +155,18 @@ export function pendingResearch(input: ResearchRecoveryScope) {
       write({ ...saved, pending });
       return pending;
     },
-    acknowledge(command: PendingResearchCommand) {
+    acknowledge(command: PendingResearchCommand, acceptedRunId?: string) {
       const saved = read();
-      if (saved.pending?.id === command.id) write({ ...saved, pending: null });
+      if (saved.pending?.id === command.id)
+        write({
+          ...saved,
+          pending: null,
+          acceptedRunId: acceptedRunId ?? saved.acceptedRunId,
+        });
+    },
+    observeRun(runId: string) {
+      const saved = read();
+      if (saved.acceptedRunId === runId) write({ ...saved, acceptedRunId: null });
     },
     reject(command: PendingResearchCommand, reason: string) {
       const saved = read();

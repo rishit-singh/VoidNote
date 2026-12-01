@@ -2,10 +2,15 @@ import { z } from "zod";
 
 import type { Citation, SummaryAnalysis } from "../../contracts/analysis";
 import { citationSchema } from "../../contracts/analysis";
+import {
+  type SummaryResearchTargets,
+  summaryResearchTargetsV1Schema,
+} from "../../contracts/analysis/research-targets";
 import { idSchema } from "../../contracts/workspace";
 import type { SummaryContext } from "../context";
 import { validateSummaryAnalysis, validateSummaryContext } from "../context";
 import { summaryWordBudget, summaryWordCount } from "./limits.ts";
+import { SummaryDraftValidationError } from "./validation-error";
 
 const claimIdSchema = z.string().min(1).max(80);
 const witnessesSchema = z.array(citationSchema).max(10);
@@ -88,27 +93,151 @@ export const summaryDraftV7Schema = summaryDraftV6Schema.extend({
     ),
 });
 
-function containsDisplayName(quote: string, name: string): boolean {
-  if (!name.trim()) {
+export const summaryDraftV9Schema = summaryDraftV7Schema.extend({
+  researchTargets: summaryResearchTargetsV1Schema,
+});
+
+// Think validates this before publication. Keep the exact optional value for
+// byte accounting and per-target validation; never preprocess it to an empty list.
+export const summaryDraftV10Schema = summaryDraftV7Schema.extend({
+  researchTargets: z
+    .unknown()
+    .optional()
+    .describe("Separate cited research inventory as specified in the instructions."),
+});
+
+const excerptIds = z.array(z.number().int().positive()).max(10);
+export const summaryDraftV11Schema = summaryDraftV10Schema.extend({
+  claims: z
+    .array(summaryDraftSchema.shape.claims.element.extend({ support: excerptIds.min(1) }))
+    .min(1)
+    .max(6),
+  actionCandidates: z
+    .array(
+      summaryDraftSchema.shape.actionCandidates.element.extend({
+        commitmentEvidence: excerptIds,
+        ownerPersonId: z
+          .string()
+          .regex(/^p[1-9]\d*$/u)
+          .nullable(),
+        ownerEvidence: excerptIds,
+        dueDateEvidence: excerptIds,
+      }),
+    )
+    .max(2),
+});
+
+export function projectSummaryResearchTargets(
+  targets: SummaryResearchTargets,
+  context: SummaryContext,
+) {
+  const evidence = new Map(context.passages.map((passage) => [passage.evidenceId, passage.text]));
+  const people = new Map(context.people.map((person) => [person.personId, person]));
+  const keys = new Set<string>();
+  for (const target of [...targets.people, ...targets.claims]) {
+    if (keys.has(target.key)) {
+      throw new Error("Duplicate research target identity.");
+    }
+
+    keys.add(target.key);
+    for (const citation of target.citations) {
+      if (!citation.quote.trim() || !evidence.get(citation.evidenceId)?.includes(citation.quote)) {
+        throw new Error("Research target citation is outside the snapshot.");
+      }
+    }
+  }
+
+  const personKeys = new Set(targets.people.map((person) => person.key));
+  for (const person of targets.people) {
+    if (person.personId === null) {
+      continue;
+    }
+
+    const profile = people.get(person.personId);
+
+    if (!profile) {
+      throw new Error("Research person is outside the pinned snapshot.");
+    }
+
+    // The snapshot has canonical names, not aliases or a mention-resolution map.
+    // A cited passage's speaker is not necessarily the person mentioned in it.
+    // These are necessary identity anchors, not proof of semantic identity.
+    if (
+      person.name !== profile.displayName ||
+      context.people.filter((candidate) => candidate.displayName === profile.displayName).length !==
+        1 ||
+      !person.citations.some((citation) => containsDisplayName(citation.quote, profile.displayName))
+    ) {
+      throw new Error("Research person lacks a matching snapshot name and cited name anchor.");
+    }
+  }
+
+  for (const claim of targets.claims) {
+    if (
+      new Set(claim.personKeys).size !== claim.personKeys.length ||
+      claim.personKeys.some((key) => !personKeys.has(key))
+    ) {
+      throw new Error("Research claim has invalid subject identities.");
+    }
+  }
+
+  return targets;
+}
+
+export function containsDisplayName(text: string, name: string, quote = text): boolean {
+  if (!name.trim() || !quote.includes(name)) {
     return false;
   }
 
-  let offset = quote.indexOf(name);
+  let quoteStart = text.indexOf(quote);
+  if (quoteStart === -1) {
+    return false;
+  }
+
+  let offset = text.indexOf(name, quoteStart);
 
   while (offset !== -1) {
-    const before = Array.from(quote.slice(0, offset)).at(-1) ?? "";
-    const after = Array.from(quote.slice(offset + name.length))[0] ?? "";
+    const end = offset + name.length;
+    if (end > quoteStart + quote.length) {
+      // Seek the next exact quotation that could contain this occurrence.
+      // Both cursors advance, even for repeated or overlapping quotations.
+      quoteStart = text.indexOf(quote, end - quote.length);
+      if (quoteStart === -1) {
+        return false;
+      }
+
+      if (offset < quoteStart) {
+        offset = text.indexOf(name, quoteStart);
+      }
+
+      continue;
+    }
+
+    // Two UTF-16 units contain the adjacent code point, including a surrogate
+    // pair. Anchor the tests so only the immediate neighbor affects the match.
+    const before = text.slice(Math.max(0, offset - 2), offset);
+    const after = text.slice(end, end + 2);
 
     // Literal, case-sensitive name boundaries only: Ada must not match Adam.
     // This is not a test of assignment, reference resolution or entailment.
-    if (!/[\p{L}\p{N}\p{M}_]/u.test(before) && !/[\p{L}\p{N}\p{M}_]/u.test(after)) {
+    if (!/[\p{L}\p{N}\p{M}_]$/u.test(before) && !/^[\p{L}\p{N}\p{M}_]/u.test(after)) {
       return true;
     }
 
-    offset = quote.indexOf(name, offset + 1);
+    offset = text.indexOf(name, offset + 1);
   }
 
   return false;
+}
+
+export function uniquelyNamesProfile(
+  context: SummaryContext,
+  name: string,
+  personId: string,
+): boolean {
+  const matches = context.people.filter((profile) => profile.displayName === name);
+
+  return matches.length === 1 && !matches[0]!.mentionAmbiguous && matches[0]!.personId === personId;
 }
 
 function distinctCitations(items: Citation[]): Citation[] {
@@ -128,16 +257,17 @@ function distinctCitations(items: Citation[]): Citation[] {
 }
 
 export function projectSummaryDraft(input: unknown, snapshot: SummaryContext): SummaryAnalysis {
-  return projectDraft(summaryDraftSchema.parse(input), snapshot);
+  return projectParsedSummaryDraft(summaryDraftSchema.parse(input), snapshot);
 }
 
 export function projectSummaryDraftV7(input: unknown, snapshot: SummaryContext): SummaryAnalysis {
-  return projectDraft(summaryDraftV7Schema.parse(input), snapshot);
+  return projectParsedSummaryDraft(summaryDraftV7Schema.parse(input), snapshot);
 }
 
-function projectDraft(
+export function projectParsedSummaryDraft(
   draft: z.infer<typeof summaryDraftSchema>,
   snapshot: SummaryContext,
+  ownerNameAnchor: "quote-only" | "pinned-mention" = "quote-only",
 ): SummaryAnalysis {
   const context = validateSummaryContext(snapshot);
   const passages = new Map(context.passages.map((passage) => [passage.evidenceId, passage]));
@@ -145,30 +275,42 @@ function projectDraft(
   const claims = new Map<string, (typeof draft.claims)[number]>();
   const texts = new Set<string>();
 
-  function citations(items: Citation[]) {
+  function citations(items: Citation[], reason: "citation" | "action") {
     for (const citation of items) {
       const passage = passages.get(citation.evidenceId);
 
       if (!passage || !citation.quote.trim() || !passage.text.includes(citation.quote)) {
-        throw new Error("Summary draft citation does not resolve to an exact snapshot quotation.");
+        throw new SummaryDraftValidationError(
+          reason,
+          "Summary draft citation does not resolve to an exact snapshot quotation.",
+        );
       }
     }
   }
 
   for (const claim of draft.claims) {
     if (!claim.id.trim() || !claim.text.trim()) {
-      throw new Error("Summary draft claim IDs and text must not be blank.");
+      throw new SummaryDraftValidationError(
+        "claims",
+        "Summary draft claim IDs and text must not be blank.",
+      );
     }
 
     if (claims.has(claim.id)) {
-      throw new Error("Summary draft contains duplicate claim IDs.");
+      throw new SummaryDraftValidationError(
+        "claims",
+        "Summary draft contains duplicate claim IDs.",
+      );
     }
 
     if (texts.has(claim.text)) {
-      throw new Error("Summary draft contains duplicate claim text.");
+      throw new SummaryDraftValidationError(
+        "claims",
+        "Summary draft contains duplicate claim text.",
+      );
     }
 
-    citations(claim.support);
+    citations(claim.support, "citation");
     claims.set(claim.id, claim);
     texts.add(claim.text);
   }
@@ -177,7 +319,10 @@ function projectDraft(
     const claim = claims.get(id);
 
     if (!claim) {
-      throw new Error("Summary draft contains a dangling claim ID.");
+      throw new SummaryDraftValidationError(
+        "claims",
+        "Summary draft contains a dangling claim ID.",
+      );
     }
 
     return claim;
@@ -185,7 +330,10 @@ function projectDraft(
 
   function selection(ids: string[], section: string) {
     if (new Set(ids).size !== ids.length) {
-      throw new Error(`Summary draft contains duplicate selected IDs in ${section}.`);
+      throw new SummaryDraftValidationError(
+        "claims",
+        `Summary draft contains duplicate selected IDs in ${section}.`,
+      );
     }
 
     for (const id of ids) {
@@ -206,34 +354,49 @@ function projectDraft(
   );
 
   if (draft.quickSummary.some((id) => draft.detailedSummary.includes(id))) {
-    throw new Error("Summary draft reuses a claim across quick and detailed summaries.");
+    throw new SummaryDraftValidationError(
+      "claims",
+      "Summary draft reuses a claim across quick and detailed summaries.",
+    );
   }
 
   for (const candidate of draft.actionCandidates) {
-    citations(candidate.commitmentEvidence);
-    citations(candidate.ownerEvidence);
-    citations(candidate.dueDateEvidence);
+    citations(candidate.commitmentEvidence, "action");
+    citations(candidate.ownerEvidence, "action");
+    citations(candidate.dueDateEvidence, "action");
 
     const publishable =
       candidate.disposition === "commitment" || candidate.disposition === "assignment";
 
     if (publishable && candidate.commitmentEvidence.length === 0) {
-      throw new Error("Summary draft commitment or assignment requires commitment evidence.");
+      throw new SummaryDraftValidationError(
+        "action",
+        "Summary draft commitment or assignment requires commitment evidence.",
+      );
     }
 
     if (candidate.ownerPersonId === null) {
       if (candidate.ownerEvidence.length !== 0) {
-        throw new Error("Summary draft null owner must have no owner evidence.");
+        throw new SummaryDraftValidationError(
+          "action",
+          "Summary draft null owner must have no owner evidence.",
+        );
       }
     } else {
       const person = people.get(candidate.ownerPersonId);
 
       if (!person) {
-        throw new Error("Summary draft references a person outside the snapshot.");
+        throw new SummaryDraftValidationError(
+          "action",
+          "Summary draft references a person outside the snapshot.",
+        );
       }
 
       if (candidate.ownerEvidence.length === 0) {
-        throw new Error("Summary draft owner requires owner evidence.");
+        throw new SummaryDraftValidationError(
+          "action",
+          "Summary draft owner requires owner evidence.",
+        );
       }
 
       // This checks an identity anchor, not who semantically owns an action.
@@ -241,24 +404,43 @@ function projectDraft(
       const anchored = candidate.ownerEvidence.some((citation) => {
         const passage = passages.get(citation.evidenceId)!;
 
-        return (
-          (passage.assignment.kind === "person" &&
-            passage.assignment.personId === person.personId) ||
-          containsDisplayName(citation.quote, person.displayName)
-        );
+        if (
+          passage.assignment.kind === "person" &&
+          passage.assignment.personId === person.personId
+        ) {
+          return true;
+        }
+
+        if (ownerNameAnchor === "pinned-mention") {
+          return (
+            uniquelyNamesProfile(context, person.displayName, person.personId) &&
+            containsDisplayName(passage.text, person.displayName, citation.quote)
+          );
+        }
+
+        return containsDisplayName(citation.quote, person.displayName);
       });
 
       if (!anchored) {
-        throw new Error("Summary draft owner evidence lacks an assigned person or exact name.");
+        throw new SummaryDraftValidationError(
+          "action",
+          "Summary draft owner evidence lacks an assigned person or exact name.",
+        );
       }
     }
 
     if (candidate.dueDate === null) {
       if (candidate.dueDateEvidence.length !== 0) {
-        throw new Error("Summary draft null due date must have no due date evidence.");
+        throw new SummaryDraftValidationError(
+          "action",
+          "Summary draft null due date must have no due date evidence.",
+        );
       }
     } else if (!candidate.dueDate.trim() || candidate.dueDateEvidence.length === 0) {
-      throw new Error("Summary draft due date requires a nonblank date and due date evidence.");
+      throw new SummaryDraftValidationError(
+        "action",
+        "Summary draft due date requires a nonblank date and due date evidence.",
+      );
     }
   }
 
@@ -269,7 +451,8 @@ function projectDraft(
   );
 
   if (summaryWords > maxSummaryWords) {
-    throw new Error(
+    throw new SummaryDraftValidationError(
+      "compression",
       `Summary draft exceeds compression limit: ${summaryWords} summary words; maximum ${maxSummaryWords} for ${sourceWords} source words.`,
     );
   }

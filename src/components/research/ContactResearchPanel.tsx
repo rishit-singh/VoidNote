@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery } from "@tanstack/react-query";
+import Link from "next/link";
 import { useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -11,10 +12,12 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { requestResearchSchema, type ResearchStatus } from "@/contracts/research";
+import type { ResearchStatus } from "@/contracts/research";
+import { requestResearchRunSchema } from "@/contracts/research/runs";
 import { asApiError } from "@/lib/api-error";
 import {
   isResearchActive,
+  legacyResearchAvailabilityQueryOptions,
   researchAvailabilityQueryOptions,
   researchContactQueryOptions,
   researchListQueryOptions,
@@ -29,6 +32,7 @@ import {
 import { useNoteStore } from "@/stores/use-note-store";
 
 import { ResearchFindings } from "./findings";
+import { RunFinding, RunStatus } from "./ResearchRunPanel";
 
 const statusLabels: Record<ResearchStatus, string> = {
   queued: "Queued",
@@ -73,15 +77,37 @@ function ScopedResearchPanel({
   );
   const availability = useQuery(researchAvailabilityQueryOptions(workspaceId));
   const contact = useQuery(researchContactQueryOptions(workspaceId, personId));
-  const history = useQuery(researchListQueryOptions(workspaceId, personId));
+  const history = useQuery(
+    researchListQueryOptions(workspaceId, personId, local.saved?.acceptedRunId),
+  );
+  const legacyAvailability = useQuery({
+    ...legacyResearchAvailabilityQueryOptions(workspaceId),
+    enabled: history.data?.some((entry) => entry.kind === "batch") ?? false,
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const fieldId = useId();
   const pending = local.saved?.pending;
   const draft = local.saved?.draft;
-  const batches = [...(history.data ?? [])].sort((left, right) =>
-    right.createdAt.localeCompare(left.createdAt),
-  );
+  const runs = (history.data ?? []).flatMap((entry) => (entry.kind === "run" ? [entry.run] : []));
+  const latestUsefulRunId = runs.find(
+    (run) => (run.report?.findings ?? run.findings).length > 0,
+  )?.id;
+  const batches = (history.data ?? [])
+    .flatMap((entry) =>
+      entry.kind === "batch"
+        ? [
+            {
+              id: entry.batchId,
+              createdAt: entry.createdAt,
+              items: [entry.item],
+              status: entry.item.status,
+              canCancel: entry.canCancel,
+            },
+          ]
+        : [],
+    )
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   const latestUsefulBatch = batches.find((entry) =>
     entry.items.some(
       (entryItem) =>
@@ -94,11 +120,13 @@ function ScopedResearchPanel({
   const item = batch?.items.find((entry) => entry.personId === personId);
   const latestBatch = batches[0];
   const latestItem = latestBatch?.items.find((entry) => entry.personId === personId);
-  const active = batches.some((entry) =>
-    entry.items.some(
-      (entryItem) => entryItem.personId === personId && isResearchActive(entryItem.status),
-    ),
-  );
+  const active =
+    runs.some((run) => isResearchActive(run.status)) ||
+    batches.some((entry) =>
+      entry.items.some(
+        (entryItem) => entryItem.personId === personId && isResearchActive(entryItem.status),
+      ),
+    );
   const { mutate: resume, ...execution } = useMutation({
     mutationFn: (command: PendingResearchCommand) => runResearchCommand(scope, command),
   });
@@ -114,18 +142,26 @@ function ScopedResearchPanel({
     }
   }, [pendingId, pendingStatus, recovery, resume]);
 
-  const acceptedItem = execution.data?.items.find((entry) => entry.personId === personId);
+  const acceptedBatch = execution.data && "items" in execution.data ? execution.data : undefined;
+  const acceptedItem = acceptedBatch?.items.find((entry) => entry.personId === personId);
+  const acceptedRunId = local.saved?.acceptedRunId;
+  const observedRunId = runs.find((run) => run.id === acceptedRunId)?.id;
+  useEffect(() => {
+    if (observedRunId) recovery.observeRun(observedRunId);
+  }, [observedRunId, recovery]);
   const awaitingSnapshot =
-    execution.isSuccess &&
-    isResearchActive(acceptedItem?.status) &&
-    !batches.some(
-      (entry) =>
-        entry.id === execution.data.id &&
-        entry.items.some(
-          (entryItem) =>
-            entryItem.personId === personId && entryItem.generation >= acceptedItem.generation,
-        ),
-    );
+    (!!acceptedRunId && !observedRunId) ||
+    (!!acceptedBatch &&
+      execution.isSuccess &&
+      isResearchActive(acceptedItem?.status) &&
+      !batches.some(
+        (entry) =>
+          entry.id === acceptedBatch.id &&
+          entry.items.some(
+            (entryItem) =>
+              entryItem.personId === personId && entryItem.generation >= acceptedItem.generation,
+          ),
+      ));
   const busy = !!pending || execution.isPending || preparing.isPending || awaitingSnapshot;
   const canRequest =
     local.status === "ready" &&
@@ -135,7 +171,7 @@ function ScopedResearchPanel({
     !busy &&
     profileRevision > 0;
   const error = local.error ?? preparing.error ?? formError;
-  const readError = availability.error ?? history.error;
+  const readError = availability.error ?? history.error ?? legacyAvailability.error;
 
   const changeDraft = (change: Partial<NonNullable<typeof draft>>) => {
     try {
@@ -171,27 +207,24 @@ function ScopedResearchPanel({
           throw new Error("Use public HTTP or HTTPS URLs without credentials.");
         }
       }
-      const parsed = requestResearchSchema.safeParse({
+      const parsed = requestResearchRunSchema.safeParse({
         workspaceId,
-        requestId: crypto.randomUUID(),
-        people: [
-          {
-            personId,
-            expectedProfileRevision: profileRevision,
-            ...(contact.data ? { expectedContactRevision: contact.data.revision } : {}),
-            sourceUrls,
-            requestedFacts: questions.map((question, index) => ({
-              key: `fact_${index + 1}`,
-              question,
-            })),
-          },
-        ],
+        commandId: crypto.randomUUID(),
+        question: "Check the requested professional facts about this contact.",
+        personId,
+        expectedProfileRevision: profileRevision,
+        ...(contact.data ? { expectedContactRevision: contact.data.revision } : {}),
+        sourceUrls,
+        factRequests: questions.map((question, index) => ({
+          key: `fact_${index + 1}`,
+          question,
+        })),
       });
       if (!parsed.success)
         throw new Error(parsed.error.issues[0]?.message ?? "Check your questions and URLs.");
       setFormError(null);
       setSelectedId(null);
-      preparing.mutate({ kind: "request", input: parsed.data });
+      preparing.mutate({ kind: "request-run", input: parsed.data });
     } catch (failure) {
       setFormError(asApiError(failure).message);
     }
@@ -223,6 +256,7 @@ function ScopedResearchPanel({
                 onClick={() => {
                   void availability.refetch();
                   void history.refetch();
+                  if (legacyAvailability.isError) void legacyAvailability.refetch();
                 }}
               >
                 Retry loading
@@ -341,7 +375,7 @@ function ScopedResearchPanel({
       )}
       <Separator />
       {history.isPending && <Skeleton className="h-32 w-full" />}
-      {history.isSuccess && !batches.length && (
+      {history.isSuccess && !batches.length && !runs.length && (
         <Empty>
           <EmptyHeader>
             <EmptyTitle>No research yet</EmptyTitle>
@@ -351,6 +385,107 @@ function ScopedResearchPanel({
           </EmptyHeader>
         </Empty>
       )}
+      {runs.map((run, index) => (
+        <details
+          key={`run:${run.id}`}
+          open={index === 0 || run.id === latestUsefulRunId || isResearchActive(run.status)}
+          className="flex flex-col gap-3"
+        >
+          <summary className="cursor-pointer text-sm">
+            Research · {new Date(run.createdAt).toLocaleString()}
+          </summary>
+          <div className="mt-3 flex flex-col gap-4">
+            <RunStatus run={run} />
+            <Link
+              href={`/research/${run.id}`}
+              className="text-sm text-primary underline-offset-4 hover:underline"
+            >
+              View full research report
+            </Link>
+            {run.personId === personId &&
+              ((run.personRevision && run.personRevision !== profileRevision) ||
+                (contact.data && run.contactRevision !== contact.data.revision)) && (
+                <p className="text-xs text-muted-foreground">
+                  This profile has changed since this research was saved.
+                </p>
+              )}
+            {run.error && (
+              <Alert variant="destructive">
+                <AlertDescription>{run.error}</AlertDescription>
+              </Alert>
+            )}
+            {isResearchActive(run.status) ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  preparing.mutate({ kind: "cancel-run", input: { workspaceId, runId: run.id } })
+                }
+              >
+                Stop research
+              </Button>
+            ) : run.personId === personId &&
+              !run.summaryOrigin &&
+              run.factRequests.length > 0 &&
+              run.status !== "completed" ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!canRequest}
+                onClick={() =>
+                  preparing.mutate({
+                    kind: "request-run",
+                    input: {
+                      workspaceId,
+                      commandId: crypto.randomUUID(),
+                      personId,
+                      expectedProfileRevision: profileRevision,
+                      ...(contact.data ? { expectedContactRevision: contact.data.revision } : {}),
+                      question: run.question,
+                      factRequests: run.factRequests.map(({ key, question, maxAgeDays }) => ({
+                        key,
+                        question,
+                        maxAgeDays,
+                      })),
+                      subquestions: [],
+                      sourceUrls: run.sourceUrls,
+                      discoverSources: false,
+                    },
+                  })
+                }
+              >
+                Start a new attempt
+              </Button>
+            ) : null}
+            {run.report?.answer && <p className="text-sm leading-6">{run.report.answer}</p>}
+            {(run.report?.findings ?? run.findings).map((finding) => (
+              <RunFinding key={finding.id} finding={finding} />
+            ))}
+            {(run.report?.gaps ?? run.gaps).map((gap, gapIndex) => (
+              <p key={gapIndex} className="text-sm text-muted-foreground">
+                {gap}
+              </p>
+            ))}
+            <details className="text-sm">
+              <summary>Original questions and sources</summary>
+              <ul className="mt-2 flex list-disc flex-col gap-2 pl-5">
+                {run.factRequests.map((fact) => (
+                  <li key={fact.key}>
+                    {fact.question}
+                    {fact.maxAgeDays ? ` · Evidence within ${fact.maxAgeDays} days` : ""}
+                  </li>
+                ))}
+                {run.sourceUrls.map((url) => (
+                  <li key={url} className="break-all">
+                    {url}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          </div>
+        </details>
+      ))}
       {batches.length > 0 && (
         <p role="status" className="text-xs text-muted-foreground">
           {active
@@ -373,7 +508,7 @@ function ScopedResearchPanel({
               </Badge>
             </div>
             <div className="flex gap-2">
-              {isResearchActive(latestItem.status) && latestBatch.items.length === 1 && (
+              {isResearchActive(latestItem.status) && latestBatch.canCancel && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -392,7 +527,7 @@ function ScopedResearchPanel({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={busy || active || !availability.data?.enabled}
+                  disabled={busy || active || !legacyAvailability.data?.enabled}
                   onClick={() =>
                     preparing.mutate({
                       kind: "retry",
@@ -458,7 +593,7 @@ function ScopedResearchPanel({
               </Badge>
             </div>
             <div className="flex gap-2">
-              {isResearchActive(item.status) && batch.items.length === 1 && (
+              {isResearchActive(item.status) && batch.canCancel && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -474,7 +609,7 @@ function ScopedResearchPanel({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={busy || active || !availability.data?.enabled}
+                  disabled={busy || active || !legacyAvailability.data?.enabled}
                   onClick={() =>
                     preparing.mutate({
                       kind: "retry",

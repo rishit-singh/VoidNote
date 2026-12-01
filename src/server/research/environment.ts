@@ -4,6 +4,7 @@ import { withJobDatabase } from "../../ai/jobs";
 
 export type ResearchRunEnvironment = {
   HYPERDRIVE?: Cloudflare.Env["HYPERDRIVE"];
+  RECORDING_ARTIFACTS?: Cloudflare.Env["RECORDING_ARTIFACTS"];
   AI?: Ai;
   FIRECRAWL_API_KEY?: string;
   RESEARCH_ENABLED?: string;

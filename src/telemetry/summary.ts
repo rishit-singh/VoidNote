@@ -5,6 +5,10 @@
  * provide correlation only; no parent/child relationship is implied across
  * Durable Object, Workflow, or retry boundaries.
  */
+import { context, trace, type SpanContext } from "@opentelemetry/api";
+import { reportDiagnostic } from "./diagnostics";
+import { ensureTraceContext } from "./context";
+
 export type SummaryTelemetryScope = {
   workspaceId: string;
   jobId: string;
@@ -27,6 +31,7 @@ export type SummaryUsage = {
 };
 
 export type SummaryStage =
+  | "agent.prepare"
   | "agent.initialize"
   | "agent.start"
   | "agent.reserve"
@@ -48,6 +53,7 @@ const UUID_PATTERN = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\
 const WORKFLOW_ID_PATTERN =
   /^summary-[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}-[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const STAGES = new Set<SummaryStage>([
+  "agent.prepare",
   "agent.initialize",
   "agent.start",
   "agent.reserve",
@@ -167,6 +173,8 @@ async function deterministicTraceId(scope: SummaryTelemetryScope): Promise<strin
 /** Return the stable W3C trace ID used to correlate Summary operation spans. */
 export async function summaryTraceId(scope: SummaryTelemetryScope): Promise<string | undefined> {
   if (!safeScope(scope)) return undefined;
+  const active = trace.getActiveSpan()?.spanContext();
+  if (active && trace.isSpanContextValid(active)) return active.traceId;
   try {
     return await deterministicTraceId(scope);
   } catch {
@@ -198,9 +206,25 @@ function cancelResponseBody(response: Response, signal: AbortSignal): Promise<vo
   });
 }
 
-async function exportSpan(env: unknown, span: Record<string, unknown>): Promise<void> {
+async function exportSpan(
+  env: unknown,
+  scope: SummaryTelemetryScope,
+  stage: SummaryStage,
+  span: Record<string, unknown>,
+): Promise<void> {
+  const token = readString(env, "LOGFIRE_TOKEN")?.trim();
+  const baseUrl = readString(env, "LOGFIRE_BASE_URL")?.trim();
+  if (!token && !baseUrl) return;
   const config = exportConfig(env);
-  if (!config) return;
+  if (!config) {
+    reportDiagnostic({
+      operation: "summary.export",
+      outcome: "skipped",
+      scope,
+      details: { stage, reason: "invalid_configuration" },
+    });
+    return;
+  }
   const environment = readString(env, "LOGFIRE_ENVIRONMENT");
 
   try {
@@ -238,8 +262,22 @@ async function exportSpan(env: unknown, span: Record<string, unknown>): Promise<
     // Do not parse collector responses (which may contain arbitrary content).
     // Canceling releases the body stream for success and non-success statuses.
     await cancelResponseBody(response, signal);
-  } catch {
-    // Export is best-effort: never log exporter errors or alter domain outcomes.
+    if (!response.ok) {
+      reportDiagnostic({
+        operation: "summary.export",
+        outcome: "failed",
+        scope,
+        details: { stage, reason: "http_error", httpStatus: response.status },
+      });
+    }
+  } catch (error) {
+    reportDiagnostic({
+      operation: "summary.export",
+      outcome: "failed",
+      error,
+      scope,
+      details: { stage, reason: "transport_error" },
+    });
   }
 }
 
@@ -257,7 +295,33 @@ export async function summaryTrace<T>(
 ): Promise<T> {
   const identifiers = safeScope(scope);
   if (!identifiers || !STAGES.has(stage)) return await work();
+  ensureTraceContext();
+  const parent = trace.getActiveSpan()?.spanContext();
+  if (parent && trace.isSpanContextValid(parent) && !(parent.traceFlags & 1)) return await work();
+  const current: SpanContext = {
+    traceId:
+      parent && trace.isSpanContextValid(parent)
+        ? parent.traceId
+        : await deterministicTraceId(scope),
+    spanId: spanId(),
+    traceFlags: 1,
+    ...(parent?.traceState ? { traceState: parent.traceState } : {}),
+  };
+  return context.with(trace.setSpanContext(context.active(), current), () =>
+    summaryTraceWork(env, scope, stage, work, identifiers, current, parent, usage),
+  );
+}
 
+async function summaryTraceWork<T>(
+  env: unknown,
+  scope: SummaryTelemetryScope,
+  stage: SummaryStage,
+  work: () => T | Promise<T>,
+  identifiers: OtlpAttribute[],
+  current: SpanContext,
+  parent: SpanContext | undefined,
+  usage?: SummaryUsage,
+): Promise<T> {
   const started = Date.now();
   let outcome: "ok" | "error" = "ok";
   let result: T;
@@ -274,7 +338,7 @@ export async function summaryTrace<T>(
         value: { intValue: String(Math.max(0, Date.now() - started)) },
       },
     ];
-    await safelyExport(env, scope, stage, started, attributes);
+    await safelyExport(env, scope, stage, started, attributes, current, parent);
     throw error;
   }
 
@@ -287,7 +351,7 @@ export async function summaryTrace<T>(
     ...(usage ? safeFinishReason(usage.finishReason) : []),
     ...(usage ? safeDiagnosticConfidence(usage.confidence) : []),
   ];
-  await safelyExport(env, scope, stage, started, attributes);
+  await safelyExport(env, scope, stage, started, attributes, current, parent);
   return result;
 }
 
@@ -297,13 +361,14 @@ async function safelyExport(
   stage: SummaryStage,
   started: number,
   attributes: OtlpAttribute[],
+  current: SpanContext,
+  parent: SpanContext | undefined,
 ): Promise<void> {
   try {
-    const traceId = await deterministicTraceId(scope);
-    await exportSpan(env, {
-      traceId,
-      spanId: spanId(),
-      // Deliberately no parentSpanId: independent durable executions/replays.
+    await exportSpan(env, scope, stage, {
+      traceId: current.traceId,
+      spanId: current.spanId,
+      ...(parent && trace.isSpanContextValid(parent) ? { parentSpanId: parent.spanId } : {}),
       name: `summary ${stage}`,
       kind: 1,
       startTimeUnixNano: nanos(started),
@@ -320,8 +385,15 @@ async function safelyExport(
           : 1,
       },
     });
-  } catch {
-    // Includes unexpected crypto/runtime/export failures; domain work wins.
+  } catch (error) {
+    // Do not retry export here: this catch includes trace construction failures.
+    reportDiagnostic({
+      operation: "summary.export",
+      outcome: "failed",
+      error,
+      scope,
+      details: { stage, reason: "telemetry_internal_error" },
+    });
   }
 }
 

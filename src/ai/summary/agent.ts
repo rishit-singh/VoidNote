@@ -9,6 +9,10 @@ import { Think } from "@cloudflare/think";
 import { wrapLanguageModel } from "ai";
 
 import { WorkspaceError } from "../../contracts/workspace";
+import { createAgentTelemetry } from "../../telemetry/agent";
+import { withTraceContext } from "../../telemetry/context";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
+import { executionTrace } from "../../telemetry/execution";
 import { emitSummaryUsage, summaryTrace } from "../../telemetry/summary";
 import { requestInferenceStreamUsage } from "../inference";
 import type { SummaryPolicy, SummaryUsage } from "../runtime";
@@ -21,6 +25,7 @@ import {
   summaryFailureMessage,
 } from "./failure";
 import { resolveSummaryPrompt } from "./instructions";
+import { StaleSummarySourceError } from "./preparation";
 import {
   failSummary,
   getSummaryExecution,
@@ -33,7 +38,9 @@ import { observeSummaryUsage } from "./usage";
 // directly so its namespace/workflow types do not form a second recursive alias.
 export type SummaryEnvironment = Cloudflare.Env;
 
-type SummaryScope = SummaryWorkflowParams & { policy: SummaryPolicy };
+type SummaryScope = SummaryWorkflowParams & {
+  policy: SummaryPolicy;
+};
 
 type SummaryState = {
   version: 1;
@@ -49,12 +56,38 @@ type SummaryState = {
   pendingUsage?: SummaryUsage | null;
   // Retained after settlement so terminal diagnosis survives usage receipt cleanup.
   failureEvidence?: ReturnType<typeof classifySummaryFailure> | null;
+  // Saved before throwing across the Think submission boundary. Only the DB
+  // terminal write may be retried once an admission attempt has failed.
+  admissionRejection?: { status: "superseded" | "blocked"; message: string };
 };
 
 const interruptedMessage =
   "Summary inference was interrupted and its outcome is uncertain. No automatic model retry was issued.";
 
 export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
+  #telemetry: ReturnType<typeof createAgentTelemetry>;
+
+  override async onChatResponse(result: Parameters<Think["onChatResponse"]>[0]): Promise<void> {
+    try {
+      await super.onChatResponse(result);
+    } finally {
+      await this.#telemetry?.flush();
+      this.#telemetry = undefined;
+    }
+  }
+
+  override async onChatError(
+    error: unknown,
+    context?: Parameters<Think["onChatError"]>[1],
+  ): Promise<unknown> {
+    try {
+      return await super.onChatError(error, context);
+    } finally {
+      await this.#telemetry?.flush();
+      this.#telemetry = undefined;
+    }
+  }
+
   override initialState: SummaryState = {
     version: 1,
     scope: null,
@@ -100,6 +133,14 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
   }
 
   override async beforeTurn(context: TurnContext): Promise<TurnConfig> {
+    return withTraceContext(this.#scope().traceContext, () =>
+      executionTrace(this.env, this.#scope(), "summary.agent.prepare", () =>
+        this.#prepareTurn(context),
+      ),
+    );
+  }
+
+  async #prepareTurn(context: TurnContext): Promise<TurnConfig> {
     const scope = this.#scope();
     const execution = await getSummaryExecution(this.env, scope.workspaceId, scope.jobId);
     this.#assertPinnedScope({ ...scope, policy: summaryPolicySchema.parse(execution.policy) });
@@ -112,6 +153,10 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       throw new Error("Summary execution is no longer active.");
     }
 
+    if (this.state.admissionRejection) {
+      throw new Error(this.state.admissionRejection.message);
+    }
+
     if (this.state.inferenceStarted) {
       throw new Error(interruptedMessage);
     }
@@ -121,14 +166,22 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       throw new Error("Summary model must resolve before admission.");
     }
 
+    this.#telemetry = createAgentTelemetry(this.env, {
+      workspaceId: scope.workspaceId,
+      jobId: scope.jobId,
+      agentName: "SummaryAgent",
+      ...(scope.traceContext ? { traceContext: scope.traceContext } : {}),
+    });
+
     return {
+      telemetry: this.#telemetry?.options,
       model: wrapLanguageModel({
         model,
         middleware: {
           transformParams: async ({ params }) => {
             // Runs after Think adds the final-answer instruction/schema and the
             // SDK filters tools. Count the actual request, not just the transcript.
-            await this.#reserveInference(summaryInputTokenBound(params));
+            await this.#reserveInference(params);
 
             return params;
           },
@@ -147,10 +200,11 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     };
   }
 
-  async #reserveInference(inputTokenBound: number): Promise<void> {
+  async #reserveInference(request: { prompt: unknown; tools?: unknown }): Promise<void> {
     const scope = this.#scope();
     if (
       this.state.inferenceStarted ||
+      this.state.admissionRejection ||
       this.state.cancelled ||
       this.env.SUMMARY_ENABLED !== "true"
     ) {
@@ -158,6 +212,7 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     }
 
     try {
+      const inputTokenBound = summaryInputTokenBound(request, scope.policy);
       await summaryTrace(this.env, scope, "agent.reserve", () =>
         reserveSummaryInference(
           this.env,
@@ -168,15 +223,16 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
         ),
       );
     } catch (error) {
-      await failSummary(
-        this.env,
-        scope.workspaceId,
-        scope.jobId,
-        "blocked",
-        error instanceof WorkspaceError
-          ? error.message
-          : "Summary inference could not be claimed. No new model request was sent.",
-      );
+      this.setState({
+        ...this.state,
+        admissionRejection: {
+          status: error instanceof StaleSummarySourceError ? "superseded" : "blocked",
+          message:
+            error instanceof WorkspaceError
+              ? `Summary stopped at inference admission: ${error.message}`
+              : "Summary inference could not be claimed. No new model request was sent.",
+        },
+      });
       throw error;
     }
 
@@ -253,7 +309,11 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
   }
 
   /** Internal Workflow RPC: return only a user-safe diagnosis from durable evidence. */
-  diagnoseSummaryFailure(error: unknown): string {
+  summaryFailureOutcome(error: unknown) {
+    if (this.state.admissionRejection) {
+      return this.state.admissionRejection;
+    }
+
     const scope = this.#scope();
     const evidence = this.state.failureEvidence;
     const errorKind = classifyThinkSubmissionError(error);
@@ -268,7 +328,7 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
 
     this.setState({ ...this.state, failureEvidence: diagnosis });
 
-    return summaryFailureMessage(diagnosis);
+    return { status: "failed" as const, message: summaryFailureMessage(diagnosis) };
   }
 
   async #settleUsage(): Promise<boolean> {
@@ -283,9 +343,17 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       this.setState({ ...this.state, pendingUsage: null });
 
       return true;
-    } catch {
+    } catch (error) {
       // Retain the original hold until settlement succeeds. Never log usage
       // payloads or database errors, and never re-enter inference from recovery.
+      reportDiagnostic({
+        operation: "summary.usage_settlement",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.workspaceId, jobId: scope.jobId },
+        details: { stage: "settle" },
+      });
+
       return false;
     }
   }
@@ -338,7 +406,11 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       throw new Error("Unsupported summary step policy.");
     }
 
-    const scope: SummaryScope = { ...params, policy };
+    const scope: SummaryScope = {
+      ...params,
+      policy,
+      ...(execution.traceContext ? { traceContext: execution.traceContext } : {}),
+    };
     this.#assertPinnedScope(scope);
 
     if (!this.state.scope) {
@@ -346,6 +418,13 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     }
 
     if (this.state.cancelled || (execution.status !== "queued" && execution.status !== "running")) {
+      return null;
+    }
+
+    if (this.state.admissionRejection) {
+      const { status, message } = this.state.admissionRejection;
+      await failSummary(this.env, params.workspaceId, params.jobId, status, message);
+
       return null;
     }
 
@@ -364,10 +443,15 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
     } else {
       this.setState({ ...this.state, workflowAttempted: true });
       try {
-        await this.runWorkflow("SUMMARY_WORKFLOW", params, {
+        const workflowParams = {
+          workspaceId: params.workspaceId,
+          jobId: params.jobId,
+          ...(execution.traceContext ? { traceContext: execution.traceContext } : {}),
+        };
+        await this.runWorkflow("SUMMARY_WORKFLOW", workflowParams, {
           id: workflowId,
           agentBinding: "SUMMARY_AGENT",
-          metadata: params,
+          metadata: workflowParams,
         });
       } catch (creationError) {
         // The create may have committed before its response/tracking failed.
@@ -375,7 +459,14 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
         // propagate the error so the durable outbox can retry this same ID.
         try {
           await this.#confirmWorkflow(workflowId);
-        } catch {
+        } catch (confirmationError) {
+          reportDiagnostic({
+            operation: "summary.dispatch",
+            outcome: "deferred",
+            error: confirmationError,
+            scope: { workspaceId: params.workspaceId, jobId: params.jobId },
+            details: { stage: "confirm_after_create_failure" },
+          });
           throw creationError;
         }
       }
@@ -447,6 +538,10 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
       submission.status === "aborted" ||
       submission.status === "skipped"
     ) {
+      if (this.state.admissionRejection) {
+        return;
+      }
+
       const evidence = this.state.failureEvidence;
       const errorKind = classifyThinkSubmissionError(submission.error);
       const finalAnswerAbsent =
@@ -481,16 +576,23 @@ export class SummaryAgent extends Think<SummaryEnvironment, SummaryState> {
   }
 
   protected override async onChatRecovery(): Promise<ChatRecoveryOptions> {
+    if (this.state.admissionRejection) {
+      return { continue: false };
+    }
+
     this.setState({ ...this.state, inferenceUncertain: true });
     const scope = this.#scope();
     try {
       await failSummary(this.env, scope.workspaceId, scope.jobId, "failed", interruptedMessage);
-    } catch {
+    } catch (error) {
       // The durable uncertainty marker survives database outages. Do not throw
       // from this hook: the SDK must still receive the no-continuation decision.
-      console.error("summary.recovery.failure_pending", {
-        workspaceId: scope.workspaceId,
-        jobId: scope.jobId,
+      reportDiagnostic({
+        operation: "summary.recovery",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.workspaceId, jobId: scope.jobId },
+        details: { stage: "persist_terminal_failure" },
       });
     }
 

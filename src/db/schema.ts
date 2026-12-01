@@ -1,3 +1,4 @@
+import type { TraceCarrier } from "../telemetry/context";
 import { sql } from "drizzle-orm";
 import {
   bigint,
@@ -366,6 +367,7 @@ export const analysisJobs = pgTable(
     source: jsonb("source").$type<import("../contracts/analysis").TranscriptVersion>().notNull(),
     policy: jsonb("policy").$type<import("../ai/runtime").SummaryPolicy>().notNull(),
     context: jsonb("context").$type<import("../ai/context").ContextReference>(),
+    traceContext: jsonb("trace_context").$type<TraceCarrier>(),
     error: text("error"),
     dispatchedAt: time("dispatched_at"),
     dispatchCheckedAt: time("dispatch_checked_at"),
@@ -475,6 +477,10 @@ export const noteSummaries = pgTable(
     snapshotId: uuid("snapshot_id").notNull(),
     source: jsonb("source").$type<import("../contracts/analysis").TranscriptVersion>().notNull(),
     analysis: jsonb("analysis").$type<import("../contracts/analysis").SummaryAnalysis>().notNull(),
+    researchTargets:
+      jsonb("research_targets").$type<
+        import("../contracts/analysis/research-targets").SummaryResearchTargets
+      >(),
     provenance: jsonb("provenance")
       .$type<import("../contracts/analysis").SummaryProvenance>()
       .notNull(),

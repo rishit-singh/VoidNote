@@ -35,6 +35,7 @@ import {
   workspaceMemberships,
   workspaces,
 } from "../schema";
+import { type ResearchSourceCache, validatePublishedResearchSource } from "./research-sources";
 
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 export type ThreadRow = typeof assistantThreads.$inferSelect;
@@ -58,8 +59,9 @@ export type ProfileSupersession = {
   contactRevision: number;
 };
 
-type SourceValidationBudget = {
+export type SourceValidationBudget = {
   remaining: number;
+  research?: ResearchSourceCache;
   memo?: Map<string, ValidatedSource>;
   visiting?: Set<string>;
   frames?: { depth: number; deepest: number }[];
@@ -542,9 +544,21 @@ async function validateSourceBatch(
 
     if (
       source.kind !== "url" &&
+      source.kind !== "research-finding" &&
+      source.kind !== "research-report" &&
       (source.researchRunId !== undefined || source.researchBatchId !== undefined)
     ) {
       throw new WorkspaceError("conflict", "Research scopes require a saved URL source.");
+    }
+
+    if (
+      source.kind !== "research-finding" &&
+      source.kind !== "research-report" &&
+      (source.researchReportVersion !== undefined ||
+        source.researchReportDigest !== undefined ||
+        source.researchFindingDigest !== undefined)
+    ) {
+      throw new WorkspaceError("conflict", "Publication versions require a research source");
     }
 
     if (
@@ -589,6 +603,14 @@ async function validateSourceBatch(
     }
 
     switch (source.kind) {
+      case "research-finding":
+      case "research-report":
+        if (source.researchBatchId !== undefined || source.url !== undefined) {
+          throw new WorkspaceError("conflict", "Research publications are not URL aliases");
+        }
+
+        await validatePublishedResearchSource(tx, principal, workspaceId, source, budget);
+        break;
       case "url": {
         const url = z.url().parse(source.url ?? source.id);
 

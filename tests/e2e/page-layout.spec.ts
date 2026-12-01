@@ -33,12 +33,15 @@ test("a populated desktop sidebar keeps account actions reachable in a short vie
   const bounds = await signOut.boundingBox();
   expect(bounds!.y).toBeGreaterThanOrEqual(0);
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(560);
-  expect(await sidebar.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  const recentNotes = sidebar.getByRole("region", { name: "Recent notes list", exact: true });
+  await recentNotes.getByRole("link").last().scrollIntoViewIfNeeded();
+  expect(await recentNotes.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await expect(signOut).toBeInViewport({ ratio: 1 });
   await expectContained(page);
 });
 
 for (const status of [404, 500]) {
-  test(`profile loading and ${status} fallbacks show back links only without the desktop list`, async ({
+  test(`profile loading and ${status} fallbacks show back links only on mobile`, async ({
     page,
     workspace,
   }) => {
@@ -69,7 +72,11 @@ for (const status of [404, 500]) {
       await page.goto(`/profiles/${person.id}`);
       await expect.poll(() => detailRequests).toBeGreaterThan(0);
       await expect(page.getByText("Loading profile…", { exact: true })).toBeVisible();
-      const back = page.getByRole("link", { name: "Back to profiles", exact: true });
+      const back = page
+        .getByRole("region", { name: "Profile pane", exact: true })
+        .getByRole("link", { name: "Back to profiles", exact: true });
+      await expect(back).toBeHidden();
+      await page.setViewportSize({ width: 761, height: 700 });
       await expect(back).toBeHidden();
       await page.setViewportSize({ width: 390, height: 700 });
       await expect(back).toBeVisible();
@@ -80,7 +87,7 @@ for (const status of [404, 500]) {
         }),
       ).toBeVisible();
       await expect(back).toBeVisible();
-      await page.setViewportSize({ width: 1440, height: 700 });
+      await page.setViewportSize({ width: 761, height: 700 });
       await expect(back).toBeHidden();
     } finally {
       release();
@@ -135,14 +142,15 @@ for (const width of [1440, 390]) {
     const headingTop = await top(heading);
     const firstNote = page.getByRole("list", { name: "Notes", exact: true }).locator("li").first();
     const noteTop = await top(firstNote);
-    await page.locator("#main-content").evaluate((element) => {
+    const notes = page.getByRole("region", { name: "Notes list", exact: true });
+    await notes.evaluate((element) => {
       element.scrollTop = 450;
     });
     await expect.poll(() => top(heading)).toBeCloseTo(headingTop, 0);
     expect(await top(firstNote)).toBeLessThan(noteTop - 300);
     const searchTop = await top(search);
     expect(searchTop).toBeGreaterThan(headingTop);
-    await page.locator("#main-content").evaluate((element) => {
+    await notes.evaluate((element) => {
       element.scrollTop += 100;
     });
     await expect.poll(() => top(search)).toBeCloseTo(searchTop, 0);
@@ -156,13 +164,15 @@ for (const width of [1440, 390]) {
     await expect(heading).toBeVisible();
     const headingTop = await top(heading);
     const sectionHeading = page.getByRole("heading", { name: "Recording", exact: true });
-    await page.locator("#main-content").evaluate((element) => {
+    const content = page.getByRole("region", { name: "Settings content", exact: true });
+    await content.evaluate((element) => {
       element.scrollTop = 110;
     });
+    expect(await content.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
     await expect.poll(() => top(heading)).toBeCloseTo(headingTop, 0);
     expect(await top(sectionHeading)).toBeGreaterThan(headingTop);
     const sectionTop = await top(sectionHeading);
-    await page.locator("#main-content").evaluate((element) => {
+    await content.evaluate((element) => {
       element.scrollTop += 20;
     });
     await expect.poll(() => top(sectionHeading)).toBeCloseTo(sectionTop, 0);
@@ -183,15 +193,13 @@ for (const width of [1440, 390]) {
     await expect(name).toHaveValue("Layout profile");
     const heading = page.getByRole("heading", { name: "Profiles", exact: true });
     const headingTop = await top(heading);
-    const back = page.getByRole("link", { name: "← Profiles", exact: true });
-    const content = page.locator("[data-profile-content]");
+    const back = page.getByRole("link", { name: "Back to profiles", exact: true });
+    const content = page.getByRole("region", { name: "Profile pane", exact: true });
     const profileHeading = content.getByRole("heading", { name: "Layout profile", exact: true });
     const controls = content.locator(":scope > div").first();
-    const mainTop = await top(page.locator("#main-content"));
-    const headerHeight = width > 760 ? 104 : 90;
     await expect(controls).toHaveCSS("position", "sticky");
-    await expect(controls).toHaveCSS("top", width > 1100 ? "0px" : `${headerHeight}px`);
-    const controlsTop = mainTop + headerHeight;
+    await expect(controls).toHaveCSS("top", "0px");
+    const controlsTop = await top(content);
     await expect.poll(() => top(controls)).toBeCloseTo(controlsTop, 1);
     const controlsPadding = await controls.evaluate((element) =>
       Number.parseFloat(getComputedStyle(element).paddingTop),
@@ -216,13 +224,11 @@ for (const width of [1440, 390]) {
       await expect.poll(() => top(profileHeading)).toBeCloseTo(controlsTop + controlsPadding, 1);
     } else {
       await expect(back).toBeVisible();
-      await page.locator("#main-content").evaluate((element) => {
+      await content.evaluate((element) => {
         element.scrollTop = 300;
       });
-      expect(
-        await page.locator("#main-content").evaluate((element) => element.scrollTop),
-      ).toBeGreaterThan(100);
-      expect(await content.evaluate((element) => element.scrollTop)).toBe(0);
+      expect(await content.evaluate((element) => element.scrollTop)).toBeGreaterThan(100);
+      expect(await page.locator("#main-content").evaluate((element) => element.scrollTop)).toBe(0);
       await expect.poll(() => top(controls)).toBeCloseTo(controlsTop, 1);
       await expect.poll(() => top(profileHeading)).toBeCloseTo(controlsTop + controlsPadding, 1);
       const nav = await page
@@ -248,10 +254,13 @@ for (const width of [1440, 390]) {
     const heading = page.getByRole("heading", { name: "My profile", exact: true });
     const headingTop = await top(heading);
     const main = page.locator("#main-content");
-    await main.evaluate((element) => {
+    const content = page.getByRole("region", { name: "My profile content", exact: true });
+    await expect(content).toHaveCSS("overflow-y", "auto");
+    await content.evaluate((element) => {
       element.scrollTop = 350;
     });
-    expect(await main.evaluate((element) => element.scrollTop)).toBeGreaterThan(200);
+    expect(await content.evaluate((element) => element.scrollTop)).toBeGreaterThan(200);
+    expect(await main.evaluate((element) => element.scrollTop)).toBe(0);
     await expect.poll(() => top(heading)).toBeCloseTo(headingTop, 0);
     expect(
       await page.locator("[data-profile-content]").evaluate((element) => element.scrollTop),

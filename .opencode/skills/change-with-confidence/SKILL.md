@@ -13,6 +13,10 @@ and current user decisions take precedence over these reusable defaults.
 
 ## 1. Establish the change contract
 
+- For substantive planning or cross-layer changes, first load
+  [grounded-implementation-planning](../grounded-implementation-planning/SKILL.md).
+  It owns plan continuity and the concrete file/contract-level approach required
+  before implementation or delegation.
 - Read current instructions, relevant implementation notes, source and callers.
   Check working-tree changes and preserve user work. Historical plans are evidence
   of earlier intent, not proof of current behavior.
@@ -110,6 +114,13 @@ Use the relevant checks, rather than mechanically adding state machinery everywh
 - **AI changes:** follow approved runtime/context/memory/tool/output decisions and
   current platform guidance. Enforce permissions in services/tools; persist versioned
   outputs and provenance. Keep unknown external outcomes recoverable.
+- **Failure handling:** an unexpected failure reaches its owning boundary/reporter
+  with structured, actionable evidence; do not silently swallow it or disguise it as
+  success. Explicitly classify intentional outcomes such as absence or cancellation.
+  Best-effort work still needs an observable failure path. Preserve retries and
+  uncertain outcomes, report once at the owning boundary, and never emit raw
+  credentials, user content or provider payloads. Prefer the established diagnostics
+  boundary when appropriate; avoid pass-through logging wrappers.
 
 ## 4. Verify the changed behavior
 
@@ -118,6 +129,9 @@ Use the relevant checks, rather than mechanically adding state machinery everywh
 - Run the appropriate existing focused checks first. Add regression coverage when
   it proves a meaningful failure mode or contract; do not mirror implementation or
   create tests merely for reversible low-impact edits.
+- For provider transport changes, exercise request construction in the target
+  runtime. Replacing global fetch can hide unsupported request options; use a
+  controlled outbound service when verifying runtime compatibility and redirects.
 - Prioritize applicable races: stale read after mutation, late hydration, lost
   response after commit, exact retry, concurrent edit/Undo, infinite-query invalidation,
   pagination seams, account switching and interrupted upload/replay.
@@ -149,8 +163,7 @@ Use the relevant checks, rather than mechanically adding state machinery everywh
   and verification method. Amend the existing rule; remove or explicitly supersede
   obsolete guidance. Keep tentative findings labeled until verified. Do not turn a
   one-off workaround into a universal rule or weaken a rule simply to pass a check.
-- Maintain a short dated [change log](CHANGELOG.md). Record material rule changes
-  and their reason, not task transcripts, private data or every code edit.
+- Update current guidance directly; Git retains its history.
 - Edit only the canonical skill location allowed in the current mode/scope. Once
   installed, the project skill is canonical; the plan draft becomes a handoff record.
   Report proposed out-of-scope guidance changes rather than silently changing global

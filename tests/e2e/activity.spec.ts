@@ -158,6 +158,7 @@ test("activity inbox catches up on live wakeups without replaying history and pe
   await expect(page.getByText("Summary ready", { exact: true })).toBeVisible();
   await expect(page.getByText("Summary ready", { exact: true })).toHaveCount(1);
 
+  await page.getByRole("button", { name: "Dismiss notification", exact: true }).click();
   await activityButton.click();
   const dialog = page.getByRole("dialog", { name: "Activity" });
   const completionRow = dialog
@@ -187,6 +188,14 @@ test("activity reconnect obtains a fresh lease after the authenticated scope cha
   const tickets: string[] = [];
   const sockets: Array<{ route: WebSocketRoute; scope: string }> = [];
   const closedScopes = new Set<string>();
+  let releaseOldChanges!: () => void;
+  const oldChangesReleased = new Promise<void>((resolve) => {
+    releaseOldChanges = resolve;
+  });
+  let observeOldChanges!: () => void;
+  const oldChangesStarted = new Promise<void>((resolve) => {
+    observeOldChanges = resolve;
+  });
 
   await page.route("**/api/activity.*", async (route) => {
     const request = route.request();
@@ -194,6 +203,7 @@ test("activity reconnect obtains a fresh lease after the authenticated scope cha
     const input = inputFromRequest(request);
     if (procedure === "activity.list" && request.method() === "GET") {
       const parsed = activityPageInputSchema.parse(input);
+      expect(parsed.workspaceId).toBe(workspace.session?.workspace.id);
       await route.fulfill({
         json: {
           result: {
@@ -205,11 +215,17 @@ test("activity reconnect obtains a fresh lease after the authenticated scope cha
           },
         },
       });
-      expect(parsed.workspaceId).toBe(workspace.session?.workspace.id);
       return;
     }
     if (procedure === "activity.changes" && request.method() === "GET") {
       const parsed = activityChangesInputSchema.parse(input);
+      // Authorize the request when received. Its response can finish after the
+      // simulated sign-in changes; that does not change the original identity.
+      expect(parsed.workspaceId).toBe(workspace.session?.workspace.id);
+      if (parsed.workspaceId === workspaceId) {
+        observeOldChanges();
+        await oldChangesReleased;
+      }
       await route.fulfill({
         json: {
           result: {
@@ -221,7 +237,6 @@ test("activity reconnect obtains a fresh lease after the authenticated scope cha
           },
         },
       });
-      expect(parsed.workspaceId).toBe(workspace.session?.workspace.id);
       return;
     }
     if (procedure === "activity.subscribe" && request.method() === "POST") {
@@ -258,11 +273,13 @@ test("activity reconnect obtains a fresh lease after the authenticated scope cha
   await page.goto("/");
   await expect.poll(() => sockets.length).toBe(1);
   expect(sockets[0]?.scope).toBe(`${workspaceId}:${userId}`);
+  await oldChangesStarted;
 
   workspace.session = {
     user: { id: otherUserId, email: "second@example.test" },
     workspace: { id: otherWorkspaceId, name: "Second workspace" },
   };
+  releaseOldChanges();
   await page.reload();
   await expect.poll(() => sockets.length).toBe(2);
   expect(sockets[1]?.scope).toBe(`${otherWorkspaceId}:${otherUserId}`);

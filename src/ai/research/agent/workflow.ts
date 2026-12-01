@@ -1,34 +1,96 @@
 import type { ThinkWorkflowStep } from "@cloudflare/think/workflows";
-import { ThinkWorkflow } from "@cloudflare/think/workflows";
+import { ThinkPromptValidationError, ThinkWorkflow } from "@cloudflare/think/workflows";
 import type { AgentWorkflowEvent, DefaultProgress } from "agents/workflows";
 import { NonRetryableError } from "cloudflare:workflows";
+import type { z } from "zod";
 
-import { researchRunPolicySchema } from "../../../config/research-runs";
+import {
+  RESEARCH_CONTEXT_CAPACITY_ERROR_CODE,
+  researchRunPolicySchema,
+} from "../../../config/research-runs";
 import { researchAgentScopeSchema } from "../../../contracts/research/agent";
 import type { ResearchAgentRunKey } from "../../../contracts/research/execution";
 import {
+  researchReferencedCandidateSchema,
   researchWorkflowCandidateFeedback,
   researchWorkflowCandidateSchema,
   researchWorkflowPublicationResultSchema,
 } from "../../../contracts/research/workflow";
+import { type TraceCarrier, withTraceContext } from "../../../telemetry/context";
+import { reportDiagnostic } from "../../../telemetry/diagnostics";
+import { executionTrace } from "../../../telemetry/execution";
 import type { ResearchWorkflowAgent, ResearchWorkflowAgentEnvironment } from "./agent";
-import { researchWorkflowCorrectionInstructions } from "./instructions";
+import {
+  researchWorkflowAssignmentPrompt,
+  researchWorkflowCorrectionInstructions,
+} from "./instructions";
 
 const MAX_FEEDBACK_CHARACTERS = 1000;
 
+type ResearchWorkflowParams = ResearchAgentRunKey & { traceContext?: TraceCarrier | null };
+
 export class ResearchInvestigationWorkflow extends ThinkWorkflow<
   ResearchWorkflowAgent,
-  ResearchAgentRunKey,
+  ResearchWorkflowParams,
   DefaultProgress,
   ResearchWorkflowAgentEnvironment
 > {
-  override async run(event: AgentWorkflowEvent<ResearchAgentRunKey>, step: ThinkWorkflowStep) {
-    const key = event.payload;
+  override async run(event: AgentWorkflowEvent<ResearchWorkflowParams>, step: ThinkWorkflowStep) {
+    return withTraceContext(event.payload.traceContext, () =>
+      executionTrace(this.env, event.payload, "research.workflow.run", () =>
+        this.#run(event, step),
+      ),
+    );
+  }
+
+  async #run(event: AgentWorkflowEvent<ResearchWorkflowParams>, step: ThinkWorkflowStep) {
+    const key = { workspaceId: event.payload.workspaceId, runId: event.payload.runId };
 
     if (event.instanceId !== key.runId) {
       throw new Error("Research Workflow identity does not match the run.");
     }
 
+    try {
+      return await this.investigate(key, step);
+    } catch (error) {
+      // Preserve the dispatcher's bounded, application-owned context diagnosis.
+      const errorMessage = error instanceof Error ? error.message : String(error);
+
+      const reason =
+        errorMessage.includes(RESEARCH_CONTEXT_CAPACITY_ERROR_CODE) ||
+        errorMessage === "Research model context exceeds its pinned limit." ||
+        errorMessage === "ThinkPromptError: Research model context exceeds its pinned limit."
+          ? "context_limit"
+          : "workflow_failed";
+
+      // Only persistence is retried here, never inference or research tools.
+      // The dispatch reconciler remains the fallback if this checkpoint fails.
+      try {
+        await step.do("acknowledge-research-failure", async () => {
+          await this.agent.failResearchRun(key, reason);
+          reportDiagnostic({
+            operation: "research.workflow",
+            outcome: "failed",
+            error,
+            scope: key,
+            details: { stage: "workflow_terminal", reason },
+          });
+        });
+      } catch (acknowledgementError) {
+        reportDiagnostic({
+          operation: "research.workflow",
+          outcome: "deferred",
+          error: acknowledgementError,
+          scope: key,
+          details: { stage: "failure_acknowledgement", reason: "dispatch_reconciliation_required" },
+        });
+      }
+
+      throw error;
+    }
+  }
+
+  private async investigate(key: ResearchAgentRunKey, step: ThinkWorkflowStep) {
     const execution = await step.do("prepare-research-run", async () => {
       const authorized = (await this.agent.prepareResearchRun(key)) as unknown;
 
@@ -51,27 +113,47 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
       };
     });
 
-    const initialPrompt = [
-      "Investigate the authorized assignment and return a complete structured report candidate.",
-      `Assignment: ${execution.scope.question}`,
-      `Admitted questions: ${JSON.stringify(execution.scope.questions)}`,
-      `Timeframe: ${JSON.stringify(execution.scope.timeframe)}`,
-    ].join("\n");
+    const candidateSchema =
+      execution.policy.investigatorPromptVersion === "fact-check-v2"
+        ? researchReferencedCandidateSchema
+        : researchWorkflowCandidateSchema;
 
-    let candidate = researchWorkflowCandidateSchema.parse(
-      await step.prompt("investigate", {
-        prompt: initialPrompt,
-        output: researchWorkflowCandidateSchema,
-        timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
-        cancelOnTimeout: true,
-      }),
-    );
+    let candidate: z.infer<typeof candidateSchema> | undefined;
 
-    let feedback = researchWorkflowCandidateFeedback(execution.scope, candidate).join("\n");
+    let feedback = "";
 
-    if (!feedback) {
+    try {
+      candidate = candidateSchema.parse(
+        await step.prompt("investigate", {
+          prompt: researchWorkflowAssignmentPrompt(execution.scope, execution.policy),
+          output: candidateSchema,
+          timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
+          cancelOnTimeout: true,
+        }),
+      );
+      feedback = researchWorkflowCandidateFeedback(
+        execution.scope,
+        candidate,
+        execution.policy.investigatorPromptVersion,
+      ).join("\n");
+    } catch (error) {
+      // Think's final tool uses a JSON Schema without a runtime validator.
+      // Its completed submission may therefore contain incomplete arguments;
+      // step.prompt validates them only after its durable wait event arrives.
+      // Treat that specific failure as candidate repair, not another investigation.
+      if (!(error instanceof ThinkPromptValidationError)) {
+        throw error;
+      }
+
+      feedback =
+        "The final tool arguments did not match the report schema. Return ALL five required fields: answer, quality, findings, gaps, stopReason. Findings must cover every admitted question and include all required citation fields. An answer/quality-only object is invalid.";
+    }
+
+    if (candidate && !feedback) {
+      const initialCandidate = candidate;
+
       const publication = await step.do("publish-initial-candidate", async () => {
-        const result = (await this.agent.publishResearchCandidate(candidate)) as unknown;
+        const result = (await this.agent.publishResearchCandidate(initialCandidate)) as unknown;
 
         return researchWorkflowPublicationResultSchema.parse(result);
       });
@@ -86,20 +168,46 @@ export class ResearchInvestigationWorkflow extends ThinkWorkflow<
     feedback = feedback.slice(0, MAX_FEEDBACK_CHARACTERS);
     await this.agent.setCorrectionMode();
 
-    const corrected = await step.prompt("correct-candidate", {
-      key: "correction-1",
-      prompt: researchWorkflowCorrectionInstructions(initialPrompt, feedback),
-      output: researchWorkflowCandidateSchema,
-      timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
-      cancelOnTimeout: true,
-    });
+    let corrected: unknown;
 
-    candidate = researchWorkflowCandidateSchema.parse(corrected);
-    feedback = researchWorkflowCandidateFeedback(execution.scope, candidate).join("\n");
+    try {
+      corrected = await step.prompt("correct-candidate", {
+        key: "correction-1",
+        prompt: researchWorkflowCorrectionInstructions(
+          execution.scope,
+          execution.policy,
+          feedback,
+          execution.policy.investigatorPromptVersion === "fact-check-v2" && candidate
+            ? {
+                candidate,
+                ...(await this.agent.correctionReferences(candidate)),
+              }
+            : { candidate: null, passages: [], missingRefs: [] },
+        ),
+        output: candidateSchema,
+        timeout: `${Math.ceil(execution.policy.deadlineMs / 1000)} seconds`,
+        cancelOnTimeout: true,
+      });
+    } catch (error) {
+      if (error instanceof ThinkPromptValidationError) {
+        throw new NonRetryableError(
+          "The corrected report still does not match the required report schema.",
+        );
+      }
+
+      throw error;
+    }
+
+    candidate = candidateSchema.parse(corrected);
+    feedback = researchWorkflowCandidateFeedback(
+      execution.scope,
+      candidate,
+      execution.policy.investigatorPromptVersion,
+    ).join("\n");
 
     if (feedback) {
       throw new NonRetryableError(
-        `The corrected report still does not cover the admitted questions: ${feedback.slice(0, MAX_FEEDBACK_CHARACTERS)}`,
+        `The corrected report failed validation: ${feedback.slice(0, MAX_FEEDBACK_CHARACTERS)}`,
       );
     }
 

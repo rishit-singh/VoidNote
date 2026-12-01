@@ -1,12 +1,30 @@
 import { z } from "zod";
-export type { AssistantOutputFrame, AssistantOutputScope } from "./output.ts";
+export type {
+  AssistantOutputAck,
+  AssistantOutputFrame,
+  AssistantOutputScope,
+  AssistantOutputThread,
+  AssistantOutputThreadScope,
+  AssistantOutputV2Frame,
+} from "./output.ts";
 export {
   ASSISTANT_OUTPUT_LEASE_MS,
+  ASSISTANT_OUTPUT_POLICY,
   ASSISTANT_OUTPUT_PROTOCOL,
+  ASSISTANT_OUTPUT_PROTOCOL_V1,
+  ASSISTANT_OUTPUT_PROTOCOL_V2,
+  assistantOutputAckSchema,
   assistantOutputFrameSchema,
   assistantOutputLeaseSchema,
+  assistantOutputMessageScopeSchema,
+  assistantOutputReauthSchema,
+  assistantOutputResumeSchema,
   assistantOutputScopeSchema,
+  assistantOutputThreadSchema,
+  assistantOutputThreadScopeSchema,
+  assistantOutputV2FrameSchema,
 } from "./output.ts";
+export { ObsoleteResearchMemorySourceError } from "./research-memory";
 
 const id = z.uuid();
 
@@ -32,7 +50,18 @@ export const assistantTurnStatusSchema = z.enum([
 ]);
 
 export const assistantSourceSchema = z.object({
-  kind: z.enum(["note", "summary", "transcript", "person", "message", "url", "memory", "artifact"]),
+  kind: z.enum([
+    "note",
+    "summary",
+    "transcript",
+    "person",
+    "message",
+    "url",
+    "memory",
+    "artifact",
+    "research-finding",
+    "research-report",
+  ]),
   id: z.string().min(1).max(2000),
   label: z.string().max(300),
   revision: z.number().int().nonnegative().optional(),
@@ -51,6 +80,15 @@ export const assistantSourceSchema = z.object({
   runId: id.optional(),
   researchRunId: id.optional(),
   researchBatchId: id.optional(),
+  researchReportVersion: z.literal("research-report-v1").optional(),
+  researchReportDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  researchFindingDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   startSeconds: z.number().nonnegative().max(7200).optional(),
   endSeconds: z.number().nonnegative().max(7200).optional(),
 });
@@ -81,6 +119,15 @@ export const assistantTurnSchema = z.object({
   error: z.string().max(1000).nullable(),
   createdAt: timestamp,
   updatedAt: timestamp,
+});
+
+/** Atomic admission receipt; turn-only readers retain their existing shape. */
+export const assistantSendReceiptSchema = assistantTurnSchema.extend({
+  userMessage: assistantMessageSchema.extend({ role: z.literal("user") }),
+  acceptanceSequence: z.number().int().positive(),
+  // Immediate SQL predecessor at acceptance, including on historical replay.
+  previousMessageId: id.nullable(),
+  replayed: z.boolean(),
 });
 
 export const assistantHistorySchema = z.object({
@@ -158,6 +205,7 @@ export const assistantArtifactListItemSchema = assistantArtifactSchema.omit({ co
 
 export type AssistantThread = z.infer<typeof assistantThreadSchema>;
 export type AssistantTurn = z.infer<typeof assistantTurnSchema>;
+export type AssistantSendReceipt = z.infer<typeof assistantSendReceiptSchema>;
 export type AssistantHistory = z.infer<typeof assistantHistorySchema>;
 export type AssistantMessage = z.infer<typeof assistantMessageSchema>;
 export type AssistantToolResult = z.infer<typeof assistantToolResultSchema>;

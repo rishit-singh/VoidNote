@@ -103,6 +103,21 @@ void test("request-sized admission includes system, messages, UTF-8 and final-an
   }
 });
 
+void test("v11 reserves output inside the selected model window before inference", () => {
+  const current = summaryPolicy(summaryBudgetPricing.model);
+  const nearWindow = { prompt: "x".repeat(summaryBudgetPricing.contextWindowTokens - 4000) };
+  assert.throws(
+    () => summaryInputTokenBound(nearWindow, current),
+    /model input token bound exceeds capacity/,
+  );
+  assert.ok(summaryInputTokenBound(nearWindow, { ...current, promptVersion: "summary-v10" }) > 0);
+  assert.throws(
+    () =>
+      summaryInputTokenBound({ prompt: "short" }, { ...current, model: "@cf/unconfigured/model" }),
+    /no configured input window/,
+  );
+});
+
 void test("settlement uses complete nonnegative provider totals and rounds only the combined cost", () => {
   assert.equal(
     summaryUsageMicroUsd(summaryBudgetPricing.model, { inputTokens: 6878, outputTokens: 1683 }),

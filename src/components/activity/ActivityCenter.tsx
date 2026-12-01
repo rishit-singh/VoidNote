@@ -167,7 +167,12 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
       }
     }
     void applyActivityChanges(workspaceId, changesQuery.data.items, runtime).catch(() => {});
-    const listFilter = runtime.trpc.activity.list.queryFilter({ workspaceId });
+    // Replay advances the inbox head. Historical pages are explicit pagination,
+    // not additional polling subscriptions to every new background event.
+    const listFilter = {
+      queryKey: activityPageQueryOptions(workspaceId).queryKey,
+      exact: true,
+    };
     void runtime.queryClient
       .cancelQueries(listFilter)
       .then(() => {
@@ -424,17 +429,20 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <div className="fixed right-4 top-4 z-30 [@media(max-width:760px)]:bottom-[calc(68px+env(safe-area-inset-bottom))] [@media(max-width:760px)]:left-3 [@media(max-width:760px)]:right-auto [@media(max-width:760px)]:top-auto">
+      <div className="fixed right-4 top-4 z-30 [@media(max-width:760px)]:bottom-[calc(10px+env(safe-area-inset-bottom))] [@media(max-width:760px)]:right-3 [@media(max-width:760px)]:top-auto">
         <DialogTrigger asChild>
           <Button
             variant="outline"
-            className="relative gap-2 border-vn-stroke bg-vn-sidebar shadow-sm"
+            className="relative gap-2 border-vn-stroke bg-vn-sidebar shadow-sm [@media(max-width:760px)]:w-11 [@media(max-width:760px)]:px-0"
             aria-label={unreadCount > 0 ? `Activity, ${unreadCount} unread` : "Activity"}
           >
             <BellIcon aria-hidden="true" />
             <span className="[@media(max-width:760px)]:sr-only">Activity</span>
             {unreadCount > 0 && (
-              <Badge variant="secondary" className="min-w-5 justify-center px-1.5 tabular-nums">
+              <Badge
+                variant="secondary"
+                className="min-w-5 justify-center px-1.5 tabular-nums [@media(max-width:760px)]:absolute [@media(max-width:760px)]:-right-1 [@media(max-width:760px)]:-top-2"
+              >
                 {unreadCount > 99 ? "99+" : unreadCount}
               </Badge>
             )}

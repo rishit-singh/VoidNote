@@ -13,6 +13,8 @@ import {
   summaryOverviewSchema,
 } from "@/contracts/analysis";
 import { createAnalysisRepository } from "@/db/analysis";
+import { summaryResearchStatusSchema } from "@/contracts/analysis";
+import { readSummaryResearchStatus } from "@/db/research";
 import {
   analysisPolicy,
   notifySummaryJob,
@@ -130,6 +132,14 @@ export const appRouter = router({
   research: researchRouter,
   researchRuns: researchRunsRouter,
   summaries: router({
+    researchStatus: procedure
+      .input(scope.extend({ summaryId: idSchema }).strict())
+      .output(summaryResearchStatusSchema)
+      .query(({ ctx, input }) =>
+        withDatabase((db) =>
+          readSummaryResearchStatus(db, ctx.principal, input.workspaceId, input.summaryId),
+        ),
+      ),
     overview: procedure
       .input(summaryOverviewInputSchema)
       .output(summaryOverviewSchema)

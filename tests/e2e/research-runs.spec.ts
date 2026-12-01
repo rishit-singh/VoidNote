@@ -3,11 +3,13 @@ import { z } from "zod";
 
 import {
   assistantHistoryInputSchema,
+  assistantOutputThreadScopeSchema,
   assistantScopeSchema,
   type AssistantThread,
 } from "../../src/contracts/assistant";
 import {
   researchRunDetailSchema,
+  researchRunListItem,
   researchRunListInputSchema,
 } from "../../src/contracts/research/runs";
 import { expect, test, timestamp, workspaceId } from "./workspace-fixture";
@@ -97,6 +99,12 @@ test("research run detail shows report evidence and accepts an ordinary stop req
       return route.fulfill({ json: { result: { data: current } } });
     }
 
+    if (url.pathname === "/api/researchRuns.status") {
+      expect(request.method()).toBe("GET");
+      expect(inputSchema.parse(raw)).toEqual({ workspaceId, runId });
+      return route.fulfill({ json: { result: { data: researchRunListItem(current) } } });
+    }
+
     if (url.pathname === "/api/researchRuns.cancel") {
       expect(request.method()).toBe("POST");
       expect(inputSchema.parse(raw)).toEqual({ workspaceId, runId });
@@ -141,10 +149,13 @@ test("research result keeps its last saved report visible when a refresh fails",
 }) => {
   const detail = run("completed");
   let readsUnavailable = false;
+  let failedDetailReads = 0;
+  let successfulStatusReads = 0;
+  await page.clock.install();
   await page.route("**/api/researchRuns.*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    if (url.pathname !== "/api/researchRuns.get") {
+    if (!["/api/researchRuns.get", "/api/researchRuns.status"].includes(url.pathname)) {
       throw new Error(`Unexpected research run procedure: ${url.pathname}`);
     }
 
@@ -154,6 +165,9 @@ test("research result keeps its last saved report visible when a refresh fails",
       runId,
     });
     if (readsUnavailable) {
+      if (url.pathname.endsWith(".get")) {
+        failedDetailReads++;
+      }
       return route.fulfill({
         status: 503,
         json: {
@@ -166,15 +180,26 @@ test("research result keeps its last saved report visible when a refresh fails",
       });
     }
 
-    return route.fulfill({ json: { result: { data: detail } } });
+    if (url.pathname.endsWith(".status")) {
+      successfulStatusReads++;
+    }
+    return route.fulfill({
+      json: {
+        result: { data: url.pathname.endsWith(".status") ? researchRunListItem(detail) : detail },
+      },
+    });
   });
 
   await page.goto(`/research/${runId}`);
   await expect(
     page.getByText("The team announced the new public program in November."),
   ).toBeVisible();
+  await expect.poll(() => successfulStatusReads).toBe(1);
   readsUnavailable = true;
+  // Focus refresh only runs for stale queries; the production policy is 30 seconds.
+  await page.clock.fastForward(31_000);
   await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect.poll(() => failedDetailReads).toBeGreaterThan(0);
   await expect(page.getByText("Showing the last saved research")).toBeVisible();
   await expect(
     page.getByText("The team announced the new public program in November."),
@@ -182,6 +207,50 @@ test("research result keeps its last saved report visible when a refresh fails",
   readsUnavailable = false;
   await page.getByRole("button", { name: "Retry loading" }).click();
   await expect(page.getByText("Showing the last saved research")).toHaveCount(0);
+});
+
+test("active research polls compact status and loads the final report once", async ({ page }) => {
+  await page.clock.install();
+  let current = run("running");
+  let details = 0;
+  let statuses = 0;
+  await page.route("**/api/researchRuns.*", async (route) => {
+    const url = new URL(route.request().url());
+    expect(route.request().method()).toBe("GET");
+    expect(inputSchema.parse(JSON.parse(url.searchParams.get("input") ?? "{}"))).toEqual({
+      workspaceId,
+      runId,
+    });
+    if (url.pathname === "/api/researchRuns.get") {
+      details++;
+      return route.fulfill({ json: { result: { data: current } } });
+    }
+    if (url.pathname === "/api/researchRuns.status") {
+      statuses++;
+      const item = researchRunListItem(current);
+      expect(item).not.toHaveProperty("report");
+      expect(item).not.toHaveProperty("findings");
+      return route.fulfill({ json: { result: { data: item } } });
+    }
+    throw new Error(`Unexpected research procedure: ${url.pathname}`);
+  });
+  await page.goto(`/research/${runId}`);
+  await expect(page.getByText("Researching", { exact: true })).toBeVisible();
+  await expect.poll(() => statuses).toBe(1);
+  await page.clock.fastForward(5_100);
+  await expect.poll(() => statuses).toBe(2);
+  expect(details).toBe(1);
+  current = run("completed");
+  await page.clock.fastForward(5_100);
+  await expect(page.getByText("Completed", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("The team announced the new public program in November."),
+  ).toBeVisible();
+  expect(details).toBe(2);
+  const terminalReads = statuses;
+  await page.clock.fastForward(60_000);
+  expect(statuses).toBe(terminalReads);
+  expect(details).toBe(2);
 });
 
 test("an assistant thread shows its research task even without a note association", async ({
@@ -241,12 +310,29 @@ test("an assistant thread shows its research task even without a note associatio
       expect(request.method()).toBe("GET");
       return ok(route, []);
     }
+    if (url.pathname === "/api/assistant.outputThreadLease") {
+      expect(request.method()).toBe("POST");
+      expect(assistantOutputThreadScopeSchema.parse(raw)).toEqual({
+        workspaceId,
+        threadId: thread.id,
+      });
+      return route.fulfill({
+        status: 501,
+        json: {
+          error: {
+            message: "Provisional output is disabled in this research-task fixture.",
+            code: -32603,
+            data: { code: "NOT_IMPLEMENTED", httpStatus: 501 },
+          },
+        },
+      });
+    }
 
     throw new Error(`Unexpected assistant procedure: ${url.pathname}`);
   });
 
   let listCalls = 0;
-  await page.route("**/api/researchRuns.list?*", async (route) => {
+  await page.route("**/api/researchRuns.listItems?*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     expect(request.method()).toBe("GET");
@@ -262,7 +348,7 @@ test("an assistant thread shows its research task even without a note associatio
       limit: 6,
     });
     listCalls++;
-    return ok(route, [task]);
+    return ok(route, [researchRunListItem(task)]);
   });
 
   await page.goto(`/notes/${note.id}`);

@@ -14,6 +14,7 @@ import { tool, wrapLanguageModel } from "ai";
 
 import type { ResearchRunPolicy } from "../../../config/research-runs";
 import { researchAgentToolSchemas } from "../../../contracts/research/agent";
+import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { researchAgentName } from "../agent-identity";
 import type {
   ResearchAgentEnvironment,
@@ -305,13 +306,9 @@ export class ResearchAgent extends Think<ResearchAgentEnvironment, ResearchAgent
 
     const runKey = { workspaceId: scope.workspaceId, runId: scope.runId };
 
-    const execution = await this.createServices().execution(runKey);
+    const execution = await this.createServices().executionState(runKey);
 
-    if (
-      execution.scope.workspaceId !== scope.workspaceId ||
-      execution.scope.runId !== scope.runId ||
-      JSON.stringify(execution.policy) !== JSON.stringify(this.state.policy)
-    ) {
+    if (JSON.stringify(execution.policy) !== JSON.stringify(this.state.policy)) {
       throw new Error("Research authorization or pinned policy changed during execution.");
     }
 
@@ -530,7 +527,16 @@ export class ResearchAgent extends Think<ResearchAgentEnvironment, ResearchAgent
 
     try {
       await this.#retryPublication();
-    } catch {
+    } catch (error) {
+      const scope = this.#scope();
+
+      reportDiagnostic({
+        operation: "research.agent.publication_reconcile",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.workspaceId, runId: scope.runId },
+        details: { stage: "publication_receipt" },
+      });
       await this.#deferPublicationReconciliation();
 
       return;
@@ -549,8 +555,16 @@ export class ResearchAgent extends Think<ResearchAgentEnvironment, ResearchAgent
     } else if (!this.state.publicationReceiptId) {
       try {
         await this.#fail(interruptedMessage);
-      } catch {
-        // Keep recovery no-continuation even if Postgres is temporarily unavailable.
+      } catch (error) {
+        const scope = this.#scope();
+
+        reportDiagnostic({
+          operation: "research.agent.recovery",
+          outcome: "deferred",
+          error,
+          scope: { workspaceId: scope.workspaceId, runId: scope.runId },
+          details: { stage: "persist_interrupted_failure" },
+        });
       }
     }
 
@@ -776,8 +790,16 @@ export class ResearchAgent extends Think<ResearchAgentEnvironment, ResearchAgent
   async #deferPublicationReconciliation(): Promise<void> {
     try {
       await this.schedule(30, "reconcileResearchPublication");
-    } catch {
-      // The durable pending payload remains available to explicit reconciliation.
+    } catch (error) {
+      const scope = this.#scope();
+
+      reportDiagnostic({
+        operation: "research.agent.publication_reconcile",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.workspaceId, runId: scope.runId },
+        details: { stage: "schedule_reconciliation" },
+      });
     }
   }
 

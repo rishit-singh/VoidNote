@@ -15,6 +15,10 @@ rules in their owning skill rather than maintaining competing copies.
 
 ## Start with evidence and scope
 
+Use [grounded-implementation-planning](../grounded-implementation-planning/SKILL.md)
+for the required plan-to-code reconciliation and concrete implementation map.
+It owns planning detail; this skill owns structural conventions.
+
 1. Read project instructions, current plans and the affected implementation.
 2. Inspect the worktree and preserve unrelated changes. Respect Plan/Build mode and
    separate authorization for commits, pushes, deployments and data writes.
@@ -40,6 +44,14 @@ rules in their owning skill rather than maintaining competing copies.
   establishing its real consumers and contract.
 - Split oversized modules by authority and lifecycle, not arbitrary line counts.
   Renaming a mixed-responsibility module does not resolve ownership.
+- Unexpected failures belong to an explicit owner: propagate them or report
+  structured evidence at the boundary. Classify intentional fallback outcomes,
+  keep best-effort failures observable, preserve retry semantics, and avoid duplicate
+  reporting or raw sensitive data in logs. Use established diagnostics when useful;
+  do not create one-call wrappers.
+- Prefer small, focused TypeScript/Bun operational scripts to long CLI bootstrap
+  sequences. Keep scripts reusable where consumers exist, validated and safe in
+  their output, without introducing a general script framework.
 
 Typical layer/domain locations are `contracts/notes`, `server/notes`, `db/notes`,
 `queries/notes`, `stores/notes`, `components/notes`. Adapt paths to the approved

@@ -9,6 +9,17 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
 
 ## Start here
 
+- Before substantive planning, architecture changes, or cross-layer implementation,
+  load `grounded-implementation-planning`. Read the governing plans and trace the
+  current contracts and consumers before claiming a capability is missing or
+  proposing a parallel system. A high-level checklist is not a sufficient plan:
+  name the owning files/functions, proposed payloads, persistence/acknowledgement
+  boundaries, compatibility, and intended user-visible acceptance.
+- Preserve the approved product destination. Change a plan only for explicit user
+  direction or demonstrated constraints/failures, explaining the smallest
+  necessary deviation. Distinguish absent functionality from existing but
+  disconnected functionality. Reuse existing owners and preserve supported
+  contract semantics; do not redefine completion around a standalone subsystem.
 - Read the relevant source and current implementation notes before changing behavior.
 - `docs/2026-11-14-recording-ux-reset.md` records the recording-first baseline.
   May documents are historical snapshots, not current architecture requirements.
@@ -17,6 +28,10 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
 - The delivery roadmap lives at
   `/Users/rishit/.opencode/plan/voidnote/2026-11-13-00-shipping-plan.md` when available.
   Reconcile its status against code and deployment evidence; do not assume it is current.
+- For profile research and shared memory, reconcile
+  `/Users/rishit/.opencode/plan/voidnote/2026-11-25-demo-delivery.md` with later
+  execution replans. The intended destination is sourced findings on the mentioned
+  people's profiles; a general investigation detail page does not replace it.
 - Preserve existing user changes. Do not commit, push, deploy, or rewrite applied
   migrations without authorization for that action.
 
@@ -48,11 +63,58 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
   transition/recovery checks in `change-with-confidence`.
 - Review verified lessons at the end of a substantive slice and before major
   refactors/runtime upgrades. Update the owning canonical skill only when evidence
-  warrants it; record material changes in its changelog. Product decisions and
+  warrants it. Product decisions and
   deployment evidence belong in project instructions and implementation notes.
+- Unexpected failures must reach their identified owner or reporter with enough
+  structured evidence to diagnose and recover. An intentionally handled outcome
+  must be explicitly classified (for example, a documented not-found fallback);
+  best-effort behavior is never silent. Preserve retry/uncertain-outcome semantics.
+  Do not log raw secrets, credentials, user content or provider payloads, and avoid
+  duplicate reports as errors cross layers. Reuse `src/telemetry/diagnostics.ts`
+  where appropriate; do not add one-off wrappers around it. Run
+  `bun scripts/audit-swallowed-errors.ts` to review AST-identified candidates;
+  it is a heuristic, not semantic proof or an automatic failure gate.
+- Operational tooling should prefer small reusable TypeScript/Bun scripts with
+  validated inputs, safe output and clear exit status over long CLI bootstrap
+  commands. Keep each script focused; do not build a script framework.
+- Keep domain → responsibility ownership, explicit public APIs, one typed owner for
+  tunable policy, and small readable reusable units. Avoid one-off abstractions that
+  merely wrap a single call site.
 - Workers AI, Think and ThinkWorkflow are approved for the bounded summary proof.
   Keep inference disabled until a model/environment/budget is explicitly selected.
-  Memory writes, overlap auto-application and Ask/tool policies still need agreement.
+  The November 29 profile-research slice authorizes summary-triggered research and
+  provenance-bearing memory of published person findings using the existing
+  memory lifecycle. It does not authorize overwriting authored profile fields.
+  Overlap auto-application and unrelated Ask/tool policies still need agreement.
+
+## Model workflows
+
+- Present source content once. Have models select existing people, questions,
+  evidence and results by scoped IDs. Resolve IDs to exact quotes, revisions and
+  playback links against the authorized snapshot. An ID establishes provenance,
+  not semantic support; allow unresolved identities.
+- A confirmed speaker assignment establishes who spoke a passage, not whom it
+  describes. Store attribution separately from research subjects. Name overlap
+  can suggest a match; its absence must not erase a cited candidate. Require a
+  resolved subject before attaching personal findings or memory to a profile.
+- Prefer one keyed operation accepting one or many items. Define per-item
+  results, bounds, duplicate handling and the atomic commit boundary. Preserve
+  independent successes, external operation receipts and uncertain charges.
+- Name the bootstrap key, immutable evidence owner, working context owner and
+  live authority checks. Reuse verified immutable projections within their run;
+  recheck authorization, cancellation and revisions at effect boundaries.
+- Bound stored evidence separately from the model request, including reserved
+  output. For multi-call work, checkpoint coverage and receipt identity per
+  call. Never claim complete coverage for skipped pages.
+- Classify permanent capacity blocks and stale sources inside the owning step
+  before retry backoff; reserve retries for recoverable failures. Measure first
+  dispatch, preparation, retry sleep, model wait and publication separately.
+- Use one current writer. Retain historical readers independently of executors;
+  check live jobs, checkpoints, offline evaluation and supported replay before
+  retiring an old prompt or tool contract.
+
+See [workflow evidence and recovery](docs/2026-11-30-workflow-evidence-and-recovery.md)
+for the staging failures and regression criteria behind these rules.
 
 ## State architecture
 

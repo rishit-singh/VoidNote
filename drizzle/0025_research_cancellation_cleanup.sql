@@ -1,0 +1,3 @@
+DROP INDEX "research_runs_dispatch";--> statement-breakpoint
+ALTER TABLE "research_runs" ADD COLUMN "cancellation_dispatched_at" timestamp (3) with time zone;--> statement-breakpoint
+CREATE INDEX "research_runs_dispatch" ON "research_runs" USING btree (coalesce("dispatch_checked_at", "updated_at"),"workspace_id","id") WHERE "research_runs"."status" in ('queued','running') or ("research_runs"."status" = 'cancelled' and "research_runs"."cancellation_dispatched_at" is null);

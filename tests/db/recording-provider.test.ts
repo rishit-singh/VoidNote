@@ -68,6 +68,18 @@ void describe("recording/provider contracts (offline; no paid API requests)", ()
       (error: unknown) => error instanceof ProviderRequestError && error.ambiguous,
     );
     assert.equal(calls, 1);
+    const networkFailure = new Error("private transport detail");
+    await assert.rejects(
+      pyannote("offline-test-key", () => Promise.reject(networkFailure)).submit(
+        "https://example.invalid/audio",
+        "https://example.invalid/callback",
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderRequestError);
+        assert.equal(error.cause, networkFailure);
+        return true;
+      },
+    );
     const rejected: typeof fetch = () => Promise.resolve(new Response("rejected", { status: 402 }));
     await assert.rejects(
       pyannote("offline-test-key", rejected).submit(
@@ -82,7 +94,12 @@ void describe("recording/provider contracts (offline; no paid API requests)", ()
         "https://example.invalid/audio",
         "https://example.invalid/callback",
       ),
-      (error: unknown) => error instanceof ProviderRequestError && error.ambiguous,
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderRequestError);
+        assert.equal(error.ambiguous, true);
+        assert.ok(error.cause instanceof Error);
+        return true;
+      },
     );
   });
 

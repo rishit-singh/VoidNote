@@ -1,9 +1,20 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { trace } from "@opentelemetry/api";
+import { context as otelContext, trace, type Tracer } from "@opentelemetry/api";
+import { resourceFromAttributes } from "@opentelemetry/resources";
+import {
+  AlwaysOnSampler,
+  BasicTracerProvider,
+  ParentBasedSampler,
+  type SpanProcessor,
+} from "@opentelemetry/sdk-trace-base";
 import { ZodError } from "zod";
 import { WorkspaceError } from "../contracts/workspace";
 import { ResearchSourceError } from "../ai/research/source-errors";
 import type { ResearchExtractionFailureCode } from "../ai/research";
+import { reportDiagnostic } from "./diagnostics";
+import { ensureTraceContext } from "./context";
+import { liveSpanProcessor } from "./live";
+import { telemetryConfiguration } from "../config/telemetry";
 
 type Scope = {
   workspaceId: string;
@@ -45,21 +56,9 @@ type Attribute = {
   key: string;
   value: { stringValue: string } | { intValue: string };
 };
-type RecordedSpan = {
-  traceId: string;
-  spanId: string;
-  parentSpanId?: string;
-  name: string;
-  kind: number;
-  startTimeUnixNano: string;
-  endTimeUnixNano: string;
-  attributes: Attribute[];
-  status: { code: number };
-};
 type Context = {
-  traceId: string;
-  spanId: string;
-  batch: { spans: RecordedSpan[]; closed: boolean };
+  tracer: Tracer;
+  processor: SpanProcessor;
   ended: boolean;
 };
 
@@ -67,15 +66,7 @@ type Context = {
 const executions = new AsyncLocalStorage<Context>();
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const operation = /^[a-z][a-z0-9_.-]{0,79}$/;
-const MAX_SPANS = 256;
 const MAX_ERROR_CAUSES = 5;
-const EXPORT_TIMEOUT_MS = 800;
-
-function id(bytes: number): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-}
 
 function text(key: string, value: string): Attribute {
   return { key, value: { stringValue: value } };
@@ -131,6 +122,28 @@ function safeCauseAttributes(error: unknown): Attribute[] {
   let current: unknown = error;
   let causeCount = 0;
   while (current instanceof Error && causeCount < MAX_ERROR_CAUSES) {
+    try {
+      const code: unknown = Reflect.get(current, "code");
+      if (
+        typeof code === "string" &&
+        (/^[A-Z0-9]{5}$/.test(code) ||
+          [
+            "CONNECTION_CLOSED",
+            "CONNECT_TIMEOUT",
+            "CONNECTION_ENDED",
+            "CONNECTION_DESTROYED",
+            "CONNECTION_WRITE",
+            "ECONNRESET",
+            "ECONNREFUSED",
+            "ETIMEDOUT",
+          ].includes(code))
+      ) {
+        const key = causeCount === 0 ? "voidnote.error.code" : "voidnote.error.cause_code";
+        attributes.set(key, text(key, code));
+      }
+    } catch {
+      // Do not inspect untrusted exception getters beyond bounded metadata.
+    }
     let cause: unknown;
     try {
       cause = Reflect.get(current, "cause");
@@ -167,58 +180,12 @@ function safeCauseAttributes(error: unknown): Attribute[] {
   return [...attributes.values()];
 }
 
-function config(env: unknown): { endpoint: string; token: string; environment?: string } | null {
-  if (typeof env !== "object" || env === null) return null;
-  const token: unknown = Reflect.get(env, "LOGFIRE_TOKEN");
-  const base: unknown = Reflect.get(env, "LOGFIRE_BASE_URL");
-  if (typeof token !== "string" || !token.trim() || typeof base !== "string") return null;
+function hasExportConfiguration(env: unknown): boolean {
   try {
-    const url = new URL(base);
-    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-      return null;
-    }
-    const environment: unknown = Reflect.get(env, "LOGFIRE_ENVIRONMENT");
-    return {
-      endpoint: new URL("/v1/traces", url).href,
-      token: token.trim(),
-      ...(typeof environment === "string" &&
-      ["development", "staging", "production"].includes(environment)
-        ? { environment }
-        : {}),
-    };
+    if (typeof env !== "object" || env === null) return false;
+    return Boolean(Reflect.get(env, "LOGFIRE_TOKEN") || Reflect.get(env, "LOGFIRE_BASE_URL"));
   } catch {
-    return null;
-  }
-}
-
-async function send(env: unknown, spans: RecordedSpan[]): Promise<void> {
-  const target = config(env);
-  if (!target) return;
-  try {
-    const response = await fetch(target.endpoint, {
-      method: "POST",
-      headers: { authorization: target.token, "content-type": "application/json" },
-      signal: AbortSignal.timeout(EXPORT_TIMEOUT_MS),
-      body: JSON.stringify({
-        resourceSpans: [
-          {
-            resource: {
-              attributes: [
-                text("service.name", "voidnote"),
-                ...(target.environment
-                  ? [text("deployment.environment.name", target.environment)]
-                  : []),
-              ],
-            },
-            scopeSpans: [{ scope: { name: "voidnote.execution", version: "1" }, spans }],
-          },
-        ],
-      }),
-    });
-    // Never read collector response content or let cancellation delay domain work.
-    void response.body?.cancel().catch(() => undefined);
-  } catch {
-    // Telemetry failure must not turn successful paid work into a retry.
+    return true;
   }
 }
 
@@ -234,32 +201,48 @@ export async function executionTrace<T>(
   work: () => Promise<T>,
   details: Details = {},
 ): Promise<T> {
-  if (!uuid.test(scope.workspaceId) || !operation.test(name) || !config(env)) return work();
+  if (!uuid.test(scope.workspaceId) || !operation.test(name) || !hasExportConfiguration(env)) {
+    return work();
+  }
+  let target: ReturnType<typeof telemetryConfiguration>;
+  try {
+    target = telemetryConfiguration(env);
+  } catch {
+    target = undefined;
+  }
+  if (!target) {
+    reportDiagnostic({
+      operation: "execution.export",
+      outcome: "skipped",
+      scope,
+      details: { reason: "invalid_configuration" },
+    });
+    return work();
+  }
+  ensureTraceContext();
   const inherited = executions.getStore();
   const parent = inherited?.ended ? undefined : inherited;
   const external = trace.getActiveSpan()?.spanContext();
-  const context: Context = {
-    traceId: parent?.traceId ?? (external?.traceFlags ? external.traceId : id(16)),
-    spanId: id(8),
-    batch: parent?.batch ?? { spans: [], closed: false },
-    ended: false,
-  };
-  const parentSpanId = parent?.spanId ?? (external?.traceFlags ? external.spanId : undefined);
+  if (external && trace.isSpanContextValid(external) && !(external.traceFlags & 1)) {
+    return work();
+  }
+  const processor = parent?.processor ?? liveSpanProcessor(target);
+  const tracer =
+    parent?.tracer ??
+    new BasicTracerProvider({
+      resource: resourceFromAttributes({
+        "service.name": "voidnote",
+        ...(target.environment ? { "deployment.environment.name": target.environment } : {}),
+      }),
+      sampler: new ParentBasedSampler({ root: new AlwaysOnSampler() }),
+      spanProcessors: [processor],
+    }).getTracer("voidnote.execution");
+  const context: Context = { tracer, processor, ended: false };
   const attributes = identifiers(scope);
   if (details.failureCode && /^[a-z_]{1,60}$/.test(details.failureCode)) {
     attributes.push(text("voidnote.failure_code", details.failureCode));
   }
-  if (name === "research.workflow" || name === "research.run.workflow") {
-    attributes.push(
-      text("gen_ai.operation.name", "invoke_agent"),
-      text("gen_ai.agent.name", "VoidNote Research"),
-    );
-  } else if (name.startsWith("assistant.tool.")) {
-    attributes.push(
-      text("gen_ai.operation.name", "execute_tool"),
-      text("gen_ai.tool.name", name.slice("assistant.tool.".length)),
-    );
-  }
+  // Official AI SDK telemetry owns invoke_agent/execute_tool spans.
   if (details.model && /^@cf\/[a-zA-Z0-9._/-]{1,120}$/.test(details.model)) {
     attributes.push(text("gen_ai.request.model", details.model));
   }
@@ -292,104 +275,108 @@ export async function executionTrace<T>(
       attributes.push(text(key, value));
     }
   }
-  const started = Date.now();
   let failed = Boolean(details.failureCode);
-  return executions.run(context, async () => {
-    try {
-      const result = await work();
-      if (typeof result === "object" && result !== null && "status" in result) {
-        const status = result.status;
-        if (
-          typeof status === "string" &&
-          [
-            "queued",
-            "running",
-            "succeeded",
-            "completed",
-            "partial",
-            "failed",
-            "uncertain",
-            "blocked",
-            "interrupted",
-            "cancelled",
-            "needs-input",
-          ].includes(status)
-        ) {
-          attributes.push(text("voidnote.result_status", status));
-          failed ||= ["failed", "uncertain", "blocked", "interrupted", "needs-input"].includes(
-            status,
-          );
+  const parentContext =
+    inherited?.ended && !external?.isRemote
+      ? trace.deleteSpan(otelContext.active())
+      : otelContext.active();
+  const span = tracer.startSpan(
+    name,
+    {
+      attributes: Object.fromEntries(
+        attributes.map((item) => [
+          item.key,
+          "stringValue" in item.value ? item.value.stringValue : Number(item.value.intValue),
+        ]),
+      ),
+    },
+    parentContext,
+  );
+  const activeContext = trace.setSpan(otelContext.active(), span);
+  return otelContext.with(activeContext, () =>
+    executions.run(context, async () => {
+      try {
+        const result = await work();
+        if (typeof result === "object" && result !== null && "status" in result) {
+          const status = result.status;
+          if (
+            typeof status === "string" &&
+            [
+              "queued",
+              "running",
+              "succeeded",
+              "completed",
+              "partial",
+              "failed",
+              "uncertain",
+              "blocked",
+              "interrupted",
+              "cancelled",
+              "needs-input",
+            ].includes(status)
+          ) {
+            attributes.push(text("voidnote.result_status", status));
+            failed ||= ["failed", "uncertain", "blocked", "interrupted", "needs-input"].includes(
+              status,
+            );
+          }
         }
+        if (typeof result === "object" && result !== null && "quality" in result) {
+          const quality = result.quality;
+          if (
+            typeof quality === "string" &&
+            ["answered", "partial", "conflicting", "insufficient-evidence"].includes(quality)
+          ) {
+            attributes.push(text("voidnote.result_quality", quality));
+          }
+        }
+        return result;
+      } catch (error) {
+        failed = true;
+        attributes.push(text("error.type", errorType(error)));
+        if (error instanceof ResearchSourceError) {
+          attributes.push(text("voidnote.source_error_code", error.code));
+          if (error.httpStatus !== undefined) {
+            attributes.push({
+              key: "voidnote.source_http_status",
+              value: { intValue: String(error.httpStatus) },
+            });
+          }
+          if (error.contentTypeCategory !== undefined) {
+            attributes.push(text("voidnote.source_content_type", error.contentTypeCategory));
+          }
+          if (error.framingReason !== undefined) {
+            attributes.push(text("voidnote.source_framing_reason", error.framingReason));
+          }
+          if (error.responseByteCount !== undefined) {
+            attributes.push({
+              key: "voidnote.source_response_bytes",
+              value: { intValue: String(error.responseByteCount) },
+            });
+          }
+        }
+        if (error instanceof WorkspaceError && workspaceErrorCodes.has(error.code)) {
+          attributes.push(text("voidnote.error.domain_code", error.code));
+        }
+        attributes.push(...safeCauseAttributes(error));
+        throw error;
+      } finally {
+        context.ended = true;
+        span.setAttributes(
+          Object.fromEntries(
+            attributes.map((item) => [
+              item.key,
+              "stringValue" in item.value ? item.value.stringValue : Number(item.value.intValue),
+            ]),
+          ),
+        );
+        span.setAttribute("voidnote.outcome", failed ? "error" : "ok");
+        span.setStatus({ code: failed ? 2 : 1 });
+        span.end();
+        if (!parent || parent.ended) await processor.forceFlush();
       }
-      if (typeof result === "object" && result !== null && "quality" in result) {
-        const quality = result.quality;
-        if (
-          typeof quality === "string" &&
-          ["answered", "partial", "conflicting", "insufficient-evidence"].includes(quality)
-        ) {
-          attributes.push(text("voidnote.result_quality", quality));
-        }
-      }
-      return result;
-    } catch (error) {
-      failed = true;
-      attributes.push(text("error.type", errorType(error)));
-      if (error instanceof ResearchSourceError) {
-        attributes.push(text("voidnote.source_error_code", error.code));
-        if (error.httpStatus !== undefined) {
-          attributes.push({
-            key: "voidnote.source_http_status",
-            value: { intValue: String(error.httpStatus) },
-          });
-        }
-        if (error.contentTypeCategory !== undefined) {
-          attributes.push(text("voidnote.source_content_type", error.contentTypeCategory));
-        }
-        if (error.framingReason !== undefined) {
-          attributes.push(text("voidnote.source_framing_reason", error.framingReason));
-        }
-        if (error.responseByteCount !== undefined) {
-          attributes.push({
-            key: "voidnote.source_response_bytes",
-            value: { intValue: String(error.responseByteCount) },
-          });
-        }
-      }
-      if (error instanceof WorkspaceError && workspaceErrorCodes.has(error.code)) {
-        attributes.push(text("voidnote.error.domain_code", error.code));
-      }
-      attributes.push(...safeCauseAttributes(error));
-      throw error;
-    } finally {
-      context.ended = true;
-      if (
-        context.batch.closed ||
-        context.batch.spans.length < (parent ? MAX_SPANS - 1 : MAX_SPANS)
-      ) {
-        const span: RecordedSpan = {
-          traceId: context.traceId,
-          spanId: context.spanId,
-          ...(parentSpanId ? { parentSpanId } : {}),
-          name,
-          kind: 1,
-          startTimeUnixNano: `${BigInt(started) * 1_000_000n}`,
-          endTimeUnixNano: `${BigInt(Date.now()) * 1_000_000n}`,
-          attributes: [...attributes, text("voidnote.outcome", failed ? "error" : "ok")],
-          status: { code: failed ? 2 : 1 },
-        };
-        if (context.batch.closed) {
-          // A child that outlives its initiating RPC is exported when it finishes.
-          await send(env, [span]);
-        } else {
-          context.batch.spans.push(span);
-        }
-      }
-      if (!parent) {
-        context.batch.closed = true;
-        await send(env, context.batch.spans);
-      }
-    }
-  });
+    }),
+  );
 }
 
 /** Instrument a port's methods without serializing inputs or changing its contract. */

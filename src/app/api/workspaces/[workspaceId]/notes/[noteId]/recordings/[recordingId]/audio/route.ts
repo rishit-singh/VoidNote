@@ -1,4 +1,5 @@
 import { WorkspaceError } from "@/contracts/workspace";
+import { PROCESSING_RUN_HEADER } from "@/contracts/recording-processing";
 import { uploadRecordingArtifact } from "@/server/recording-upload";
 import {
   recordingResponse,
@@ -12,7 +13,7 @@ export async function GET(request: Request, context: Context) {
 }
 export async function PUT(request: Request, context: Context) {
   const { workspaceId, noteId, recordingId } = await context.params;
-  return recordingResponse(request, workspaceId, noteId, async (repo, principal) => {
+  return recordingResponse(request, workspaceId, noteId, async (repo, principal, headers) => {
     const recording = await repo.getRecording(principal, workspaceId, noteId, recordingId);
     if (Number(request.headers.get("content-length")) !== recording.bytes || !request.body)
       throw new WorkspaceError("conflict", "Upload requires the exact manifest Content-Length.");
@@ -39,6 +40,14 @@ export async function PUT(request: Request, context: Context) {
     )
       throw new WorkspaceError("conflict", "Stored audio failed manifest verification.");
     // Rechecks membership and note deletion after the independent object write.
-    return repo.acknowledge(principal, workspaceId, noteId, recordingId, object.size);
+    const receipt = await repo.acknowledge(
+      principal,
+      workspaceId,
+      noteId,
+      recordingId,
+      object.size,
+    );
+    headers.set(PROCESSING_RUN_HEADER, receipt.runId);
+    return receipt.recording;
   });
 }

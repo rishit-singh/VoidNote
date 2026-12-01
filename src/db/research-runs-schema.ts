@@ -1,3 +1,4 @@
+import type { TraceCarrier } from "../telemetry/context";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -40,6 +41,7 @@ export const researchRuns = pgTable(
     question: text("question").notNull(),
     payload: jsonb("payload").$type<unknown>().notNull(),
     policy: jsonb("policy").$type<ResearchRunPolicy>().notNull(),
+    traceContext: jsonb("trace_context").$type<TraceCarrier>(),
     status: text("status").$type<ResearchRunStatus>().notNull().default("queued"),
     stage: text("stage").$type<ResearchRunStage>().notNull().default("queued"),
     report: jsonb("report").$type<ResearchRunDetail["report"]>(),
@@ -47,6 +49,7 @@ export const researchRuns = pgTable(
     discoveryState: text("discovery_state").notNull().default("pending"),
     discoveryCreditsUsed: integer("discovery_credits_used"),
     dispatchCheckedAt: time("dispatch_checked_at"),
+    cancellationDispatchedAt: time("cancellation_dispatched_at"),
     createdAt: time("created_at").notNull().defaultNow(),
     updatedAt: time("updated_at").notNull().defaultNow(),
   },
@@ -97,7 +100,9 @@ export const researchRuns = pgTable(
     index("research_runs_workspace_created").on(t.workspaceId, t.createdAt.desc(), t.id),
     index("research_runs_dispatch")
       .on(sql`coalesce(${t.dispatchCheckedAt}, ${t.updatedAt})`, t.workspaceId, t.id)
-      .where(sql`${t.status} in ('queued','running')`),
+      .where(
+        sql`${t.status} in ('queued','running') or (${t.status} = 'cancelled' and ${t.cancellationDispatchedAt} is null)`,
+      ),
     index("research_runs_origin_note").on(t.workspaceId, t.noteId, t.createdAt.desc()),
   ],
 ).enableRLS();

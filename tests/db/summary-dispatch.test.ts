@@ -32,7 +32,8 @@ void test("uncertain workflow creation is not acknowledged and does not block an
       acknowledged.push(params.jobId);
       return Promise.resolve();
     },
-    failed(params) {
+    failed(params, error) {
+      assert.ok(error instanceof Error);
       failures.push(params.jobId);
     },
   });
@@ -57,7 +58,8 @@ void test("lost outbox acknowledgement retries the exact workflow identity", asy
         ? Promise.reject(new Error("Database acknowledgement failed."))
         : Promise.resolve();
     },
-    failed() {
+    failed(_params: SummaryWorkflowParams, error: unknown) {
+      assert.ok(error instanceof Error);
       failures += 1;
     },
   };
@@ -82,7 +84,8 @@ void test("terminal jobs and mismatched workflow acknowledgements are not marked
       acknowledged.push(params.jobId);
       return Promise.resolve();
     },
-    failed(params) {
+    failed(params, error) {
+      assert.ok(error instanceof Error);
       failures.push(params.jobId);
     },
   });
@@ -116,7 +119,8 @@ void test("acknowledged active jobs are reconciled again after a terminal-write 
       confirmations.push(params.jobId);
       return Promise.resolve();
     },
-    failed(params: SummaryWorkflowParams) {
+    failed(params: SummaryWorkflowParams, error: unknown) {
+      assert.ok(error instanceof Error);
       failures.push(params.jobId);
     },
   };

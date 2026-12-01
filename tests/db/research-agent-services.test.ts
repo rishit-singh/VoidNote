@@ -4,19 +4,28 @@ import { after, before, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 
 import { createResearchAgentServices } from "../../src/ai/research/agent-services";
+import { createResearchWorkflowTools } from "../../src/ai/research/agent/tools";
 import type { ResearchRunEnvironment } from "../../src/ai/research/runs/environment";
+import { summaryPolicy } from "../../src/ai/runtime";
+import { createAnalysisRepository } from "../../src/db/analysis";
+import {
+  processingRuns,
+  recordings,
+  transcriptUtterances,
+  workspaceMemberships,
+} from "../../src/db/schema";
 import { pinResearchRunPolicy } from "../../src/config/research-runs";
 import { inferenceUsage } from "../../src/db/usage-schema";
 import { createResearchRunsRepository } from "../../src/db/research/runs";
-import { db, setupDatabase, teardownDatabase, workspace } from "./fixture";
+import { db, note, repository, setupDatabase, teardownDatabase, workspace } from "./fixture";
 
 before(setupDatabase);
 after(teardownDatabase);
 
-void test("real service adapters revise draft findings, publish cited evidence, and replay the receipt", async () => {
+function testEnvironment(): ResearchRunEnvironment {
   const connectionString = process.env.TEST_DATABASE_URL!;
   const url = new URL(connectionString);
-  const env: ResearchRunEnvironment = {
+  return {
     RESEARCH_ENABLED: "true",
     RESEARCH_AGENT_ENABLED: "true",
     HYPERDRIVE: {
@@ -32,6 +41,10 @@ void test("real service adapters revise draft findings, publish cited evidence, 
       },
     },
   };
+}
+
+void test("real service adapters revise draft findings, publish cited evidence, and replay the receipt", async () => {
+  const env = testEnvironment();
   const member = await workspace();
   const runs = createResearchRunsRepository(db);
   const policy = pinResearchRunPolicy(
@@ -140,24 +153,7 @@ void test("real service adapters revise draft findings, publish cited evidence, 
 });
 
 void test("real service publishes an honest four-question report without retrieved evidence", async () => {
-  const connectionString = process.env.TEST_DATABASE_URL!;
-  const url = new URL(connectionString);
-  const env: ResearchRunEnvironment = {
-    RESEARCH_ENABLED: "true",
-    RESEARCH_AGENT_ENABLED: "true",
-    HYPERDRIVE: {
-      connectionString,
-      host: url.hostname,
-      ip: "127.0.0.1",
-      port: Number(url.port || 5432),
-      user: url.username,
-      password: url.password,
-      database: url.pathname.slice(1),
-      connect() {
-        throw new Error("This test uses the Postgres connection-string adapter.");
-      },
-    },
-  };
+  const env = testEnvironment();
   const member = await workspace();
   const runs = createResearchRunsRepository(db);
   const policy = pinResearchRunPolicy(
@@ -236,4 +232,187 @@ void test("real service publishes an honest four-question report without retriev
   assert.equal(saved.report?.findings.length, 4);
   assert.ok(saved.report?.findings.every((finding) => finding.citations.length === 0));
   assert.equal(saved.report?.gaps[0], report.gaps[0]);
+});
+
+void test("summary-origin research verifies its snapshot at bootstrap and checks live authority on subsequent evidence reads", async () => {
+  const { workspaceId, principal } = await workspace();
+  const saved = await repository.saveNote(principal, workspaceId, note());
+  const noteId = saved.id;
+  const recordingId = randomUUID();
+  const transcriptId = randomUUID();
+  const text = "The program launched on Friday.";
+  await db.insert(recordings).values({
+    workspaceId,
+    id: recordingId,
+    noteId,
+    actorId: principal.id,
+    sha256: "a".repeat(64),
+    bytes: 20,
+    mimeType: "audio/webm",
+    durationSeconds: 5,
+    objectKey: `${workspaceId}/recording`,
+    status: "ready",
+  });
+  await db.insert(processingRuns).values({
+    workspaceId,
+    id: transcriptId,
+    noteId,
+    recordingId,
+    actorId: principal.id,
+    config: { model: "test", transcriptionModel: "test" },
+    status: "succeeded",
+    transcriptGeneration: 1,
+  });
+  await db.insert(transcriptUtterances).values({
+    workspaceId,
+    runId: transcriptId,
+    id: randomUUID(),
+    sequence: 0,
+    text,
+    speakerLabel: "SPEAKER_00",
+    startSeconds: 0,
+    endSeconds: 5,
+  });
+  const analysis = createAnalysisRepository(db);
+  const job = await analysis.request(
+    principal,
+    workspaceId,
+    { commandId: randomUUID(), noteId },
+    summaryPolicy("@cf/test/summary"),
+  );
+  const snapshot = await analysis.prepareContext(workspaceId, job.id);
+  const body = JSON.stringify(snapshot);
+  const bytes = new TextEncoder().encode(body).byteLength;
+  const checksum = createHash("sha256").update(body).digest("hex");
+  const reference = await analysis.pinContext(workspaceId, job.id, {
+    snapshotId: snapshot.snapshotId,
+    objectKey: `analysis/${workspaceId}/${job.id}/context-${checksum}.json`,
+    checksum,
+    source: snapshot.source,
+    noteRevision: snapshot.noteRevision,
+    profiles: [],
+  });
+  const citations = [{ evidenceId: snapshot.passages[0]!.evidenceId, quote: text }];
+  const claim = { key: "date", statement: text, personKeys: [], citations };
+  const summary = await analysis.publish(
+    workspaceId,
+    job.id,
+    reference,
+    {
+      quickSummary: [{ text, citations }],
+      detailedSummary: [{ text, citations }],
+      keywords: [],
+      decisions: [],
+      nextSteps: [],
+      keyMoments: [],
+      participants: [],
+      engagement: { observations: [], limitations: [] },
+      agendaAssessment: [],
+      memoryCandidates: [],
+      overlapFindings: [],
+      uncertainties: [],
+    },
+    { version: "summary-research-v1", coverage: "complete", people: [], gaps: [], claims: [claim] },
+  );
+  assert.ok(summary);
+  const policy = pinResearchRunPolicy(
+    {
+      version: "research-v1",
+      promptVersion: "research-extract-v2",
+      provider: "workers-ai",
+      model: "isolated-test-model",
+      sourceProvider: "firecrawl",
+    },
+    "research-workflow-v3",
+  );
+  const runs = createResearchRunsRepository(db);
+  const sourceUrl = "https://example.org/date";
+  const run = await runs.request(
+    principal,
+    {
+      workspaceId,
+      noteId,
+      commandId: randomUUID(),
+      question: "When did the program launch?",
+      subquestions: [],
+      discoverSources: false,
+      sourceUrls: [sourceUrl],
+      summaryOrigin: { summaryId: summary.id, snapshotId: job.id, targetKeys: ["date"] },
+    },
+    policy,
+  );
+  const key = { workspaceId, runId: run.id };
+  let snapshotGets = 0;
+  let snapshotBytes = 0;
+  const env = testEnvironment();
+  env.RECORDING_ARTIFACTS = {
+    get(key: string) {
+      assert.equal(key, reference.objectKey);
+      snapshotGets++;
+      return Promise.resolve({
+        size: bytes,
+        text: () => {
+          snapshotBytes += bytes;
+          return Promise.resolve(body);
+        },
+      });
+    },
+  } as unknown as R2Bucket;
+  const services = createResearchAgentServices(env);
+  assert.equal((await services.executionState(key)).status, "queued");
+  assert.equal(snapshotGets, 0);
+  const { scope } = await services.execution(key);
+  assert.equal(await services.beginRun(key), true);
+  assert.deepEqual(scope.summaryContext?.claims, [claim]);
+  assert.equal(snapshotGets, 1);
+  const sourceId = randomUUID();
+  await runs.saveSource(key, {
+    id: sourceId,
+    url: sourceUrl,
+    requestedUrl: sourceUrl,
+    retrievedAt: new Date().toISOString(),
+    digest: createHash("sha256").update(text).digest("hex"),
+    text,
+  });
+
+  const resumed = createResearchAgentServices(env);
+  const { scope: resumedScope } = await resumed.execution(key);
+  assert.equal(await resumed.beginRun(key), true);
+  assert.deepEqual(resumedScope, scope);
+  assert.equal(snapshotGets, 2);
+  await resumed.admitModelRequest(
+    { ...resumedScope, requestId: randomUUID(), inputTokenBound: 100 },
+    policy,
+  );
+  const tools = createResearchWorkflowTools(resumed, resumedScope);
+  const reads = Array.from({ length: 6 }, (_, startOffset) => ({
+    sourceId,
+    startOffset,
+    limit: 1,
+  }));
+  const pages = await tools.evidence_read.execute(
+    { reads },
+    { toolCallId: "six-reads", messages: [], context: {} },
+  );
+  assert.ok(Array.isArray(pages));
+  assert.deepEqual(
+    pages.map((page: { text: string }) => page.text),
+    Array.from(text.slice(0, 6)),
+  );
+
+  await db
+    .update(workspaceMemberships)
+    .set({ revokedAt: new Date() })
+    .where(
+      and(
+        eq(workspaceMemberships.workspaceId, workspaceId),
+        eq(workspaceMemberships.userId, principal.id),
+      ),
+    );
+  await assert.rejects(
+    resumed.executeTool("evidence_read", reads[0], resumedScope),
+    /no longer active/,
+  );
+  assert.equal(snapshotGets, 2);
+  assert.equal(snapshotBytes, 2 * bytes);
 });

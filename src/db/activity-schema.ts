@@ -16,6 +16,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 import type { ApplicationEventInput } from "../contracts/activity";
+import type { TraceCarrier } from "../telemetry/context";
 import { workspaceMemberships, workspaces } from "./schema";
 
 const time = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
@@ -30,6 +31,7 @@ export const applicationEvents = pgTable(
     type: text("type").$type<ApplicationEventInput["type"]>().notNull(),
     version: integer("version").notNull().default(1),
     payload: jsonb("payload").$type<ApplicationEventInput>().notNull(),
+    traceContext: jsonb("trace_context").$type<TraceCarrier>(),
     createdAt: time("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -44,7 +46,11 @@ export const eventDeliveries = pgTable(
     id: uuid("id").primaryKey(),
     workspaceId: uuid("workspace_id").notNull(),
     eventId: uuid("event_id").notNull(),
-    subscriber: text("subscriber").$type<"activity-v1" | "automatic-summary-v1">().notNull(),
+    subscriber: text("subscriber")
+      .$type<
+        "activity-v1" | "automatic-summary-v1" | "automatic-research-v1" | "research-memory-v1"
+      >()
+      .notNull(),
     status: text("status")
       .$type<"pending" | "running" | "completed" | "failed">()
       .notNull()

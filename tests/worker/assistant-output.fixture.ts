@@ -1,6 +1,10 @@
 import { assistantAgentName } from "../../src/ai/assistant/agent";
 import { readAssistantOutputText } from "../../src/ai/assistant/output";
-import { assistantOutputScopeSchema } from "../../src/contracts/assistant/output";
+import { assistantOutputResponse } from "../../src/ai/assistant-output";
+import {
+  assistantOutputScopeSchema,
+  assistantOutputThreadScopeSchema,
+} from "../../src/contracts/assistant/output";
 import { AssistantAgent as RuntimeFixture } from "./assistant-runtime.fixture";
 
 export class AssistantAgent extends RuntimeFixture {
@@ -56,13 +60,24 @@ export class AssistantAgent extends RuntimeFixture {
 type Environment = { ASSISTANT_AGENT: DurableObjectNamespace<AssistantAgent> };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const scope = assistantOutputScopeSchema.parse({
+    if (url.pathname === "/api/assistant/output") {
+      return assistantOutputResponse(
+        request,
+        { ...env, APP_URL: "https://fixture.test" } as unknown as Parameters<
+          typeof assistantOutputResponse
+        >[1],
+        ctx,
+      );
+    }
+    const scope = assistantOutputThreadScopeSchema.parse({
       workspaceId: url.searchParams.get("workspaceId"),
       threadId: url.searchParams.get("threadId"),
-      turnId: url.searchParams.get("turnId"),
     });
+    const turnScope = () =>
+      assistantOutputScopeSchema.parse({ ...scope, turnId: url.searchParams.get("turnId") });
+    const turnInput = () => ({ workspaceId: scope.workspaceId, turnId: turnScope().turnId });
     const name = assistantAgentName(scope);
     const agent = env.ASSISTANT_AGENT.get(env.ASSISTANT_AGENT.idFromName(name));
     try {
@@ -72,28 +87,57 @@ export default {
         case "/lease":
           return Response.json(
             await agent.createOutputLease({
-              ...scope,
+              ...turnScope(),
               actorId: url.searchParams.get("actorId") ?? scope.workspaceId,
             }),
           );
         case "/output":
           return new Response(
             await agent.openAcceptedTurnOutput({
-              ...scope,
+              ...turnScope(),
               ticket: url.searchParams.get("ticket") ?? "",
             }),
             { headers: { "content-type": "application/x-ndjson" } },
           );
+        case "/thread-lease":
+          return Response.json(
+            await agent.createThreadOutputLease({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              actorId: url.searchParams.get("actorId") ?? scope.workspaceId,
+            }),
+          );
+        case "/thread-output":
+          return new Response(
+            await agent.openAcceptedThreadOutput({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              ticket: url.searchParams.get("ticket") ?? "",
+              connectionId: url.searchParams.get("connectionId") ?? "",
+            }),
+            { headers: { "content-type": "application/x-ndjson" } },
+          );
+        case "/thread-ack":
+          return Response.json(await agent.acknowledgeThreadOutput(await request.json()));
+        case "/thread-reauth":
+          return Response.json(
+            await agent.reauthorizeThreadOutput({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              connectionId: url.searchParams.get("connectionId") ?? "",
+              ticket: url.searchParams.get("ticket") ?? "",
+            }),
+          );
+        case "/thread-reset":
+          return Response.json(
+            await agent.resetThreadOutput(url.searchParams.get("connectionId") ?? ""),
+          );
         case "/start":
-          return Response.json(
-            await agent.startTurn({ workspaceId: scope.workspaceId, turnId: scope.turnId }),
-          );
+          return Response.json(await agent.startTurn(turnInput()));
         case "/export":
-          return Response.json(
-            await agent.retryExport({ workspaceId: scope.workspaceId, turnId: scope.turnId }),
-          );
+          return Response.json(await agent.retryExport(turnInput()));
         case "/cancel":
-          await agent.cancelTurn({ workspaceId: scope.workspaceId, turnId: scope.turnId });
+          await agent.cancelTurn(turnInput());
 
           return Response.json(null);
         default:

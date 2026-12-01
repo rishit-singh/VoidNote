@@ -1,3 +1,5 @@
+import { getAgentByName } from "agents";
+
 import type {
   ResearchAgentRunKey,
   ResearchAgentServices,
@@ -88,6 +90,7 @@ async function invoke<T>(operation: string, args: unknown[] = []): Promise<T> {
 export function createOperations(): ResearchAgentServices {
   return {
     execution: (key) => invoke<ResearchAgentExecution>("execution", [key]),
+    executionState: (key) => invoke("execution", [key]),
     beginRun: (key) => invoke<boolean>("beginRun", [key]),
     isCancelled: (key) => invoke<boolean>("isCancelled", [key]),
     executeTool: (name, input, context) => invoke("executeTool", [name, input, context]),
@@ -174,7 +177,7 @@ export default {
   async fetch(request: Request, env: Cloudflare.Env) {
     const url = new URL(request.url);
     const namespace = env.RESEARCH_WORKFLOW_AGENT as DurableObjectNamespace<ResearchWorkflowAgent>;
-    const agent = namespace.get(namespace.idFromName(researchAgentName(fixtureKey)));
+    const agent = await getAgentByName(namespace, researchAgentName(fixtureKey));
 
     try {
       if (url.pathname === "/start") {

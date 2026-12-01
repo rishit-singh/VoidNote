@@ -4,11 +4,28 @@ import { z } from "zod";
 
 import type { SummaryContext } from "../../src/ai/context";
 import { validateSummaryAnalysis, validateSummaryContext } from "../../src/ai/context";
-import { projectSummaryDraft, summaryDraftSchema } from "../../src/ai/summary/draft";
+import {
+  containsDisplayName,
+  projectSummaryDraft,
+  summaryDraftSchema,
+} from "../../src/ai/summary/draft";
 import type { Citation } from "../../src/contracts/analysis";
 import { summaryQualityFixtures } from "./fixtures/summary-quality";
 
 type Draft = z.infer<typeof summaryDraftSchema>;
+
+void it("matches only complete literal names across Unicode boundaries and repeated partial matches", () => {
+  for (const neighbor of ["a", "_", "\u0301", "𐐀", "𝟙", "\u{1D165}"]) {
+    assert.equal(containsDisplayName(`${neighbor}Ada`, "Ada"), false);
+    assert.equal(containsDisplayName(`Ada${neighbor}`, "Ada"), false);
+  }
+  for (const separator of [" ", ".", "\n", "😀", "\uD800"]) {
+    assert.equal(containsDisplayName(`x${separator}Ada${separator}y`, "Ada"), true);
+  }
+  const partials = "Ada".repeat(40_000);
+  assert.equal(containsDisplayName(partials, "Ada"), false);
+  assert.equal(containsDisplayName(`${partials} (Ada)`, "Ada"), true);
+});
 
 function fixture() {
   const source = summaryQualityFixtures.find((item) => item.id === "conditional-decision")!;

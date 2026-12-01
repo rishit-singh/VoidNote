@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import type { Principal } from "../../contracts/workspace";
+import { loadSummaryResearchSource } from "../../db/analysis/repository";
 import { createUsageRepository } from "../../db/usage";
 import type { ContextReference } from "../context";
 import { contextReferenceSchema, readSummarySnapshot, validateSummaryContext } from "../context";
@@ -8,7 +10,8 @@ import type { SummaryPolicy, SummaryUsage } from "../runtime";
 import { summaryPolicySchema } from "../runtime";
 import type { SummaryEnvironment } from "./agent";
 import { renderSummaryPrompt } from "./instructions";
-import { interpretSummaryOutput, SummaryOutputValidationError } from "./output";
+import { interpretSummaryPublication } from "./output";
+import { SummaryCapacityError } from "./preparation";
 
 export async function getSummaryExecution(
   env: SummaryEnvironment,
@@ -66,8 +69,9 @@ export async function prepareSummaryContext(
   );
   const body = JSON.stringify(context);
 
-  if (new TextEncoder().encode(body).byteLength > job.policy.maxContextBytes) {
-    throw new Error("Conversation exceeds this proof's complete-input context budget.");
+  const bytes = new TextEncoder().encode(body).byteLength;
+  if (bytes > job.policy.maxContextBytes) {
+    throw new SummaryCapacityError("snapshot bytes", bytes, job.policy.maxContextBytes);
   }
 
   const checksum = createHash("sha256").update(body).digest("hex");
@@ -124,8 +128,21 @@ export async function loadSummaryPrompt(
   reference: ContextReference,
 ): Promise<string> {
   const { context, job } = await loadContext(env, workspaceId, jobId, reference);
+  const prompt = renderSummaryPrompt(job.policy.promptVersion, context).user;
+  // Workflows limits a non-streamed step result to 1 MiB. Leave room for
+  // serialization framing; the final request still has a separate model fence.
+  const checkpointLimitBytes = 1_048_576 - 2048;
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(prompt)).byteLength;
+  // A structured-clone serializer may store the entire string as UTF-16
+  // when even one character cannot be represented with a single byte.
+  const bytes = /[\u0100-\u{10ffff}]/u.test(prompt)
+    ? Math.max(jsonBytes, prompt.length * 2)
+    : jsonBytes;
+  if (bytes > checkpointLimitBytes) {
+    throw new SummaryCapacityError("prompt checkpoint bytes", bytes, checkpointLimitBytes);
+  }
 
-  return renderSummaryPrompt(job.policy.promptVersion, context).user;
+  return prompt;
 }
 
 export async function publishSummary(
@@ -136,17 +153,37 @@ export async function publishSummary(
   input: unknown,
 ) {
   const { context, job } = await loadContext(env, workspaceId, jobId, reference);
-  if (new TextEncoder().encode(JSON.stringify(input)).byteLength > job.policy.maxOutputBytes) {
-    throw new SummaryOutputValidationError();
-  }
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    job.policy.promptVersion,
+    input,
+    context,
+    job.policy.maxOutputBytes,
+  );
 
-  const analysis = interpretSummaryOutput(job.policy.promptVersion, input, context);
+  return withAnalysisDatabase(env, (repo) =>
+    repo.publish(workspaceId, jobId, reference, analysis, researchTargets),
+  );
+}
 
-  if (new TextEncoder().encode(JSON.stringify(analysis)).byteLength > job.policy.maxOutputBytes) {
-    throw new SummaryOutputValidationError();
-  }
+/** Authorized exact saved summary + original immutable passage identities/quotes. */
+export async function loadSummaryResearchContext(
+  env: Pick<SummaryEnvironment, "HYPERDRIVE" | "RECORDING_ARTIFACTS">,
+  principal: Principal,
+  workspaceId: string,
+  summaryId: string,
+) {
+  const source = await withJobDatabase(env, (db) =>
+    db.transaction((tx) => loadSummaryResearchSource(tx, principal, workspaceId, summaryId)),
+  );
+  const context = await readSummarySnapshot(
+    env.RECORDING_ARTIFACTS,
+    workspaceId,
+    source.summary.jobId,
+    source.reference,
+    source.maxContextBytes,
+  );
 
-  return withAnalysisDatabase(env, (repo) => repo.publish(workspaceId, jobId, reference, analysis));
+  return { ...source, context };
 }
 
 export async function failSummary(

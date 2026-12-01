@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
+  OBSERVATION_DEFERRED,
   recordingInputSchema,
   recordingSchema,
   processingRunSchema,
@@ -137,6 +138,42 @@ export function createRecordingRepository(db: Database) {
       throw new WorkspaceError("conflict", "Recording is not remotely ready.");
     return { run, recording };
   }
+
+  // Both callers own the authorized recording's row lock until run + outbox commit.
+  async function ensureProcessing(
+    tx: Transaction,
+    recording: typeof recordings.$inferSelect,
+    principal: Principal,
+    runId: string,
+  ) {
+    const { workspaceId, noteId, id: recordingId } = recording;
+    if (recording.status !== "ready")
+      throw new WorkspaceError("conflict", "Upload audio before processing.");
+    const [existing] = await tx
+      .select()
+      .from(processingRuns)
+      .where(
+        and(
+          eq(processingRuns.workspaceId, workspaceId),
+          eq(processingRuns.recordingId, recordingId),
+        ),
+      )
+      .limit(1);
+    if (existing) return runDTO(existing);
+
+    const [run] = await tx
+      .insert(processingRuns)
+      .values({ workspaceId, id: runId, noteId, recordingId, actorId: principal.id, config })
+      .onConflictDoNothing({ target: [processingRuns.workspaceId, processingRuns.id] })
+      .returning();
+    if (!run)
+      throw new WorkspaceError("command_reused", "Run ID already identifies another recording.");
+    await tx
+      .insert(recordingEvents)
+      .values({ workspaceId, recordingId, runId, kind: "processing.requested" });
+    await tx.insert(processingOutbox).values({ workspaceId, runId });
+    return runDTO(run);
+  }
   return {
     async initialize(
       principal: Principal,
@@ -217,16 +254,20 @@ export function createRecordingRepository(db: Database) {
         const row = await ownedRecording(tx, principal, workspaceId, noteId, id);
         if (bytes !== row.bytes)
           throw new WorkspaceError("conflict", "Stored audio length differs from the manifest.");
-        if (row.status === "ready") return remote(row);
-        const [ready] = await tx
-          .update(recordings)
-          .set({ status: "ready" })
-          .where(and(eq(recordings.workspaceId, workspaceId), eq(recordings.id, id)))
-          .returning();
-        await tx
-          .insert(recordingEvents)
-          .values({ workspaceId, recordingId: id, kind: "recording.ready" });
-        return remote(ready!);
+        let ready = row;
+        if (row.status !== "ready") {
+          const [updated] = await tx
+            .update(recordings)
+            .set({ status: "ready" })
+            .where(and(eq(recordings.workspaceId, workspaceId), eq(recordings.id, id)))
+            .returning();
+          ready = updated!;
+          await tx
+            .insert(recordingEvents)
+            .values({ workspaceId, recordingId: id, kind: "recording.ready" });
+        }
+        const run = await ensureProcessing(tx, ready, principal, id);
+        return { recording: remote(ready), runId: run.id };
       });
     },
     async overview(principal: Principal, workspaceId: string, noteId: string) {
@@ -265,38 +306,7 @@ export function createRecordingRepository(db: Database) {
       idSchema.parse(runId);
       return transaction(async (tx) => {
         const recording = await ownedRecording(tx, principal, workspaceId, noteId, recordingId);
-        if (recording.status !== "ready")
-          throw new WorkspaceError("conflict", "Upload audio before processing.");
-        const [existing] = await tx
-          .select()
-          .from(processingRuns)
-          .where(
-            and(
-              eq(processingRuns.workspaceId, workspaceId),
-              eq(processingRuns.recordingId, recordingId),
-            ),
-          )
-          .limit(1);
-        if (existing) return runDTO(existing);
-        const [reused] = await tx
-          .select({ id: processingRuns.id })
-          .from(processingRuns)
-          .where(and(eq(processingRuns.workspaceId, workspaceId), eq(processingRuns.id, runId)))
-          .limit(1);
-        if (reused)
-          throw new WorkspaceError(
-            "command_reused",
-            "Run ID already identifies another recording.",
-          );
-        const [run] = await tx
-          .insert(processingRuns)
-          .values({ workspaceId, id: runId, noteId, recordingId, actorId: principal.id, config })
-          .returning();
-        await tx
-          .insert(recordingEvents)
-          .values({ workspaceId, recordingId, runId, kind: "processing.requested" });
-        await tx.insert(processingOutbox).values({ workspaceId, runId });
-        return runDTO(run!);
+        return ensureProcessing(tx, recording, principal, runId);
       });
     },
     async transcript(
@@ -349,12 +359,42 @@ export function createRecordingRepository(db: Database) {
         };
       });
     },
-    async pendingDispatch() {
+    async pendingDispatch(canSubmit = true) {
       return db
-        .select({ workspaceId: processingOutbox.workspaceId, runId: processingOutbox.runId })
+        .select({
+          workspaceId: processingOutbox.workspaceId,
+          runId: processingOutbox.runId,
+          status: processingRuns.status,
+        })
         .from(processingOutbox)
-        .where(isNull(processingOutbox.dispatchedAt))
-        .orderBy(asc(processingOutbox.createdAt))
+        .innerJoin(
+          processingRuns,
+          and(
+            eq(processingRuns.workspaceId, processingOutbox.workspaceId),
+            eq(processingRuns.id, processingOutbox.runId),
+          ),
+        )
+        .where(
+          or(
+            canSubmit ? isNull(processingOutbox.dispatchedAt) : undefined,
+            and(
+              or(
+                canSubmit ? eq(processingRuns.status, "queued") : undefined,
+                and(
+                  isNotNull(processingRuns.providerJobId),
+                  eq(processingRuns.error, OBSERVATION_DEFERRED),
+                ),
+              ),
+              or(
+                isNull(processingOutbox.dispatchedAt),
+                sql`${processingOutbox.dispatchedAt} < now() - interval '5 minutes'`,
+              ),
+            ),
+          ),
+        )
+        .orderBy(
+          asc(sql`coalesce(${processingOutbox.dispatchedAt}, ${processingOutbox.createdAt})`),
+        )
         .limit(25);
     },
     async dispatched(workspaceId: string, runId: string) {
@@ -384,7 +424,8 @@ export function createRecordingRepository(db: Database) {
         const { run } = await execution(tx, workspaceId, runId);
         if (run.providerJobId && run.providerJobId !== jobId)
           throw new WorkspaceError("conflict", "Provider job is already bound.");
-        if (["failed", "blocked", "succeeded"].includes(run.status)) return;
+        if (run.providerJobId === jobId || ["failed", "blocked", "succeeded"].includes(run.status))
+          return;
         await tx
           .update(processingRuns)
           .set({ providerJobId: jobId, status: "submitted", error: null, updatedAt: new Date() })
@@ -407,6 +448,7 @@ export function createRecordingRepository(db: Database) {
         if (
           !current ||
           current.status === "succeeded" ||
+          (status === "queued" && current.status !== "queued") ||
           (status === "submission_unknown" && current.providerJobId)
         )
           return;

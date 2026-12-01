@@ -3,7 +3,8 @@ import { ThinkWorkflow } from "@cloudflare/think/workflows";
 import type { AgentWorkflowEvent, DefaultProgress } from "agents/workflows";
 import { NonRetryableError } from "cloudflare:workflows";
 
-import { WorkspaceError } from "../../contracts/workspace";
+import { withTraceContext } from "../../telemetry/context";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { summaryTrace } from "../../telemetry/summary";
 import { summaryPolicySchema } from "../runtime";
 import type { SummaryAgent, SummaryEnvironment } from "./agent";
@@ -11,6 +12,7 @@ import type { SummaryWorkflowParams } from "./dispatch";
 import { summaryAgentName, summaryExecutionName, summaryWorkflowParamsSchema } from "./dispatch";
 import { summaryPublicationFailureMessage } from "./failure";
 import { summaryModelOutputSchema, SummaryOutputValidationError } from "./output";
+import { capturePreparation, PreparationRejected } from "./preparation";
 import {
   failSummary,
   getSummaryExecution,
@@ -28,8 +30,10 @@ export class SummaryWorkflow extends ThinkWorkflow<
   override async run(event: AgentWorkflowEvent<SummaryWorkflowParams>, step: ThinkWorkflowStep) {
     const params = summaryWorkflowParamsSchema.parse(event.payload);
 
-    return summaryTrace(this.env, { ...params, workflowId: event.instanceId }, "workflow.run", () =>
-      this.#run(event, step),
+    return withTraceContext(params.traceContext, () =>
+      summaryTrace(this.env, { ...params, workflowId: event.instanceId }, "workflow.run", () =>
+        this.#run(event, step),
+      ),
     );
   }
 
@@ -40,23 +44,41 @@ export class SummaryWorkflow extends ThinkWorkflow<
       throw new Error("Summary Workflow identity does not match the job.");
     }
 
+    let stage = "load-policy";
     try {
-      const policy = await step.do("load-policy", async () => {
-        const execution = await getSummaryExecution(this.env, workspaceId, jobId);
+      const policy = await step.do("load-policy", () =>
+        capturePreparation(async () => {
+          const execution = await getSummaryExecution(this.env, workspaceId, jobId);
 
-        return summaryPolicySchema.parse(execution.policy);
-      });
+          return summaryPolicySchema.parse(execution.policy);
+        }),
+      );
+      if ("terminal" in policy) {
+        throw new PreparationRejected(policy);
+      }
+
       const scope = { ...params, workflowId: event.instanceId };
+      stage = "prepare-context";
       const reference = await step.do("prepare-context", () =>
-        summaryTrace(this.env, scope, "workflow.prepare", () =>
-          prepareSummaryContext(this.env, workspaceId, jobId),
+        capturePreparation(() =>
+          summaryTrace(this.env, scope, "workflow.prepare", () =>
+            prepareSummaryContext(this.env, workspaceId, jobId),
+          ),
         ),
       );
-      // The service enforces the pinned full-input byte bound before this
-      // small prompt is checkpointed. Raw recordings never enter a step result.
+      if ("terminal" in reference) {
+        throw new PreparationRejected(reference);
+      }
+
+      stage = "load-prompt";
       const prompt = await step.do("load-prompt", () =>
-        loadSummaryPrompt(this.env, workspaceId, jobId, reference),
+        capturePreparation(() => loadSummaryPrompt(this.env, workspaceId, jobId, reference)),
       );
+      if (typeof prompt !== "string") {
+        throw new PreparationRejected(prompt);
+      }
+
+      stage = "summarize";
       const analysis = await summaryTrace(this.env, scope, "workflow.generate", () =>
         step.prompt("summarize", {
           prompt,
@@ -65,6 +87,7 @@ export class SummaryWorkflow extends ThinkWorkflow<
           cancelOnTimeout: true,
         }),
       );
+      stage = "publish-summary";
       const result = await step.do("publish-summary", async () => {
         const summary = await summaryTrace(
           this.env,
@@ -87,6 +110,7 @@ export class SummaryWorkflow extends ThinkWorkflow<
           ? { status: "succeeded" as const, summaryId: summary.id }
           : { status: "superseded" as const, summaryId: null };
       });
+      stage = "report-complete";
       await summaryTrace(
         this.env,
         {
@@ -100,31 +124,43 @@ export class SummaryWorkflow extends ThinkWorkflow<
 
       return result;
     } catch (error) {
-      const status =
-        error instanceof WorkspaceError
-          ? error.code === "conflict"
-            ? "superseded"
-            : "blocked"
-          : "failed";
-      let message = "The summary source or submitting account changed before publication.";
-      if (status === "failed") {
+      const rejection = error instanceof PreparationRejected ? error.result : undefined;
+      reportDiagnostic({
+        operation: "summary.workflow",
+        outcome: "failed",
+        error,
+        scope: { workspaceId, jobId },
+        details: {
+          stage,
+          reason: rejection?.reason,
+          measured: rejection?.measured,
+          limit: rejection?.limit,
+        },
+      });
+      let status: "superseded" | "blocked" | "failed" = rejection?.status ?? "failed";
+      let message = rejection
+        ? `Summary stopped at ${stage}: ${rejection.message}`
+        : `Summary workflow failed at ${stage}.`;
+      if (stage === "summarize" || stage === "publish-summary") {
         const publicationFailure = summaryPublicationFailureMessage(error);
         message =
           publicationFailure ??
           "Summary generation failed or was interrupted. No automatic model retry was issued.";
         // Completed inference may still fail application evidence validation.
         // Do not replace that known rejection with a provider diagnosis.
-        if (!publicationFailure) {
-          try {
+        if (!publicationFailure && stage === "summarize") {
+          const outcome = await step.do("resolve-submission-failure", async () => {
             const agent = this.env.SUMMARY_AGENT.get(
               this.env.SUMMARY_AGENT.idFromName(summaryAgentName(params)),
             );
-            message = await agent.diagnoseSummaryFailure(
+            const failure = await agent.summaryFailureOutcome(
               error instanceof Error ? error.message : error,
             );
-          } catch {
-            // The generic terminal outcome remains safe if diagnostic RPC is unavailable.
-          }
+
+            return { status: failure.status, message: failure.message };
+          });
+          status = outcome.status;
+          message = outcome.message;
         }
       }
 

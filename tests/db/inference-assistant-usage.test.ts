@@ -358,6 +358,7 @@ void test("Summary composition requests streaming usage and persists only comple
       require: (name: string) => unknown,
     ) => void;
     evaluate(fixtureModule, fixtureModule.exports, (name) => {
+      if (name === "zod" || isBuiltin(name)) return requireBuiltin(name);
       if (name !== "@cloudflare/think") return {};
       return {
         Think: class {

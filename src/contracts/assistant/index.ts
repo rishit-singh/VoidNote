@@ -128,6 +128,7 @@ export const assistantSendReceiptSchema = assistantTurnSchema.extend({
   // Immediate SQL predecessor at acceptance, including on historical replay.
   previousMessageId: id.nullable(),
   replayed: z.boolean(),
+  projection: z.literal("rejected").optional(),
 });
 
 export const assistantHistorySchema = z.object({
@@ -135,6 +136,9 @@ export const assistantHistorySchema = z.object({
   messages: z.array(assistantMessageSchema),
   activeTurn: assistantTurnSchema.nullable(),
   latestTurn: assistantTurnSchema.nullable().optional(),
+  latestAcceptanceSequence: z.number().int().nonnegative().optional(),
+  rejectedAdmissionsRevision: z.string().max(200).nullable().optional(),
+  latestRejectedAdmissionId: id.nullable().optional(),
   nextCursor: z.string().nullable(),
 });
 

@@ -93,6 +93,26 @@ export async function refreshAssistantOutput(
     return;
   }
 
+  if (scope.status === "failed") {
+    const filter = runtime.trpc.assistant.rejectedAdmissions.infiniteQueryFilter({
+      workspaceId: scope.workspaceId,
+      threadId: scope.threadId,
+    });
+    void (async () => {
+      await runtime.queryClient.cancelQueries(filter);
+      if (runtime === getQueryRuntime()) {
+        await runtime.queryClient.invalidateQueries(filter);
+      }
+    })().catch((error: unknown) =>
+      reportDiagnostic({
+        operation: "assistant.admission.refresh",
+        outcome: "deferred",
+        error,
+        scope: { workspaceId: scope.workspaceId, turnId: scope.turnId },
+      }),
+    );
+  }
+
   const input = {
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
@@ -155,6 +175,14 @@ export async function refreshAssistantOutput(
     throw new Error("Assistant failure history does not match the requested thread.");
   }
 
+  const rejectedAdmission =
+    !message &&
+    failureHistory?.latestRejectedAdmissionId === scope.turnId &&
+    !failureHistory.messages.some(
+      (entry) =>
+        entry.threadId === scope.threadId && entry.turnId === scope.turnId && entry.role === "user",
+    );
+
   // A focus/page read may have started while the targeted request was in flight.
   await runtime.queryClient.cancelQueries(historyFilter);
   if (runtime !== getQueryRuntime()) {
@@ -190,10 +218,18 @@ export async function refreshAssistantOutput(
           return page;
         }
 
+        const retainedMessages = rejectedAdmission
+          ? page.messages.filter(
+              (entry) =>
+                entry.threadId !== scope.threadId ||
+                entry.turnId !== scope.turnId ||
+                entry.role !== "user",
+            )
+          : page.messages;
         let inserted = false;
         const messages = !message
-          ? page.messages
-          : page.messages.flatMap((entry) => {
+          ? retainedMessages
+          : retainedMessages.flatMap((entry) => {
               if (entry.id === message.id) {
                 if (index === existingPage && !inserted) {
                   inserted = true;
@@ -237,6 +273,18 @@ export async function refreshAssistantOutput(
               ? (failureHistory?.activeTurn ?? null)
               : page.activeTurn,
           ...(latestTurn === undefined ? {} : { latestTurn }),
+          ...(index === 0 &&
+          failureHistory &&
+          (page.latestTurn?.id === scope.turnId || page.activeTurn?.id === scope.turnId)
+            ? {
+                ...(failureHistory.rejectedAdmissionsRevision !== undefined
+                  ? { rejectedAdmissionsRevision: failureHistory.rejectedAdmissionsRevision }
+                  : {}),
+                ...(failureHistory.latestRejectedAdmissionId !== undefined
+                  ? { latestRejectedAdmissionId: failureHistory.latestRejectedAdmissionId }
+                  : {}),
+              }
+            : {}),
         };
       }),
     };
@@ -423,7 +471,7 @@ type Dependencies = {
   send: (runtime: QueryRuntime, input: SendInput) => Promise<AssistantSendReceipt>;
   cancel: (
     runtime: QueryRuntime,
-    input: { workspaceId: string; turnId: string },
+    input: { workspaceId: string; turnId: string; threadId: string },
   ) => Promise<AssistantTurn>;
   notify: (
     runtime: QueryRuntime,
@@ -452,7 +500,7 @@ const defaults: Dependencies = {
       runtime.trpc.assistant.send.mutationOptions({ retry: false }),
     );
     try {
-      return await rpcCall(() => mutation.mutate(input));
+      return await rpcCall(() => mutation.mutate({ ...input, acceptance: "durable-v1" }));
     } finally {
       mutation.reset();
     }
@@ -542,7 +590,8 @@ function mergeSendReceipt(
     page.messages.some((message) => message.id === receipt.userMessage.id),
   );
   const latest = first.latestTurn ?? first.activeTurn;
-  const append =
+  const rejected = receipt.projection === "rejected";
+  const canAdvance =
     existingPage < 0 &&
     !receipt.replayed &&
     (first.messages.at(-1)?.id ?? null) === receipt.previousMessageId &&
@@ -550,6 +599,7 @@ function mergeSendReceipt(
     ((receipt.acceptanceSequence === 1 && !first.messages.length && !latest) ||
       (previousLatestId !== undefined && (latest?.id ?? null) === previousLatestId)) &&
     !isAssistantTurnActive(first.activeTurn);
+  const append = canAdvance && !rejected;
   const turn = assistantTurnSchema.parse(receipt);
 
   return {
@@ -561,6 +611,12 @@ function mergeSendReceipt(
 
       let inserted = false;
       const messages = page.messages.flatMap((message) => {
+        if (rejected) {
+          // SQL may have committed before its acknowledgement was lost. Only
+          // authoritative history can distinguish that row from a pending copy.
+          return [message];
+        }
+
         if (message.id !== receipt.userMessage.id) {
           return [message];
         }
@@ -583,14 +639,16 @@ function mergeSendReceipt(
         currentTurn?.id === turn.id &&
         isAssistantTurnActive(currentTurn) &&
         (currentTurn.status === "queued" || turn.status !== "queued");
-      const advance = append || advanceSame;
+      const advance = canAdvance || advanceSame;
 
       return {
         ...page,
         messages,
+        ...(rejected && page.activeTurn?.id === turn.id ? { activeTurn: null } : {}),
         ...(advance
           ? {
               latestTurn: turn,
+              latestRejectedAdmissionId: rejected ? turn.id : null,
               activeTurn:
                 page.activeTurn && page.activeTurn.id !== turn.id && !append
                   ? page.activeTurn
@@ -753,9 +811,10 @@ async function sendOnce(
         pages: [
           {
             thread,
-            messages: [receipt.userMessage],
+            messages: receipt.projection === "rejected" ? [] : [receipt.userMessage],
             activeTurn: isAssistantTurnActive(turn) ? turn : null,
             latestTurn: turn,
+            ...(receipt.projection === "rejected" ? { latestRejectedAdmissionId: receipt.id } : {}),
             nextCursor: null,
           },
         ],
@@ -780,6 +839,7 @@ async function sendOnce(
             const messages = data?.pages.flatMap((page) => page.messages) ?? [];
 
             return (
+              receipt.projection === "rejected" ||
               !messages.some((message) => message.id === receipt.userMessage.id) ||
               (receipt.replayed &&
                 receipt.status === "succeeded" &&
@@ -855,6 +915,7 @@ async function cancelOnce(
   const turn = await dependencies.cancel(runtime, {
     workspaceId: scope.workspaceId,
     turnId: saved.turnId,
+    threadId: saved.threadId,
   });
   if (currentOwner(runtime, dependencies)) {
     await pendingAssistant(scope).acknowledgeCancellation(saved);

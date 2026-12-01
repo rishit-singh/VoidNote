@@ -9,6 +9,8 @@ import { z } from "zod";
 
 import { summaryInputTokenBound } from "../../src/ai/runtime/budget.ts";
 import { resolveSummaryPrompt } from "../../src/ai/summary/instructions.ts";
+import { summaryAnalysisSchema } from "../../src/contracts/analysis";
+import { summaryResearchTargetsSchema } from "../../src/contracts/analysis/research-targets";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const workspaceId = "10000000-0000-4000-8000-000000000001";
@@ -172,6 +174,73 @@ void test(
   },
 );
 
+void test(
+  "v14 publishes an unknown-owner action and unresolved research once through the real Workflow projection",
+  { timeout: 30_000 },
+  async (t) => {
+    const output = {
+      ...draft,
+      claims: [
+        { id: "release", text: "Friday release planned.", support: [1] },
+        { id: "checklist", text: "Release checklist completed.", support: [2] },
+      ],
+      actionCandidates: [
+        {
+          ...draft.actionCandidates[0],
+          ownerPersonId: "p2",
+          commitmentEvidence: [1],
+          ownerEvidence: [1],
+          dueDateEvidence: [1],
+        },
+        {
+          ...draft.actionCandidates[0],
+          claimId: "checklist",
+          ownerPersonId: null,
+          commitmentEvidence: [],
+          ownerEvidence: [],
+          dueDate: null,
+          dueDateEvidence: [],
+        },
+      ],
+      researchTargets: {
+        version: "summary-research-v2",
+        coverage: "complete",
+        gaps: [],
+        people: [{ key: "speaker", name: "Ada", personId: "p2", support: [1] }],
+        claims: [
+          {
+            key: "release",
+            statement: "Ada plans a Friday release.",
+            support: [1],
+            subjects: [{ person: "speaker" }],
+          },
+        ],
+      },
+    };
+    const worker = startWorker(t, output, {
+      promptVersion: "summary-v14",
+      usageAccounting: true,
+    });
+    await worker.dispatch("/start");
+    const result = await worker.settled();
+    assert.equal(result.workflow.status, "complete");
+    assert.equal(worker.jobStatus(), "succeeded");
+    const analysis = summaryAnalysisSchema.parse(worker.publications[0]?.[3]);
+    const manifest = summaryResearchTargetsSchema.parse(worker.publications[0]?.[4]);
+    assert.equal(analysis.nextSteps.length, 1);
+    assert.equal(analysis.nextSteps[0]!.ownerPersonId, null);
+    assert.equal(analysis.nextSteps[0]!.dueDate, "Friday");
+    assert.deepEqual(analysis.nextSteps[0]!.action.citations, statement.citations);
+    assert.equal(analysis.uncertainties.length, 2);
+    assert.equal(manifest.people[0]!.personId, null);
+    assert.ok(manifest.claims[0]!.needsClarification);
+    assert.deepEqual(analysis.memoryCandidates, []);
+    await worker.dispatch("/start");
+    assert.equal(worker.modelCalls.length, 1);
+    assert.equal(worker.publications.length, 1);
+  },
+);
+
 before(async () => {
   const bundle = await build({
     absWorkingDir: root,
@@ -281,7 +350,7 @@ function startWorker(
     usageAccounting?: boolean;
     missingUsage?: boolean;
     draftOutput?: boolean;
-    promptVersion?: "summary-v8" | "summary-v10";
+    promptVersion?: "summary-v8" | "summary-v10" | "summary-v14";
     outputLimit?: boolean;
   } = {},
 ) {

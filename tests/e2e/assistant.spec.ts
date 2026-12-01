@@ -69,6 +69,22 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
     const owner = workspace.session?.user.id === userId;
     if (request.method() === "POST") state.mutationProcedures.push(url.pathname);
     switch (url.pathname) {
+      case "/api/assistant.rejectedAdmissions": {
+        expect(request.method()).toBe("GET");
+        const input = assistantScopeSchema
+          .extend({
+            threadId: z.uuid(),
+            limit: z.literal(20),
+            cursor: z.string().optional(),
+            revision: z.string().optional(),
+            direction: z.enum(["forward", "backward"]).optional(),
+          })
+          .strict()
+          .parse(raw);
+        expect(input.threadId).toBe(state.thread?.id);
+        expect(owner).toBe(true);
+        return ok({ items: [], nextCursor: null });
+      }
       case "/api/assistant.conversationSummary": {
         expect(request.method()).toBe("GET");
         expect(url.searchParams.has("batch")).toBe(false);
@@ -160,7 +176,10 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         });
       }
       case "/api/assistant.send": {
-        const input = sendAssistantTurnSchema.strict().parse(raw);
+        const input = sendAssistantTurnSchema
+          .extend({ acceptance: z.literal("durable-v1").optional() })
+          .strict()
+          .parse(raw);
         expect(owner).toBe(true);
         expect(input.threadId).toBe(state.thread?.id);
         const replayed = state.messages.some(
@@ -206,7 +225,11 @@ async function assistantFixture(page: Page, workspace: WorkspaceFixture) {
         });
       }
       case "/api/assistant.cancel": {
-        const input = assistantScopeSchema.extend({ turnId: z.uuid() }).strict().parse(raw);
+        const input = assistantScopeSchema
+          .extend({ turnId: z.uuid(), threadId: z.uuid().optional() })
+          .strict()
+          .parse(raw);
+        expect(input.threadId).toBe(state.thread?.id);
         expect(input.turnId).toBe(state.turn?.id);
         state.turn = { ...state.turn!, status: "cancelled" };
         return ok(state.turn);

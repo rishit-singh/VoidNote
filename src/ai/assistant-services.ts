@@ -55,7 +55,7 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
       throw new WorkspaceError("not_found", "Conversation is unavailable.");
     }
 
-    return { ...current, policy: assistantPolicySchema.parse(current.policy) };
+    return { ...current, workspaceId, policy: assistantPolicySchema.parse(current.policy) };
   }
 
   function enabled(current: AssistantExecution): boolean {
@@ -66,6 +66,12 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
   return {
     execution,
+    prepareAdmission: (principal, input) =>
+      repository((repo) => repo.prepareAdmission(principal, input)),
+    exportAdmission: (current, receipt) =>
+      repository((repo) => repo.exportAdmission(current, receipt)),
+    authorizeThread: (principal, workspaceId, threadId) =>
+      repository((repo) => repo.authorizeThread(principal, workspaceId, threadId)),
     outputThread: (principal, workspaceId, threadId) =>
       repository((repo) => repo.outputThread(principal, workspaceId, threadId)),
     beginTurn: (workspaceId, turnId) => repository((repo) => repo.beginTurn(workspaceId, turnId)),

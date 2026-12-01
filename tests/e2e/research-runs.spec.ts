@@ -306,6 +306,22 @@ test("an assistant thread shows its research task even without a note associatio
       expect(request.method()).toBe("GET");
       return ok(route, null);
     }
+    if (url.pathname === "/api/assistant.rejectedAdmissions") {
+      expect(request.method()).toBe("GET");
+      const input = assistantScopeSchema
+        .extend({
+          threadId: z.uuid(),
+          limit: z.literal(20),
+          cursor: z.string().optional(),
+          revision: z.string().optional(),
+          direction: z.enum(["forward", "backward"]).optional(),
+        })
+        .strict()
+        .parse(raw);
+      expect(input.workspaceId).toBe(workspaceId);
+      expect(input.threadId).toBe(thread.id);
+      return ok(route, { items: [], nextCursor: null });
+    }
     if (url.pathname === "/api/assistant.artifacts") {
       expect(request.method()).toBe("GET");
       return ok(route, []);

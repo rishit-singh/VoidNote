@@ -37,6 +37,7 @@ import {
   isAssistantTurnActive,
   requestAssistantTurn,
 } from "@/queries/assistant";
+import { assistantRejectedAdmissionsQueryOptions } from "@/queries/assistant-admissions";
 import {
   pendingAssistant,
   type AssistantRecoveryScope,
@@ -297,6 +298,22 @@ function ScopedAssistantPanel({
     ...assistantHistoryQueryOptions(workspaceId, threadId),
     enabled: verifiedThread,
   });
+  const rejectedHistory = useInfiniteQuery(
+    assistantRejectedAdmissionsQueryOptions(
+      workspaceId,
+      threadId,
+      verifiedThread,
+      history.data?.pages[0]?.rejectedAdmissionsRevision ?? null,
+    ),
+  );
+  const rejectedAdmissions = Array.from(
+    new Map(
+      (rejectedHistory.data?.pages ?? [])
+        .flatMap((page) => page.items)
+        .map((item) => [item.receipt.id, item]),
+    ).values(),
+  );
+  const rejectedTurnIds = new Set(rejectedAdmissions.map((item) => item.receipt.id));
   const conversationSummary = useQuery(
     assistantConversationSummaryQueryOptions(workspaceId, threadId, verifiedThread),
   );
@@ -466,7 +483,7 @@ function ScopedAssistantPanel({
                     {history.isFetchingNextPage ? "Loading…" : "Load earlier messages"}
                   </Button>
                 )}
-                {!messages.length && !pending && !readError && (
+                {!messages.length && !pending && !readError && !rejectedAdmissions.length && (
                   <Empty>
                     <EmptyHeader>
                       <EmptyTitle>Start with a question</EmptyTitle>
@@ -516,9 +533,80 @@ function ScopedAssistantPanel({
               {sending.isPending ? "Sending your saved message…" : null}
               {awaitingSnapshot ? "Message accepted. Checking saved progress…" : null}
               {stopping.isPending ? "Requesting stop…" : null}
-              {turn?.error && <p>{turn.error}</p>}
+              {turn?.error && !rejectedTurnIds.has(turn.id) && <p>{turn.error}</p>}
               {stopping.data?.status === "cancelled" && !active ? "Stopped." : null}
             </div>
+            {verifiedThread && (rejectedAdmissions.length > 0 || rejectedHistory.isError) && (
+              <section
+                aria-label="Unfinished accepted messages"
+                className="flex min-w-0 flex-col gap-4"
+              >
+                <div className="flex flex-col gap-1">
+                  <h3 className="text-sm font-medium">Unfinished accepted messages</h3>
+                  <p className="text-xs text-muted-foreground">
+                    These messages were accepted, but could not be added to the conversation.
+                  </p>
+                </div>
+                {rejectedAdmissions.map(({ receipt }) => (
+                  <article
+                    key={receipt.id}
+                    data-message-id={`rejected:${receipt.id}`}
+                    aria-label="Failed accepted message"
+                    className="flex min-w-0 flex-col gap-2"
+                  >
+                    <div className="flex items-center gap-2">
+                      <h4 className="text-xs font-medium text-muted-foreground">You</h4>
+                      <Badge variant="destructive">Failed</Badge>
+                    </div>
+                    <p className="whitespace-pre-wrap break-words text-sm leading-7">
+                      {receipt.userMessage.text}
+                    </p>
+                    <p className="text-xs text-muted-foreground">{receipt.error}</p>
+                  </article>
+                ))}
+                {rejectedHistory.isError && (
+                  <Alert variant="destructive">
+                    <AlertDescription>
+                      <p>
+                        {rejectedAdmissions.length
+                          ? "Unfinished accepted messages couldn’t refresh. Loaded messages are still shown."
+                          : "Unfinished accepted messages couldn’t load."}
+                      </p>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={rejectedHistory.isFetching}
+                        onClick={() => {
+                          preserveHistoryPosition.current?.();
+                          if (rejectedHistory.isFetchNextPageError) {
+                            void rejectedHistory.fetchNextPage();
+                          } else {
+                            void rejectedHistory.refetch();
+                          }
+                        }}
+                      >
+                        Retry archive
+                      </Button>
+                    </AlertDescription>
+                  </Alert>
+                )}
+                {rejectedHistory.hasNextPage && !rejectedHistory.isFetchNextPageError && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={rejectedHistory.isFetching}
+                    onClick={() => {
+                      preserveHistoryPosition.current?.();
+                      void rejectedHistory.fetchNextPage();
+                    }}
+                  >
+                    {rejectedHistory.isFetchingNextPage
+                      ? "Loading…"
+                      : "Load more accepted messages"}
+                  </Button>
+                )}
+              </section>
+            )}
             {pending && !sending.isPending && (
               <Alert variant={pending.status === "rejected" ? "destructive" : "default"}>
                 <AlertDescription>

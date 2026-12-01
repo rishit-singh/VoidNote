@@ -1,4 +1,5 @@
 import type {
+  ChatRecoveryContext,
   ChatRecoveryOptions,
   ChatResponseResult,
   PrepareStepContext,
@@ -16,8 +17,25 @@ import { z } from "zod";
 
 import type { AssistantPolicy } from "../../config/assistant";
 import { assistantPolicySchema, readAssistantPolicy } from "../../config/assistant";
-import type { AssistantSource, AssistantToolResult } from "../../contracts/assistant";
-import { assistantSourceSchema, assistantToolResultSchema } from "../../contracts/assistant";
+import type {
+  AssistantSendReceipt,
+  AssistantSource,
+  AssistantToolResult,
+  AssistantTurn,
+} from "../../contracts/assistant";
+import {
+  assistantSendReceiptSchema,
+  assistantSourceSchema,
+  assistantToolResultSchema,
+  assistantTurnSchema,
+  sendAssistantTurnSchema,
+} from "../../contracts/assistant";
+import {
+  AdmissionExportRejectedError,
+  type AdmissionExportRejectionReason,
+  ASSISTANT_ADMISSION_REJECTED_MESSAGE,
+  type AssistantRejectedAdmission,
+} from "../../contracts/assistant/admission";
 import {
   type AssistantMemoryMutation,
   assistantMemoryMutationSchema,
@@ -63,6 +81,10 @@ import {
 } from "./tools";
 
 const turnInputSchema = z.object({ workspaceId: z.uuid(), turnId: z.uuid() }).strict();
+
+const rejectedAdmissionPrefix = "assistant-rejected:";
+
+type StoredRejectedAdmission = AssistantRejectedAdmission & { actorId: string };
 
 const nativeSkillTools = ["activate_skill", "read_skill_resource"];
 
@@ -197,12 +219,21 @@ type ActiveExecution = {
   profileMutations?: AssistantProfileMutation[];
   cancelled: boolean;
   pending: PendingExport | null;
+  /** Present only for DO-first commands. Older SQL-admitted work keeps its reader. */
+  admission?: {
+    execution: AssistantExecution;
+    receipt: AssistantSendReceipt;
+    exported: boolean;
+    rejection?: AdmissionExportRejectionReason;
+  };
 };
 
 type AssistantState = {
   version: 1;
   scope: { workspaceId: string; threadId: string } | null;
   active: ActiveExecution | null;
+  rejected?: { actorId: string; receipt: AssistantSendReceipt } | null;
+  rejectedRevision?: string;
 };
 
 export function assistantAgentName(scope: { workspaceId: string; threadId: string }): string {
@@ -223,6 +254,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   #preparedStep = 0;
   #contextLimitedStep = -1;
   #exporting: Promise<boolean> | null = null;
+  #projecting: Promise<void> | null = null;
   #output: AssistantOutput | null = null;
   #threadOutput: AssistantThreadOutput | null = null;
   #refreshedSkillVersion: string | null = null;
@@ -268,6 +300,21 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   #outputTransport(): AssistantOutput {
     this.#output ??= new AssistantOutput({
       execution: async (scope) => {
+        const active = this.state.active;
+
+        if (active?.admission && active.turnId === scope.turnId) {
+          const execution = active.admission.execution;
+
+          await this.createServices().authorizeThread!(
+            execution.principal,
+            scope.workspaceId,
+            execution.thread.id,
+          );
+          this.#assertIdentity(scope, execution);
+
+          return { ...execution, turn: this.#admissionReceipt() };
+        }
+
         const execution = await this.createServices().execution(scope.workspaceId, scope.turnId);
 
         this.#assertIdentity(scope, execution);
@@ -292,12 +339,24 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
   #threadOutputTransport(): AssistantThreadOutput {
     this.#threadOutput ??= new AssistantThreadOutput({
-      thread: (scope) =>
-        this.createServices().outputThread(
+      thread: async (scope) => {
+        const thread = await this.createServices().outputThread(
           { id: scope.actorId, email: null },
           scope.workspaceId,
           scope.threadId,
-        ),
+        );
+
+        const active = this.state.active;
+
+        return thread &&
+          active?.admission &&
+          this.state.scope?.workspaceId === scope.workspaceId &&
+          active.principalId === scope.actorId
+          ? { ...thread, turn: this.#admissionReceipt() }
+          : thread && this.state.rejected?.actorId === scope.actorId
+            ? { ...thread, turn: this.state.rejected.receipt }
+            : thread;
+      },
       range: (turnId, from, lastTextId, signal) =>
         readAssistantOutputRange(
           {
@@ -328,6 +387,622 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
    */
   protected createServices(): AssistantServices {
     throw new Error("Assistant application services have not been configured.");
+  }
+
+  protected admitNativeModelRequest(
+    input: AssistantTurnInput & {
+      requestId: string;
+      policy: AssistantPolicy;
+      inputTokenBound: number;
+    },
+  ): Promise<void> {
+    void input;
+
+    return Promise.reject(new Error("Native inference receipt persistence is not configured."));
+  }
+
+  /** Immutable command identity is workspace-wide, whereas Think submissions
+   * are thread-local. This is a receipt, never an expiring execution lease.
+   */
+  async claimCommandIdentity(input: {
+    workspaceId: string;
+    threadId: string;
+    turnId: string;
+    text: string;
+    actorId: string;
+  }): Promise<boolean> {
+    const command = sendAssistantTurnSchema.parse(input);
+
+    const actorId = z.uuid().parse(input.actorId);
+
+    if (this.name !== `assistant-command-${command.workspaceId}-${command.turnId}`) {
+      throw new Error("Invalid command receipt scope.");
+    }
+
+    const bytes = new TextEncoder().encode(JSON.stringify({ actorId, ...command }));
+
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+
+    return this.ctx.storage.transaction(async (storage) => {
+      const existing = await storage.get<string>("assistant-command-identity");
+
+      if (existing) {
+        return existing === digest;
+      }
+
+      await storage.put("assistant-command-identity", digest);
+
+      return true;
+    });
+  }
+
+  /** Internal authenticated RPC. Think owns durable execution; this boundary
+   * adds exact-payload identity and the application's single-active-turn policy.
+   */
+  async admitAssistantTurn(input: Parameters<AssistantAgent["acceptTurn"]>[0]) {
+    try {
+      return { ok: true as const, receipt: await this.acceptTurn(input) };
+    } catch (error) {
+      if (error instanceof AdmissionExportRejectedError) {
+        const archived = await this.#archivedAdmission(input.turnId);
+
+        if (archived) {
+          return { ok: true as const, receipt: archived.receipt };
+        }
+      }
+
+      const active = this.state.active;
+
+      if (
+        active?.admission &&
+        active.turnId === input.turnId &&
+        active.principalId === input.actorId &&
+        active.admission.execution.text === input.text.trim()
+      ) {
+        // Durable acceptance already happened. Projection failure is uncertainty,
+        // not a pre-admission rejection of the user's exact command.
+        throw new Error("The accepted command is awaiting write-back. Retry its exact identity.");
+      }
+
+      // RPC Error transport drops custom fields. Preserve definite rejections so
+      // browsers do not retry busy/reused commands as uncertain submissions.
+      if (error instanceof WorkspaceError) {
+        return { ok: false as const, code: error.code, message: error.message };
+      }
+
+      throw error;
+    }
+  }
+
+  async acceptTurn(input: {
+    workspaceId: string;
+    threadId: string;
+    turnId: string;
+    text: string;
+    actorId: string;
+    policy: AssistantPolicy | null;
+    traceContext?: TraceCarrier | null;
+    waitForProjection?: boolean;
+  }): Promise<AssistantSendReceipt> {
+    const command = sendAssistantTurnSchema.parse(input);
+
+    const principal = { id: z.uuid().parse(input.actorId), email: null };
+
+    const operation = this.#starting.then(async () => {
+      if (this.name !== assistantAgentName(command)) {
+        throw new WorkspaceError("forbidden", "Conversation identity changed.");
+      }
+
+      const services = this.createServices();
+
+      if (!services.prepareAdmission || !services.authorizeThread) {
+        throw new Error("Native assistant admission is not configured.");
+      }
+
+      const archived = await this.#archivedAdmission(command.turnId);
+
+      if (archived) {
+        await services.authorizeThread(principal, command.workspaceId, command.threadId);
+
+        if (
+          archived.actorId !== principal.id ||
+          archived.receipt.threadId !== command.threadId ||
+          archived.receipt.userMessage.text !== command.text
+        ) {
+          throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
+        }
+
+        return { ...archived.receipt, replayed: true };
+      }
+
+      const active = this.state.active;
+
+      if (active?.admission && active.turnId === command.turnId) {
+        await services.authorizeThread(principal, command.workspaceId, command.threadId);
+
+        if (
+          active.principalId !== principal.id ||
+          active.admission.execution.text !== command.text ||
+          active.admission.execution.thread.id !== command.threadId
+        ) {
+          throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
+        }
+
+        await this.#submitAcceptedTurn();
+
+        if (input.waitForProjection) {
+          await this.#projectAdmission();
+        }
+
+        this.ctx.waitUntil(this.reconcileAssistantAdmission());
+        const receipt =
+          this.state.active?.turnId === command.turnId
+            ? this.#admissionReceipt()
+            : ((await this.#archivedAdmission(command.turnId))?.receipt ??
+              (await services.prepareAdmission(principal, command)).existing);
+
+        if (!receipt) {
+          throw new Error("Accepted assistant receipt is unavailable.");
+        }
+
+        return { ...receipt, replayed: true };
+      }
+
+      const prepared = await services.prepareAdmission(principal, command);
+
+      if (prepared.existing) {
+        if (prepared.existing.status === "queued") {
+          this.ctx.waitUntil(this.#start(command));
+        }
+
+        return prepared.existing;
+      }
+
+      // Existing receipts remain replayable while a later turn is active.
+      if (this.state.active) {
+        throw new WorkspaceError("conflict", "Wait for the active assistant turn");
+      }
+
+      if (!input.policy) {
+        throw new WorkspaceError("service_unavailable", "Assistant inference is disabled");
+      }
+
+      const policy = assistantPolicySchema.parse(input.policy);
+
+      this.#assertEnabled(policy);
+      const registry = this.env.ASSISTANT_AGENT.get(
+        this.env.ASSISTANT_AGENT.idFromName(
+          `assistant-command-${command.workspaceId}-${command.turnId}`,
+        ),
+      );
+
+      if (!(await registry.claimCommandIdentity({ ...command, actorId: principal.id }))) {
+        throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
+      }
+
+      const now = new Date().toISOString();
+
+      const turn: AssistantTurn = {
+        id: command.turnId,
+        threadId: command.threadId,
+        status: "queued",
+        error: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const receipt = assistantSendReceiptSchema.parse({
+        ...turn,
+        userMessage: {
+          id: prepared.userMessageId,
+          threadId: command.threadId,
+          turnId: command.turnId,
+          role: "user",
+          text: command.text,
+          tools: [],
+          sources: [],
+          createdAt: now,
+        },
+        acceptanceSequence: prepared.acceptanceSequence,
+        previousMessageId: prepared.previousMessageId,
+        replayed: false,
+      });
+
+      const execution: AssistantExecution = {
+        workspaceId: command.workspaceId,
+        principal,
+        thread: prepared.thread,
+        turn,
+        text: command.text,
+        policy,
+        traceContext: input.traceContext ?? null,
+      };
+
+      this.#assertIdentity(command, execution);
+      this.setState({
+        ...this.state,
+        scope: { workspaceId: command.workspaceId, threadId: command.threadId },
+        rejected: null,
+        active: {
+          turnId: command.turnId,
+          traceContext: execution.traceContext ?? null,
+          principalId: principal.id,
+          policy,
+          begun: true,
+          requestId: null,
+          modelRequestId: null,
+          requestedSteps: [],
+          toolCalls: 0,
+          tools: [],
+          cancelled: false,
+          pending: null,
+          admission: { execution, receipt, exported: false },
+        },
+      });
+      // Arm recovery before acknowledging. SQL failure never loses this command.
+      await this.schedule(30, "reconcileAssistantAdmission");
+      await this.#submitAcceptedTurn();
+
+      if (input.waitForProjection) {
+        await this.#projectAdmission();
+      }
+
+      this.ctx.waitUntil(this.reconcileAssistantAdmission());
+      const accepted = this.#ownsActiveTurn(command.turnId)
+        ? this.#admissionReceipt()
+        : ((await this.#archivedAdmission(command.turnId))?.receipt ??
+          (await services.prepareAdmission(principal, command)).existing);
+
+      if (!accepted) {
+        throw new Error("Accepted assistant receipt is unavailable.");
+      }
+
+      return accepted;
+    });
+
+    this.#starting = operation.catch(() => undefined);
+
+    return operation;
+  }
+
+  #admissionReceipt(): AssistantSendReceipt {
+    const active = this.#active();
+
+    if (!active.admission) {
+      throw new Error("No native admission receipt.");
+    }
+
+    return {
+      ...active.admission.receipt,
+      status: active.cancelled ? "cancelled" : active.requestId ? "running" : "queued",
+    };
+  }
+
+  async pendingTurn(input: { workspaceId: string; threadId: string; actorId: string }) {
+    const services = this.createServices();
+
+    if (!services.authorizeThread) {
+      throw new Error("Native admission is not configured.");
+    }
+
+    await services.authorizeThread(
+      { id: input.actorId, email: null },
+      input.workspaceId,
+      input.threadId,
+    );
+    const active = this.state.active;
+
+    return active?.admission &&
+      this.state.scope?.workspaceId === input.workspaceId &&
+      this.state.scope.threadId === input.threadId &&
+      active.principalId === input.actorId
+      ? this.#admissionReceipt()
+      : this.state.rejected?.actorId === input.actorId
+        ? this.state.rejected.receipt
+        : null;
+  }
+
+  async admissionSnapshot(input: { workspaceId: string; threadId: string; actorId: string }) {
+    const pending = await this.pendingTurn(input);
+
+    return { pending, rejectedRevision: this.state.rejectedRevision ?? null };
+  }
+
+  async #archivedAdmission(turnId: string) {
+    const key = await this.ctx.storage.get<string>(`assistant-rejection-turn:${turnId}`);
+
+    return key ? this.ctx.storage.get<StoredRejectedAdmission>(key) : undefined;
+  }
+
+  async rejectedAdmissions(input: {
+    workspaceId: string;
+    threadId: string;
+    actorId: string;
+    cursor?: string;
+    limit?: number;
+  }) {
+    await this.createServices().authorizeThread!(
+      { id: input.actorId, email: null },
+      input.workspaceId,
+      input.threadId,
+    );
+
+    if (this.name !== assistantAgentName(input)) {
+      throw new Error("Invalid admission archive scope.");
+    }
+
+    const limit = z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .parse(input.limit ?? 20);
+
+    if (input.cursor && !input.cursor.startsWith(rejectedAdmissionPrefix)) {
+      throw new WorkspaceError("invalid_cursor", "Invalid admission archive cursor");
+    }
+
+    const records = [
+      ...(await this.ctx.storage.list<StoredRejectedAdmission>({
+        prefix: rejectedAdmissionPrefix,
+        reverse: true,
+        limit: limit + 1,
+        ...(input.cursor ? { end: input.cursor } : {}),
+      })),
+    ];
+
+    const page = records.slice(0, limit);
+
+    return {
+      items: page
+        .filter(([, entry]) => entry.actorId === input.actorId)
+        .map(([, { receipt, reason }]) => ({ receipt, reason })),
+      nextCursor: records.length > limit ? page.at(-1)![0] : null,
+    };
+  }
+
+  async #rejectAdmission(active: ActiveExecution, error: AdmissionExportRejectedError) {
+    if (!active.admission || !this.#ownsActiveTurn(active.turnId)) {
+      return;
+    }
+
+    this.#updateActive({
+      cancelled: true,
+      admission: { ...active.admission, rejection: error.reason },
+    });
+    const record: StoredRejectedAdmission = {
+      actorId: active.principalId!,
+      receipt: {
+        ...active.admission.receipt,
+        status: "failed",
+        projection: "rejected",
+        error: ASSISTANT_ADMISSION_REJECTED_MESSAGE,
+        updatedAt: new Date().toISOString(),
+      },
+      reason: error.reason,
+    };
+
+    const key = `${rejectedAdmissionPrefix}${record.receipt.createdAt}:${active.turnId}`;
+
+    await this.ctx.storage.put({
+      [key]: record,
+      [`assistant-rejection-turn:${active.turnId}`]: key,
+    });
+    await this.cancelSubmission(active.turnId, "Accepted command could not be projected.");
+
+    if (this.#ownsActiveTurn(active.turnId)) {
+      this.setState({
+        ...this.state,
+        active: null,
+        rejected: { actorId: record.actorId, receipt: record.receipt },
+        rejectedRevision: key,
+      });
+    }
+
+    this.#output?.wake();
+    this.#threadOutput?.wake();
+    reportDiagnostic({
+      operation: "assistant.admission.export",
+      outcome: "failed",
+      error,
+      scope: { workspaceId: this.state.scope!.workspaceId, turnId: active.turnId },
+      details: { stage: "permanent_rejection", reason: error.reason },
+    });
+  }
+
+  async cancelAcceptedTurn(input: {
+    workspaceId: string;
+    threadId: string;
+    turnId: string;
+    actorId: string;
+  }): Promise<AssistantTurn | null> {
+    const receipt = await this.pendingTurn(input);
+
+    const archived = await this.#archivedAdmission(input.turnId);
+
+    if (archived?.actorId === input.actorId && archived.receipt.threadId === input.threadId) {
+      return archived.receipt;
+    }
+
+    if (!receipt || receipt.id !== input.turnId) {
+      return null;
+    }
+
+    if (this.state.active?.turnId !== input.turnId) {
+      return null;
+    }
+
+    const exporting = this.#exporting && this.state.active.admission?.exported;
+
+    this.#updateActive({ cancelled: true });
+    const cancelled = this.#admissionReceipt();
+
+    // A publication already in flight can win the SQL lock. Return that winning
+    // outcome rather than acknowledging a cancellation that did not commit.
+    const winner = exporting
+      ? assistantTurnSchema.parse(
+          await this.createServices().cancelTurn(input.workspaceId, input.turnId),
+        )
+      : null;
+
+    await this.cancelSubmission(input.turnId, "Assistant turn cancelled.");
+
+    if (this.state.active?.turnId === input.turnId) {
+      this.#updateActive({
+        pending: { kind: "fail", status: "interrupted", error: interruptedMessage },
+      });
+      this.ctx.waitUntil(
+        this.retryExport({ workspaceId: input.workspaceId, turnId: input.turnId }),
+      );
+    }
+
+    this.#output?.wake();
+    this.#threadOutput?.wake();
+
+    return winner ?? cancelled;
+  }
+
+  async #submitAcceptedTurn() {
+    const active = this.#active();
+
+    if (!active.admission || active.cancelled || active.pending) {
+      return;
+    }
+
+    const input = this.#turnInput();
+
+    const rejected = await this.#archivedAdmission(input.turnId);
+
+    if (rejected) {
+      await this.#rejectAdmission(active, new AdmissionExportRejectedError(rejected.reason));
+
+      return;
+    }
+
+    const existing = await this.inspectSubmission(input.turnId);
+
+    if (existing) {
+      if (["completed", "error", "aborted", "skipped"].includes(existing.status)) {
+        await this.onSubmissionStatus(existing);
+      }
+
+      return;
+    }
+
+    if (!this.#ownsActiveTurn(input.turnId) || this.#active().cancelled || this.#active().pending) {
+      return;
+    }
+
+    if (active.requestedSteps.length) {
+      await this.#queueFailure("interrupted", interruptedMessage);
+
+      return;
+    }
+
+    await this.submitMessages(
+      [
+        {
+          id: input.turnId,
+          role: "user",
+          parts: [{ type: "text", text: active.admission.execution.text }],
+        },
+      ],
+      {
+        submissionId: input.turnId,
+        idempotencyKey: `assistant:${input.workspaceId}:${input.turnId}`,
+        metadata: { turnId: input.turnId, traceContext: active.traceContext ?? null },
+      },
+    );
+  }
+
+  async #projectAdmission(): Promise<void> {
+    if (this.#projecting) {
+      return this.#projecting;
+    }
+
+    const active = this.state.active;
+
+    if (!active?.admission || active.admission.exported) {
+      return;
+    }
+
+    const admission = active.admission;
+
+    const operation = (async () => {
+      if (admission.rejection) {
+        const error = new AdmissionExportRejectedError(admission.rejection);
+
+        await this.#rejectAdmission(active, error);
+        throw error;
+      }
+
+      const services = this.createServices();
+
+      if (!services.exportAdmission) {
+        throw new Error("Assistant write-back is not configured.");
+      }
+
+      let turn: AssistantTurn;
+
+      try {
+        turn = await services.exportAdmission(admission.execution, admission.receipt);
+      } catch (error) {
+        if (error instanceof AdmissionExportRejectedError) {
+          await this.#rejectAdmission(active, error);
+        }
+
+        throw error;
+      }
+
+      if (this.state.active?.turnId === active.turnId) {
+        this.#updateActive({
+          admission: { ...admission, exported: true },
+          ...(turn.status === "cancelled" ? { cancelled: true } : {}),
+        });
+      }
+    })();
+
+    this.#projecting = operation;
+
+    try {
+      await operation;
+    } finally {
+      if (this.#projecting === operation) {
+        this.#projecting = null;
+      }
+    }
+  }
+
+  async reconcileAssistantAdmission(): Promise<void> {
+    if (!this.state.active?.admission) {
+      return;
+    }
+
+    const input = this.#turnInput();
+
+    try {
+      await this.#submitAcceptedTurn();
+      await this.#projectAdmission();
+
+      if (this.state.active?.turnId === input.turnId && this.state.active.pending) {
+        await this.retryExport(input);
+      }
+    } catch (error) {
+      if (error instanceof AdmissionExportRejectedError) {
+        return;
+      }
+
+      reportDiagnostic({
+        operation: "assistant.admission.export",
+        outcome: "deferred",
+        error,
+        scope: input,
+        details: { stage: "write_back" },
+      });
+      await this.schedule(30, "reconcileAssistantAdmission");
+    }
   }
 
   /** The host may wrap the AI binding to observe authoritative raw usage. The
@@ -415,6 +1090,12 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   }
 
   async #start(input: AssistantTurnInput): Promise<ThinkSubmissionInspection | null> {
+    if (this.state.active?.turnId === input.turnId && this.state.active.admission) {
+      await this.reconcileAssistantAdmission();
+
+      return this.inspectSubmission(input.turnId);
+    }
+
     const services = this.createServices();
 
     const execution = await services.execution(input.workspaceId, input.turnId);
@@ -908,6 +1589,24 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       requestedSteps: [...active.requestedSteps, step],
       modelRequestId: requestId,
     });
+
+    if (active.admission) {
+      await this.admitNativeModelRequest({
+        ...input,
+        requestId,
+        policy: active.policy,
+        inputTokenBound: bytes + 2048,
+      });
+      await this.createServices().authorizeThread!(
+        active.admission.execution.principal,
+        input.workspaceId,
+        active.admission.execution.thread.id,
+      );
+      this.#checkLocalActive(turnId);
+
+      return;
+    }
+
     await this.createServices().admitModelRequest({
       ...input,
       requestId,
@@ -945,6 +1644,13 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
   async #runTool(name: AssistantToolName, input: unknown, toolCallId: string, turnId: string) {
     const execution = await this.#checkActive(turnId);
+
+    // Domain mutations reference the SQL turn. Only these dependents wait for
+    // its projection; first model dispatch and provisional text do not.
+    if (this.#active().admission) {
+      await this.#projectAdmission();
+      this.#checkLocalActive(turnId);
+    }
 
     if (this.activeTurn?.requestId !== this.#active().requestId) {
       throw new Error("Tool invocation does not belong to the admitted turn.");
@@ -1124,6 +1830,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return;
     }
 
+    if (active.admission?.rejection) {
+      return;
+    }
+
     if (active.pending) {
       await this.retryExport(this.#turnInput());
 
@@ -1197,7 +1907,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     };
 
     this.#updateActive({ pending: { kind: "complete", completion } });
-    await this.retryExport(this.#turnInput());
+    await this.#exportPending();
   }
 
   protected override async onSubmissionStatus(
@@ -1211,6 +1921,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return;
     }
 
+    if (active.admission?.rejection) {
+      return;
+    }
+
     if (submission.status === "running" && submission.requestId) {
       this.#updateActive({ requestId: submission.requestId });
     }
@@ -1221,7 +1935,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         active.requestedSteps.length ? interruptedMessage : "The assistant turn could not start.",
       );
     } else if (active.pending) {
-      await this.retryExport(this.#turnInput());
+      await this.#exportPending();
     } else if (submission.status === "completed" && submission.messageId) {
       // Recover the exact persisted final message if a process ended between
       // native session persistence and the application response hook.
@@ -1240,6 +1954,16 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
   async cancelTurn(input: AssistantTurnInput): Promise<void> {
     const params = turnInputSchema.parse(input);
+
+    if (this.state.active?.turnId === params.turnId && this.state.active.admission) {
+      await this.cancelAcceptedTurn({
+        ...params,
+        threadId: this.state.scope!.threadId,
+        actorId: this.state.active.principalId!,
+      });
+
+      return;
+    }
 
     const execution = await this.createServices().execution(params.workspaceId, params.turnId);
 
@@ -1318,6 +2042,14 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     try {
       const services = this.createServices();
 
+      if (active.admission) {
+        await this.#projectAdmission();
+
+        if (this.state.active?.cancelled) {
+          await services.cancelTurn(params.workspaceId, params.turnId);
+        }
+      }
+
       if (pending.kind === "complete") {
         if (await services.isCancelled(params.workspaceId, params.turnId)) {
           // The application's cancellation is already durable and wins over a
@@ -1345,6 +2077,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
       return true;
     } catch (error) {
+      if (error instanceof AdmissionExportRejectedError) {
+        return false;
+      }
+
       if (
         pending.kind === "complete" &&
         definitivePublicationRejection(error) &&
@@ -1379,7 +2115,21 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     }
   }
 
-  protected override async onChatRecovery(): Promise<ChatRecoveryOptions> {
+  protected override async onChatRecovery(
+    context?: ChatRecoveryContext,
+  ): Promise<ChatRecoveryOptions> {
+    const active = this.state.active;
+
+    if (
+      context &&
+      active &&
+      context.requestId !== active.requestId &&
+      context.recoveryRootRequestId !== active.requestId &&
+      context.recoveryRootRequestId !== active.turnId
+    ) {
+      return { continue: false, persist: false };
+    }
+
     if (this.state.active) {
       if (!this.state.active.pending) {
         this.#updateActive({
@@ -1404,7 +2154,20 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       this.#updateActive({ pending: { kind: "fail", status, error } });
     }
 
-    await this.retryExport(this.#turnInput());
+    await this.#exportPending();
+  }
+
+  async #exportPending(): Promise<void> {
+    const input = this.#turnInput();
+
+    if (this.#active().admission) {
+      await this.schedule(30, "reconcileAssistantExport");
+      this.ctx.waitUntil(this.retryExport(input));
+
+      return;
+    }
+
+    await this.retryExport(input);
   }
 
   #checkLocalActive(expectedTurnId?: string): ActiveExecution {
@@ -1425,6 +2188,13 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
   async #checkActive(expectedTurnId?: string): Promise<AssistantExecution> {
     const active = this.#checkLocalActive(expectedTurnId);
+
+    if (active.admission) {
+      return {
+        ...active.admission.execution,
+        turn: { ...active.admission.execution.turn, status: "running" },
+      };
+    }
 
     const input = this.#turnInput();
 

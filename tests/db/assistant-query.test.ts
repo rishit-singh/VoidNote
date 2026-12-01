@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { it } from "node:test";
 
-import type { InfiniteData } from "@tanstack/react-query";
+import { InfiniteQueryObserver, type InfiniteData } from "@tanstack/react-query";
 
 import type {
   AssistantHistory,
@@ -13,6 +13,7 @@ import type {
   AssistantThread,
   AssistantTurn,
 } from "../../src/contracts/assistant";
+import { ASSISTANT_ADMISSION_REJECTED_MESSAGE } from "../../src/contracts/assistant/admission";
 import type { ResearchBatch } from "../../src/contracts/research";
 import { researchRunDetailSchema } from "../../src/contracts/research/runs";
 import { ApiError } from "../../src/lib/api-error";
@@ -422,6 +423,114 @@ void it("a historical replay merges once in its loaded page without regressing n
   }
 });
 
+for (const cached of [false, true]) {
+  void it(`an immediately archived receipt never enters canonical messages (${cached ? "existing" : "new"} history)`, async () => {
+    const f = fixture();
+    try {
+      const command = await f.prepare("Accepted but not exportable");
+      const receipt = f.receipt(command, {
+        status: "failed",
+        projection: "rejected",
+        error: ASSISTANT_ADMISSION_REJECTED_MESSAGE,
+      });
+      const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+      if (cached) {
+        f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+          pages: [
+            {
+              thread: f.thread,
+              messages: [],
+              activeTurn: null,
+              latestTurn: null,
+              nextCursor: null,
+            },
+          ],
+          pageParams: [null],
+        });
+      }
+      f.recovery.setDraft("Keep the next draft");
+      const result = await requestAssistantTurn(command, {
+        open: () => Promise.resolve(f.thread),
+        send: () => Promise.resolve(receipt),
+        notify: () => {},
+      });
+      const page = f.runtime.queryClient.getQueryData(history.queryKey)?.pages[0];
+      assert.equal(result.status, "failed");
+      assert.deepEqual(page?.messages, []);
+      assert.equal(page?.activeTurn, null);
+      assert.equal(page?.latestTurn?.id, command.turnId);
+      assert.equal(page?.latestTurn?.status, "failed");
+      assert.equal(page?.latestRejectedAdmissionId, command.turnId);
+      assert.equal(f.recovery.read().pending, null);
+      assert.equal(f.recovery.read().draft.text, "Keep the next draft");
+    } finally {
+      f.restore();
+    }
+  });
+}
+
+void it("an archived replay preserves cached users until authoritative history resolves SQL commitment", async () => {
+  const f = fixture();
+  try {
+    const command = await f.prepare("Earlier accepted request");
+    const receipt = f.receipt(command, {
+      replayed: true,
+      status: "failed",
+      projection: "rejected",
+      error: ASSISTANT_ADMISSION_REJECTED_MESSAGE,
+    });
+    const newer = f.receipt({ turnId: randomUUID(), text: "Newer SQL user" });
+    const older = f.receipt({ turnId: randomUUID(), text: "Previous SQL user" });
+    const active = f.turn(newer.id, "running");
+    const completedNewer = f.turn(newer.id, "succeeded");
+    const history = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(history.queryKey, {
+      pages: [
+        {
+          thread: f.thread,
+          messages: [receipt.userMessage, newer.userMessage],
+          activeTurn: active,
+          latestTurn: active,
+          nextCursor: "older",
+        },
+        {
+          thread: f.thread,
+          messages: [older.userMessage, receipt.userMessage],
+          activeTurn: f.turn(command.turnId),
+          latestTurn: f.turn(command.turnId),
+          nextCursor: null,
+        },
+        {
+          thread: f.thread,
+          messages: [receipt.userMessage],
+          activeTurn: f.turn(command.turnId),
+          latestTurn: completedNewer,
+          nextCursor: null,
+        },
+      ],
+      pageParams: [null, "older", "oldest"],
+    });
+    await requestAssistantTurn(command, {
+      send: () => Promise.resolve(receipt),
+      notify: () => {},
+    });
+    const pages = f.runtime.queryClient.getQueryData(history.queryKey)!.pages;
+    assert.deepEqual(pages[0]?.messages, [receipt.userMessage, newer.userMessage]);
+    assert.deepEqual(pages[0]?.activeTurn, active);
+    assert.deepEqual(pages[0]?.latestTurn, active);
+    assert.deepEqual(pages[1]?.messages, [older.userMessage, receipt.userMessage]);
+    assert.equal(pages[1]?.activeTurn, null);
+    assert.equal(pages[1]?.latestTurn?.status, "failed");
+    assert.deepEqual(pages[2]?.messages, [receipt.userMessage]);
+    assert.equal(pages[2]?.activeTurn, null);
+    assert.deepEqual(pages[2]?.latestTurn, completedNewer);
+    assert.equal(f.runtime.queryClient.getQueryState(history.queryKey)?.isInvalidated, true);
+    assert.equal(f.recovery.read().pending, null);
+  } finally {
+    f.restore();
+  }
+});
+
 void it("a replay placement gap acknowledges despite failed background reads and preserves newer history", async () => {
   const f = fixture();
   try {
@@ -630,7 +739,11 @@ void it("lost stop responses retain the exact cancellation across reload without
       },
       notify: () => {},
     });
-    assert.deepEqual(sent, { workspaceId: f.scope.workspaceId, turnId: cancellation.turnId });
+    assert.deepEqual(sent, {
+      workspaceId: f.scope.workspaceId,
+      turnId: cancellation.turnId,
+      threadId: cancellation.threadId,
+    });
     assert.equal(f.recovery.read().cancellation, null);
     assert.equal(f.recovery.read().draft.text, "Next question");
   } finally {
@@ -1117,15 +1230,19 @@ for (const status of ["failed", "interrupted"] as const) {
         updatedAt: "2026-11-30T12:01:00.000Z",
       };
       const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+      const user = f.receipt({
+        turnId: turn.id,
+        text: "A valid SQL-backed failed question",
+      }).userMessage;
       const page = {
         thread: f.thread,
-        messages: [],
+        messages: [user],
         activeTurn: turn,
         latestTurn: turn,
         nextCursor: null,
       };
-      f.runtime.queryClient.setQueryData(options.queryKey, {
-        pages: [page, { thread: f.thread, messages: [], activeTurn: turn, nextCursor: null }],
+      f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(options.queryKey, {
+        pages: [page, { thread: f.thread, messages: [user], activeTurn: turn, nextCursor: null }],
         pageParams: [null, "older"],
       });
       const requests: string[] = [];
@@ -1161,7 +1278,7 @@ for (const status of ["failed", "interrupted"] as const) {
       for (const cached of f.runtime.queryClient.getQueryData(options.queryKey)!.pages) {
         assert.equal(cached.activeTurn, null);
         assert.deepEqual(cached.latestTurn, savedTurn);
-        assert.deepEqual(cached.messages, []);
+        assert.deepEqual(cached.messages, [user]);
       }
     } finally {
       globalThis.fetch = nativeFetch;
@@ -1169,6 +1286,229 @@ for (const status of ["failed", "interrupted"] as const) {
     }
   });
 }
+
+void it("terminal archive refresh removes only the rejected user, preserves SQL siblings, and stops its polling", async () => {
+  const f = fixture();
+  const nativeFetch = globalThis.fetch;
+  try {
+    const receipt = f.receipt({ turnId: randomUUID(), text: "Accepted pending export" });
+    const active = f.turn(receipt.id, "running");
+    const previous = f.receipt({ turnId: randomUUID(), text: "Earlier SQL message" }).userMessage;
+    const next = f.receipt({ turnId: randomUUID(), text: "Later SQL message" }).userMessage;
+    const failed = {
+      ...active,
+      status: "failed" as const,
+      error: ASSISTANT_ADMISSION_REJECTED_MESSAGE,
+    };
+    const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const alternate = f.runtime.trpc.assistant.history.infiniteQueryKey({
+      workspaceId: f.scope.workspaceId,
+      threadId: f.thread.id,
+      limit: 10,
+    });
+    const newerActive = f.turn(next.turnId, "running");
+    const page: AssistantHistory = {
+      thread: f.thread,
+      messages: [previous, receipt.userMessage, next],
+      activeTurn: active,
+      latestTurn: active,
+      nextCursor: "older",
+    };
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(options.queryKey, {
+      pages: [page, { ...page, messages: [previous, receipt.userMessage], nextCursor: null }],
+      pageParams: [null, "older"],
+    });
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(alternate, {
+      pages: [{ ...page, activeTurn: newerActive, latestTurn: newerActive }],
+      pageParams: [null],
+    });
+    globalThis.fetch = (url) => {
+      const path = url instanceof Request ? url.url : String(url);
+      return Promise.resolve(
+        Response.json({
+          result: {
+            data: path.includes("assistant.outputMessage")
+              ? null
+              : {
+                  ...page,
+                  messages: [previous, next],
+                  activeTurn: null,
+                  latestTurn: failed,
+                  latestRejectedAdmissionId: receipt.id,
+                  rejectedAdmissionsRevision: "archive-rejected-1",
+                },
+          },
+        }),
+      );
+    };
+    await refreshAssistantOutput(
+      {
+        workspaceId: f.scope.workspaceId,
+        threadId: f.thread.id,
+        noteId: f.scope.noteId,
+        turnId: receipt.id,
+        status: "failed",
+      },
+      f.runtime,
+    );
+    const pages = f.runtime.queryClient.getQueryData(options.queryKey)!.pages;
+    assert.deepEqual(pages[0]?.messages, [previous, next]);
+    assert.deepEqual(pages[1]?.messages, [previous]);
+    assert.ok(pages.every((item) => item.activeTurn === null));
+    assert.ok(pages.every((item) => item.latestTurn?.status === "failed"));
+    assert.equal(pages[0]?.rejectedAdmissionsRevision, "archive-rejected-1");
+    assert.equal(pages[0]?.latestRejectedAdmissionId, receipt.id);
+    const observer = new InfiniteQueryObserver(f.runtime.queryClient, options);
+    assert.equal(typeof options.refetchInterval, "function");
+    if (typeof options.refetchInterval === "function") {
+      assert.equal(options.refetchInterval(observer.getCurrentQuery()), false);
+    }
+    observer.destroy();
+    const newerPage =
+      f.runtime.queryClient.getQueryData<InfiniteData<AssistantHistory>>(alternate)!.pages[0];
+    assert.deepEqual(newerPage?.messages, [previous, next]);
+    assert.deepEqual(newerPage?.activeTurn, newerActive);
+    assert.deepEqual(newerPage?.latestTurn, newerActive);
+  } finally {
+    globalThis.fetch = nativeFetch;
+    f.restore();
+  }
+});
+
+void it("SQL commitment wins over a stale archive marker after a lost admission acknowledgement", async () => {
+  const f = fixture();
+  const nativeFetch = globalThis.fetch;
+  try {
+    const receipt = f.receipt({
+      turnId: randomUUID(),
+      text: "SQL committed before access was lost",
+    });
+    const active = f.turn(receipt.id, "running");
+    const sibling = f.receipt({
+      turnId: randomUUID(),
+      text: "Independent SQL message",
+    }).userMessage;
+    const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const page: AssistantHistory = {
+      thread: f.thread,
+      messages: [receipt.userMessage, sibling],
+      activeTurn: active,
+      latestTurn: active,
+      nextCursor: null,
+    };
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(options.queryKey, {
+      pages: [page],
+      pageParams: [null],
+    });
+    globalThis.fetch = (url) => {
+      const path = url instanceof Request ? url.url : String(url);
+      return Promise.resolve(
+        Response.json({
+          result: {
+            data: path.includes("assistant.outputMessage")
+              ? null
+              : {
+                  ...page,
+                  activeTurn: null,
+                  latestTurn: {
+                    ...active,
+                    status: "failed",
+                    error: ASSISTANT_ADMISSION_REJECTED_MESSAGE,
+                  },
+                  latestRejectedAdmissionId: receipt.id,
+                  rejectedAdmissionsRevision: "lost-ack-archive",
+                },
+          },
+        }),
+      );
+    };
+    await refreshAssistantOutput(
+      {
+        workspaceId: f.scope.workspaceId,
+        threadId: f.thread.id,
+        noteId: f.scope.noteId,
+        turnId: receipt.id,
+        status: "failed",
+      },
+      f.runtime,
+    );
+    const current = f.runtime.queryClient.getQueryData(options.queryKey)!.pages[0];
+    assert.deepEqual(current?.messages, [receipt.userMessage, sibling]);
+    assert.equal(current?.activeTurn, null);
+    assert.equal(current?.latestTurn?.status, "failed");
+  } finally {
+    globalThis.fetch = nativeFetch;
+    f.restore();
+  }
+});
+
+void it("a committed user on an older SQL page survives failure refresh when exact existence suppresses the rejection marker", async () => {
+  const f = fixture();
+  const nativeFetch = globalThis.fetch;
+  try {
+    const receipt = f.receipt({
+      turnId: randomUUID(),
+      text: "Committed user beyond the first page",
+    });
+    const active = f.turn(receipt.id, "running");
+    const newer = f.receipt({ turnId: randomUUID(), text: "Newer SQL message" }).userMessage;
+    const options = assistantHistoryQueryOptions(f.scope.workspaceId, f.thread.id);
+    const firstPage: AssistantHistory = {
+      thread: f.thread,
+      messages: [newer],
+      activeTurn: active,
+      latestTurn: active,
+      nextCursor: "older-sql-messages",
+    };
+    f.runtime.queryClient.setQueryData<InfiniteData<AssistantHistory>>(options.queryKey, {
+      pages: [firstPage, { ...firstPage, messages: [receipt.userMessage], nextCursor: null }],
+      pageParams: [null, "older-sql-messages"],
+    });
+    globalThis.fetch = (url) => {
+      const path = url instanceof Request ? url.url : String(url);
+      return Promise.resolve(
+        Response.json({
+          result: {
+            data: path.includes("assistant.outputMessage")
+              ? null
+              : {
+                  ...firstPage,
+                  activeTurn: null,
+                  latestTurn: {
+                    ...active,
+                    status: "failed",
+                    error: ASSISTANT_ADMISSION_REJECTED_MESSAGE,
+                  },
+                  rejectedAdmissionsRevision: "older-sql-commit",
+                  // The full SQL existence check found the user beyond this page.
+                  // Absence from these first-page messages is not a rejection marker.
+                },
+          },
+        }),
+      );
+    };
+    await refreshAssistantOutput(
+      {
+        workspaceId: f.scope.workspaceId,
+        threadId: f.thread.id,
+        noteId: f.scope.noteId,
+        turnId: receipt.id,
+        status: "failed",
+      },
+      f.runtime,
+    );
+    const current = f.runtime.queryClient.getQueryData(options.queryKey)!;
+    assert.deepEqual(current.pages[0]?.messages, [newer]);
+    assert.deepEqual(current.pages[1]?.messages, [receipt.userMessage]);
+    assert.equal(current.pages[0]?.nextCursor, "older-sql-messages");
+    assert.deepEqual(current.pageParams, [null, "older-sql-messages"]);
+    assert.ok(current.pages.every((page) => page.activeTurn === null));
+    assert.equal(current.pages[0]?.latestRejectedAdmissionId, undefined);
+  } finally {
+    globalThis.fetch = nativeFetch;
+    f.restore();
+  }
+});
 
 void it("terminal merge cancels reads begun before and during output lookup so stale active turns cannot return", async () => {
   const f = fixture();

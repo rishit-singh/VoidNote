@@ -417,6 +417,21 @@ export class WorkspaceFixture {
       await route.fulfill({ json: { result: { data: null } } });
       return;
     }
+    if (method === "GET" && path === "/api/assistant.rejectedAdmissions") {
+      const input = assistantScopeSchema
+        .extend({
+          threadId: z.uuid(),
+          limit: z.literal(20),
+          cursor: z.string().optional(),
+          revision: z.string().optional(),
+          direction: z.enum(["forward", "backward"]).optional(),
+        })
+        .strict()
+        .parse(JSON.parse(url.searchParams.get("input") ?? "null"));
+      if (input.workspaceId !== this.session?.workspace.id) return block();
+      await route.fulfill({ json: { result: { data: { items: [], nextCursor: null } } } });
+      return;
+    }
     if (method === "POST" && path === "/api/assistant.outputLease") {
       const input = assistantOutputScopeSchema.parse(request.postDataJSON());
       if (input.workspaceId !== this.session?.workspace.id) return block();

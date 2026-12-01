@@ -19,11 +19,17 @@ export const SUMMARY_PROMPT_VERSIONS = [
   "summary-v11",
   "summary-v12",
   "summary-v13",
+  "summary-v14",
 ] as const;
-export const SUMMARY_PROMPT_VERSION = "summary-v13";
+export const SUMMARY_PROMPT_VERSION = "summary-v14";
 
 export function summaryUsesExcerptIds(version: string) {
-  return version === "summary-v11" || version === "summary-v12" || version === "summary-v13";
+  return (
+    version === "summary-v11" ||
+    version === "summary-v12" ||
+    version === "summary-v13" ||
+    version === "summary-v14"
+  );
 }
 
 export function summaryUsesMentionProfiles(version: string) {

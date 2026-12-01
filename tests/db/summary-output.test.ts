@@ -12,6 +12,7 @@ import {
 } from "../../src/ai/summary/output";
 import { summaryQualityFixtures } from "./fixtures/summary-quality";
 import { projectSummaryEvidence } from "../../src/ai/summary/projection";
+import { groupSummaryResearchTargets } from "../../src/db/research/summary-admission";
 
 function interpretSummaryOutput(
   version: string,
@@ -112,6 +113,250 @@ function researchSubjectFixture() {
   };
   return { context, input, george: george!, lex: lex!, lines };
 }
+
+function optionalActionFixture(knownProfiles = false) {
+  const context = structuredClone(summaryQualityFixtures[0]!.context);
+  const profile = context.people[0]!;
+  profile.displayName = "Ada";
+  if (!knownProfiles) context.people = [];
+  const original = context.passages[0]!;
+  const lines = [
+    "The team discussed delivery of the report and the checklist.",
+    "I will send the report after review.",
+    "Ada will own the report delivery.",
+    "The report is due Tuesday.",
+    "I will review the checklist.",
+    "Ada founded Example in 2015.",
+  ];
+  context.passages = lines.map((text, sequence) => ({
+    ...original,
+    evidenceId: crypto.randomUUID(),
+    segmentId: crypto.randomUUID(),
+    sourceUtteranceId: crypto.randomUUID(),
+    sequence,
+    assignment: { kind: "unknown" },
+    text,
+  }));
+  context.coverage.passageCount = lines.length;
+  const action = {
+    claimId: "report",
+    disposition: "commitment",
+    commitmentEvidence: [2],
+    ownerPersonId: knownProfiles ? "p1" : "p99",
+    ownerEvidence: [3],
+    dueDate: "Tuesday",
+    dueDateEvidence: [4],
+  };
+  const input = {
+    claims: [
+      { id: "core", text: "Delivery discussed.", support: [1] },
+      { id: "report", text: "Report delivery promised after review.", support: [2] },
+      { id: "checklist", text: "Checklist review promised.", support: [5] },
+    ],
+    quickSummary: ["core"],
+    detailedSummary: [],
+    decisions: [],
+    actionCandidates: [action],
+    keywords: [],
+    keyMoments: [],
+    uncertainties: ["Review timing remains unresolved."],
+    researchTargets: {
+      version: "summary-research-v2",
+      coverage: "complete",
+      gaps: [],
+      people: [{ key: "ada", name: "Ada", personId: action.ownerPersonId, support: [6] }],
+      claims: [
+        {
+          key: "founded",
+          statement: "Ada founded Example in 2015.",
+          support: [6],
+          subjects: [{ person: "ada" }, { entity: "Example" }],
+        },
+      ],
+    },
+  };
+  return { context, input, profile, action };
+}
+
+void test("v14 retains independent action evidence with an unresolved owner and blocks personal research links", (t) => {
+  const diagnostics = t.mock.method(console, "info", () => {});
+  const { context, input } = optionalActionFixture();
+  const original = structuredClone(input);
+  const publication = interpretSummaryPublication("summary-v14", input, context, 128_000);
+  const { analysis, researchTargets } = publication;
+  assert.deepEqual(summaryAnalysisSchema.parse(analysis), analysis);
+  assert.equal(analysis.nextSteps.length, 1);
+  assert.equal(analysis.nextSteps[0]!.ownerPersonId, null);
+  assert.equal(analysis.nextSteps[0]!.dueDate, "Tuesday");
+  assert.deepEqual(
+    analysis.nextSteps[0]!.action.citations,
+    [1, 3].map((index) => ({
+      evidenceId: context.passages[index]!.evidenceId,
+      quote: context.passages[index]!.text,
+    })),
+  );
+  assert.equal(analysis.uncertainties.length, 2);
+  assert.equal(
+    analysis.uncertainties[0],
+    "Some proposed action owners could not be linked to known profiles.",
+  );
+  assert.equal(researchTargets!.people[0]!.personId, null);
+  assert.deepEqual(researchTargets!.claims[0]!.personKeys, ["ada"]);
+  assert.ok(researchTargets!.claims[0]!.needsClarification);
+  const grouped = groupSummaryResearchTargets(researchTargets!);
+  assert.equal(grouped.groups.size, 0);
+  assert.deepEqual([...grouped.unresolved], ["founded"]);
+  assert.deepEqual(analysis.memoryCandidates, []);
+  assert.deepEqual(input, original);
+  assert.equal(diagnostics.mock.callCount(), 1);
+  const diagnostic: unknown = diagnostics.mock.calls[0]!.arguments[1];
+  assert.deepEqual(diagnostic, {
+    diagnostic: true,
+    operation: "summary.actions",
+    outcome: "skipped",
+    scope: { workspaceId: context.workspaceId, noteId: context.source.noteId },
+    stage: "publication",
+    reason: "unknown-owner-profile",
+  });
+});
+
+void test("v14 keeps a known anchored owner and the resolved research subject without diagnostics", (t) => {
+  const diagnostics = t.mock.method(console, "info", () => {});
+  const { context, input, profile } = optionalActionFixture(true);
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    "summary-v14",
+    input,
+    context,
+    128_000,
+  );
+  assert.equal(analysis.nextSteps[0]!.ownerPersonId, profile.personId);
+  assert.equal(analysis.nextSteps[0]!.action.citations.length, 3);
+  assert.equal(researchTargets!.people[0]!.personId, profile.personId);
+  assert.equal(researchTargets!.claims[0]!.needsClarification, undefined);
+  const grouped = groupSummaryResearchTargets(researchTargets!);
+  assert.deepEqual([...grouped.groups.keys()], [`person:${profile.personId}`]);
+  assert.equal(grouped.unresolved.size, 0);
+  assert.deepEqual(analysis.uncertainties, input.uncertainties);
+  assert.equal(diagnostics.mock.callCount(), 0);
+});
+
+void test("v14 omits only a locally invalid action, including unknown-owner witnesses, and preserves core/research", (t) => {
+  const diagnostics = t.mock.method(console, "info", () => {});
+  for (const change of [
+    { commitmentEvidence: [] },
+    { commitmentEvidence: [999] },
+    { ownerEvidence: [999] },
+    { dueDateEvidence: [999] },
+    { dueDateEvidence: [] },
+    { claimId: "missing" },
+    // An existing profile without an identity anchor cannot acquire the action.
+    { ownerPersonId: "p1", ownerEvidence: [1] },
+  ]) {
+    const { context, input, action, profile } = optionalActionFixture(true);
+    input.actionCandidates = [
+      { ...action, ownerPersonId: "p99", ...change },
+      {
+        ...action,
+        claimId: "checklist",
+        commitmentEvidence: [5],
+      },
+    ];
+    const before = diagnostics.mock.callCount();
+    const { analysis, researchTargets } = interpretSummaryPublication(
+      "summary-v14",
+      input,
+      context,
+      128_000,
+    );
+    assert.deepEqual(
+      analysis.nextSteps.map((step) => step.action.text),
+      ["Checklist review promised."],
+    );
+    assert.equal(analysis.nextSteps[0]!.ownerPersonId, profile.personId);
+    assert.equal(analysis.quickSummary[0]!.text, "Delivery discussed.");
+    assert.equal(researchTargets!.people[0]!.personId, profile.personId);
+    assert.equal(researchTargets!.claims[0]!.needsClarification, undefined);
+    assert.ok(analysis.uncertainties.some((reason) => reason.includes("were omitted")));
+    assert.equal(diagnostics.mock.callCount() - before, 1);
+  }
+});
+
+void test("v14 isolates the captured failure pattern: duplicate optional claim refs plus an unknown owner", (t) => {
+  t.mock.method(console, "info", () => {});
+  const { context, input, action } = optionalActionFixture();
+  input.actionCandidates = [action, { ...action, commitmentEvidence: [5] }];
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    "summary-v14",
+    input,
+    context,
+    128_000,
+  );
+  assert.equal(analysis.nextSteps.length, 0);
+  assert.equal(analysis.quickSummary.length, 1);
+  assert.equal(researchTargets!.claims.length, 1);
+  assert.ok(researchTargets!.claims[0]!.needsClarification);
+  assert.ok(analysis.uncertainties.some((reason) => reason.includes("were omitted")));
+});
+
+void test("v14 classifies the final action citation bound locally rather than failing public projection", (t) => {
+  t.mock.method(console, "info", () => {});
+  const { context, input, action } = optionalActionFixture(true);
+  const original = context.passages[0]!;
+  context.passages = Array.from({ length: 25 }, (_, sequence) => ({
+    ...original,
+    evidenceId: crypto.randomUUID(),
+    segmentId: crypto.randomUUID(),
+    sourceUtteranceId: crypto.randomUUID(),
+    sequence,
+    text: `Ada will send report ${sequence} Tuesday.`,
+  }));
+  context.coverage.passageCount = context.passages.length;
+  input.claims[1]!.support = Array.from({ length: 10 }, (_, index) => index + 1);
+  input.actionCandidates = [
+    {
+      ...action,
+      commitmentEvidence: Array.from({ length: 10 }, (_, index) => index + 11),
+      ownerEvidence: [21],
+      dueDateEvidence: [22],
+    },
+  ];
+  const { analysis, researchTargets } = interpretSummaryPublication(
+    "summary-v14",
+    input,
+    context,
+    128_000,
+  );
+  assert.equal(analysis.nextSteps.length, 0);
+  assert.equal(analysis.quickSummary.length, 1);
+  assert.equal(researchTargets!.claims.length, 1);
+  assert.ok(analysis.uncertainties.some((reason) => reason.includes("were omitted")));
+  assert.throws(
+    () => interpretSummaryPublication("summary-v13", input, context, 128_000),
+    SummaryOutputValidationError,
+  );
+});
+
+void test("v14 keeps core citation, claim-reference, compression and shape rejection strict; old pins stay strict", (t) => {
+  t.mock.method(console, "info", () => {});
+  const { context, input } = optionalActionFixture();
+  for (const version of ["summary-v11", "summary-v12", "summary-v13"]) {
+    assert.throws(
+      () => interpretSummaryPublication(version, input, context, 128_000),
+      SummaryOutputValidationError,
+    );
+  }
+  for (const change of [
+    { claims: [{ ...input.claims[0]!, support: [999] }] },
+    { quickSummary: ["missing"] },
+    { claims: [{ ...input.claims[0]!, text: "Repeated ".repeat(100) }, ...input.claims.slice(1)] },
+    { actionCandidates: [{ ...input.actionCandidates[0]!, ownerPersonId: "s1" }] },
+  ]) {
+    assert.throws(
+      () => interpretSummaryPublication("summary-v14", { ...input, ...change }, context, 128_000),
+      SummaryOutputValidationError,
+    );
+  }
+});
 
 void test("v12 preserves cited propositions, separates attribution, and withholds unresolved personal subjects", () => {
   const { context, input, george, lex, lines } = researchSubjectFixture();

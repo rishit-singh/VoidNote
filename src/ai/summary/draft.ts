@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import type { Citation, SummaryAnalysis } from "../../contracts/analysis";
-import { citationSchema } from "../../contracts/analysis";
+import { citationSchema, summaryAnalysisSchema } from "../../contracts/analysis";
 import {
   type SummaryResearchTargets,
   summaryResearchTargetsV1Schema,
@@ -268,6 +268,7 @@ export function projectParsedSummaryDraft(
   draft: z.infer<typeof summaryDraftSchema>,
   snapshot: SummaryContext,
   ownerNameAnchor: "quote-only" | "pinned-mention" = "quote-only",
+  onInvalidAction?: () => void,
 ): SummaryAnalysis {
   const context = validateSummaryContext(snapshot);
   const passages = new Map(context.passages.map((passage) => [passage.evidenceId, passage]));
@@ -344,10 +345,13 @@ export function projectParsedSummaryDraft(
   selection(draft.quickSummary, "quickSummary");
   selection(draft.detailedSummary, "detailedSummary");
   selection(draft.decisions, "decisions");
-  selection(
-    draft.actionCandidates.map((candidate) => candidate.claimId),
-    "actionCandidates",
-  );
+  if (!onInvalidAction) {
+    selection(
+      draft.actionCandidates.map((candidate) => candidate.claimId),
+      "actionCandidates",
+    );
+  }
+
   selection(
     draft.keyMoments.map((moment) => moment.claimId),
     "keyMoments",
@@ -360,7 +364,18 @@ export function projectParsedSummaryDraft(
     );
   }
 
-  for (const candidate of draft.actionCandidates) {
+  function validateAction(candidate: (typeof draft.actionCandidates)[number]) {
+    if (
+      onInvalidAction &&
+      (!claims.has(candidate.claimId) ||
+        draft.actionCandidates.filter((other) => other.claimId === candidate.claimId).length > 1)
+    ) {
+      throw new SummaryDraftValidationError(
+        "action",
+        "Summary draft action has a missing or repeated claim reference.",
+      );
+    }
+
     citations(candidate.commitmentEvidence, "action");
     citations(candidate.ownerEvidence, "action");
     citations(candidate.dueDateEvidence, "action");
@@ -442,7 +457,40 @@ export function projectParsedSummaryDraft(
         "Summary draft due date requires a nonblank date and due date evidence.",
       );
     }
+
+    if (
+      onInvalidAction &&
+      publishable &&
+      !summaryAnalysisSchema.shape.nextSteps.element.safeParse(projectAction(candidate)).success
+    ) {
+      throw new SummaryDraftValidationError(
+        "action",
+        "Summary draft action exceeds the published action contract.",
+      );
+    }
   }
+
+  const actionCandidates = draft.actionCandidates.filter((candidate) => {
+    try {
+      validateAction(candidate);
+
+      return true;
+    } catch (error) {
+      // Only a classified, candidate-local validation failure is optional.
+      // Snapshot/core validation and unexpected failures still abort publication.
+      if (
+        !onInvalidAction ||
+        !(error instanceof SummaryDraftValidationError) ||
+        error.reason !== "action"
+      ) {
+        throw error;
+      }
+
+      onInvalidAction();
+
+      return false;
+    }
+  });
 
   const { sourceWords, maxSummaryWords } = summaryWordBudget(context);
   const summaryWords = [...draft.quickSummary, ...draft.detailedSummary].reduce(
@@ -466,24 +514,28 @@ export function projectParsedSummaryDraft(
     };
   }
 
+  function projectAction(candidate: (typeof draft.actionCandidates)[number]) {
+    return {
+      action: statement(candidate.claimId, [
+        ...candidate.commitmentEvidence,
+        ...candidate.ownerEvidence,
+        ...candidate.dueDateEvidence,
+      ]),
+      ownerPersonId: candidate.ownerPersonId,
+      dueDate: candidate.dueDate,
+    };
+  }
+
   const analysis: SummaryAnalysis = {
     quickSummary: draft.quickSummary.map((id) => statement(id)),
     detailedSummary: draft.detailedSummary.map((id) => statement(id)),
     decisions: draft.decisions.map((id) => statement(id)),
-    nextSteps: draft.actionCandidates
+    nextSteps: actionCandidates
       .filter(
         (candidate) =>
           candidate.disposition === "commitment" || candidate.disposition === "assignment",
       )
-      .map((candidate) => ({
-        action: statement(candidate.claimId, [
-          ...candidate.commitmentEvidence,
-          ...candidate.ownerEvidence,
-          ...candidate.dueDateEvidence,
-        ]),
-        ownerPersonId: candidate.ownerPersonId,
-        dueDate: candidate.dueDate,
-      })),
+      .map(projectAction),
     keywords: draft.keywords,
     keyMoments: draft.keyMoments.map((moment) => ({
       title: moment.title,

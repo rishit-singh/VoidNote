@@ -188,6 +188,10 @@ function invalidate(runtime: QueryRuntime, change: Change, detailUpdated = false
                     ...scope,
                     ...(change.noteId ? { noteId: change.noteId } : {}),
                   }),
+                  trpc.assistant.rejectedAdmissions.infiniteQueryFilter({
+                    ...scope,
+                    ...(change.id ? { threadId: change.id } : {}),
+                  }),
                 ]),
           ];
 

@@ -7,20 +7,17 @@ import {
   type AssistantMessage,
   assistantMessageSchema,
   assistantOutputThreadSchema,
-  type AssistantSendReceipt,
-  assistantSendReceiptSchema,
   type AssistantThread,
   type AssistantTurn,
   assistantTurnSchema,
   openAssistantThreadSchema,
-  sendAssistantTurnSchema,
 } from "../../contracts/assistant";
 import {
   assistantMemoryMutationSchema,
   assistantProfileMutationSchema,
 } from "../../contracts/assistant/lineage";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
-import { captureTraceContext, type TraceCarrier, withTraceContext } from "../../telemetry/context";
+import type { TraceCarrier } from "../../telemetry/context";
 import {
   assistantArtifactPublications,
   assistantArtifacts,
@@ -30,6 +27,7 @@ import {
 } from "../assistant-schema";
 import type { Database } from "../repository";
 import { notes, workspaceMemberships, workspaces } from "../schema";
+import { createAdmissionOperations, latestMessage } from "./admission";
 import { verifiedMemorySupersessions } from "./lineage";
 import { verifiedProfileSupersessions } from "./profile-lineage";
 import {
@@ -65,34 +63,6 @@ const outputSchema = publicOutputSchema.extend({
 });
 
 export type AssistantTurnOutput = z.infer<typeof outputSchema>;
-const policySchema = z
-  .json()
-  .refine(
-    (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 32_768,
-    "Assistant policy exceeds its persisted byte bound",
-  );
-
-async function latestMessage(
-  tx: Transaction,
-  workspaceId: string,
-  threadId: string,
-  before?: number,
-) {
-  const [last] = await tx
-    .select({ id: assistantMessages.id, sequence: assistantMessages.sequence })
-    .from(assistantMessages)
-    .where(
-      and(
-        eq(assistantMessages.workspaceId, workspaceId),
-        eq(assistantMessages.threadId, threadId),
-        before === undefined ? undefined : lt(assistantMessages.sequence, before),
-      ),
-    )
-    .orderBy(desc(assistantMessages.sequence))
-    .limit(1);
-
-  return last;
-}
 
 // Runtime methods never trust their previously captured Principal. Reconstruct
 // ownership from the persisted turn, then recheck membership and note lifecycle.
@@ -146,6 +116,7 @@ async function executionRows(tx: Transaction, workspaceId: string, turnId: strin
 
 export function createTurnOperations(db: Database) {
   const operations = {
+    ...createAdmissionOperations(db),
     async openThread(
       principal: Principal,
       workspaceId: string,
@@ -399,8 +370,14 @@ export function createTurnOperations(db: Database) {
       threadId: string,
       cursor?: string,
       limit = 30,
+      rejectedAdmissionId?: string,
     ): Promise<AssistantHistory> {
       assistantHistoryInputSchema.parse({ workspaceId, threadId, cursor, limit });
+
+      if (rejectedAdmissionId !== undefined) {
+        idSchema.parse(rejectedAdmissionId);
+      }
+
       let before: number | undefined;
 
       if (cursor !== undefined) {
@@ -464,7 +441,7 @@ export function createTurnOperations(db: Database) {
         // Acceptance sequence, rather than wall-clock ties or completion time,
         // identifies the latest user turn deterministically.
         const [latest] = await tx
-          .select({ turn: assistantTurns })
+          .select({ turn: assistantTurns, sequence: assistantMessages.sequence })
           .from(assistantTurns)
           .innerJoin(
             assistantMessages,
@@ -484,11 +461,42 @@ export function createTurnOperations(db: Database) {
 
         const oldest = page.at(-1);
 
+        let latestRejectedAdmissionId: string | undefined;
+
+        if (
+          rejectedAdmissionId !== undefined &&
+          !rows.some((message) => message.turnId === rejectedAdmissionId && message.role === "user")
+        ) {
+          // A page miss is not proof of absence: a lost export acknowledgement
+          // can leave the original user message anywhere in the SQL thread.
+          const [persisted] =
+            rows.length > limit || before !== undefined
+              ? await tx
+                  .select({ id: assistantMessages.id })
+                  .from(assistantMessages)
+                  .where(
+                    and(
+                      eq(assistantMessages.workspaceId, workspaceId),
+                      eq(assistantMessages.threadId, threadId),
+                      eq(assistantMessages.turnId, rejectedAdmissionId),
+                      eq(assistantMessages.role, "user"),
+                    ),
+                  )
+                  .limit(1)
+              : [];
+
+          if (!persisted) {
+            latestRejectedAdmissionId = rejectedAdmissionId;
+          }
+        }
+
         return {
           thread: publicThread(thread!),
           messages: page.reverse().map(publicMessage),
           activeTurn: turn ? publicTurn(turn) : null,
           latestTurn: latest ? publicTurn(latest.turn) : null,
+          latestAcceptanceSequence: latest?.sequence ?? 0,
+          ...(latestRejectedAdmissionId === undefined ? {} : { latestRejectedAdmissionId }),
           nextCursor:
             rows.length > limit && oldest
               ? btoa(
@@ -528,147 +536,6 @@ export function createTurnOperations(db: Database) {
           traceContext,
         ),
       );
-    },
-
-    async requestTurnReceipt(
-      principal: Principal,
-      workspaceId: string,
-      threadId: string,
-      turnId: string,
-      text: string,
-      policy: unknown,
-      traceContext?: TraceCarrier,
-    ): Promise<AssistantSendReceipt> {
-      const input = sendAssistantTurnSchema.parse({ workspaceId, threadId, turnId, text });
-
-      const hash = fingerprint({ actorId: principal.id, ...input });
-
-      return db.transaction(async (tx) => {
-        await authorize(tx, principal, workspaceId);
-        const thread = await requireThread(tx, principal, workspaceId, threadId, true);
-
-        const [previous] = await tx
-          .select()
-          .from(assistantTurns)
-          .where(turnScope(workspaceId, turnId))
-          .limit(1);
-
-        if (previous) {
-          if (previous.actorId !== principal.id || previous.fingerprint !== hash) {
-            throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
-          }
-
-          const [message] = await tx
-            .select()
-            .from(assistantMessages)
-            .where(
-              and(
-                eq(assistantMessages.workspaceId, workspaceId),
-                eq(assistantMessages.threadId, threadId),
-                eq(assistantMessages.turnId, turnId),
-                eq(assistantMessages.role, "user"),
-              ),
-            )
-            .limit(1);
-
-          if (!message) {
-            throw new Error("Accepted assistant turn has no user message");
-          }
-
-          const predecessor = await latestMessage(tx, workspaceId, threadId, message.sequence);
-
-          return assistantSendReceiptSchema.parse({
-            ...publicTurn(previous),
-            userMessage: publicMessage(message),
-            acceptanceSequence: message.sequence,
-            previousMessageId: predecessor?.id ?? null,
-            replayed: true,
-          });
-        }
-
-        if (policy === null || policy === undefined) {
-          throw new WorkspaceError("service_unavailable", "Assistant inference is disabled");
-        }
-
-        const pinnedPolicy = policySchema.parse(policy);
-
-        const [pending] = await tx
-          .select({ id: assistantTurns.id })
-          .from(assistantTurns)
-          .where(
-            and(
-              eq(assistantTurns.workspaceId, workspaceId),
-              eq(assistantTurns.threadId, threadId),
-              inArray(assistantTurns.status, ["queued", "running"]),
-            ),
-          )
-          .limit(1);
-
-        if (pending) {
-          throw new WorkspaceError("conflict", "Wait for the active assistant turn");
-        }
-
-        const now = new Date();
-
-        const [turn] = await tx
-          .insert(assistantTurns)
-          .values({
-            workspaceId,
-            id: turnId,
-            actorId: principal.id,
-            threadId,
-            text: input.text,
-            policy: pinnedPolicy,
-            traceContext: traceContext
-              ? (withTraceContext(traceContext, captureTraceContext) ?? null)
-              : null,
-            fingerprint: hash,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .onConflictDoNothing()
-          .returning();
-
-        if (!turn) {
-          // Same ID concurrently accepted in another thread; no UUID-existence
-          // details are exposed and this transaction has no accepted message.
-          throw new WorkspaceError("command_reused", "Turn ID was used for different inputs");
-        }
-
-        const predecessor = await latestMessage(tx, workspaceId, threadId);
-
-        const [message] = await tx
-          .insert(assistantMessages)
-          .values({
-            workspaceId,
-            id: deterministicId(workspaceId, turnId, "user-message"),
-            threadId,
-            turnId,
-            role: "user",
-            text: input.text,
-            sequence: (predecessor?.sequence ?? 0) + 1,
-            createdAt: now,
-          })
-          .returning();
-
-        await tx
-          .update(assistantThreads)
-          .set({
-            title: thread.title === "New conversation" ? input.text.slice(0, 100) : thread.title,
-            updatedAt: now,
-          })
-          .where(
-            and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
-          );
-
-        return assistantSendReceiptSchema.parse({
-          ...publicTurn(turn),
-          userMessage: publicMessage(message!),
-          acceptanceSequence: message!.sequence,
-          previousMessageId: predecessor?.id ?? null,
-          replayed: false,
-        });
-      });
     },
 
     async getTurn(principal: Principal, workspaceId: string, turnId: string) {

@@ -1,6 +1,7 @@
 import type { AssistantPolicy } from "../../config/assistant";
 import type {
   AssistantMessage,
+  AssistantSendReceipt,
   AssistantSource,
   AssistantThread,
   AssistantToolResult,
@@ -16,7 +17,21 @@ import type { AssistantToolName } from "./tools";
 
 export type AssistantTurnInput = { workspaceId: string; turnId: string };
 
+export type AssistantAdmissionInput = AssistantTurnInput & {
+  threadId: string;
+  text: string;
+};
+
+export type AssistantAdmission = {
+  thread: AssistantThread;
+  existing: AssistantSendReceipt | null;
+  previousMessageId: string | null;
+  acceptanceSequence: number;
+  userMessageId: string;
+};
+
 export type AssistantExecution = {
+  workspaceId: string;
   principal: Principal;
   thread: AssistantThread;
   turn: AssistantTurn;
@@ -55,6 +70,15 @@ export type AssistantToolOutput = {
  * mutation transactions. The agent's pinned principal is never sufficient alone.
  */
 export interface AssistantServices {
+  prepareAdmission?(
+    principal: Principal,
+    input: AssistantAdmissionInput,
+  ): Promise<AssistantAdmission>;
+  exportAdmission?(
+    execution: AssistantExecution,
+    receipt: AssistantSendReceipt,
+  ): Promise<AssistantTurn>;
+  authorizeThread?(principal: Principal, workspaceId: string, threadId: string): Promise<void>;
   execution(workspaceId: string, turnId: string): Promise<AssistantExecution>;
   outputThread(
     principal: Principal,

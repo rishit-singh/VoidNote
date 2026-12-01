@@ -91,6 +91,20 @@ async function layoutFixture(page: Page, workspace: WorkspaceFixture) {
     expect(assistantScopeSchema.parse(raw).workspaceId).toBe(workspaceId);
     const ok = (data: unknown) => route.fulfill({ json: { result: { data } } });
     switch (url.pathname) {
+      case "/api/assistant.rejectedAdmissions": {
+        const input = assistantScopeSchema
+          .extend({
+            threadId: z.uuid(),
+            limit: z.literal(20),
+            cursor: z.string().optional(),
+            revision: z.string().optional(),
+            direction: z.enum(["forward", "backward"]).optional(),
+          })
+          .strict()
+          .parse(raw);
+        expect(input.threadId).toBe(thread.id);
+        return ok({ items: [], nextCursor: null });
+      }
       case "/api/assistant.availability":
         assistantScopeSchema.strict().parse(raw);
         return ok({ enabled: true, reason: null });

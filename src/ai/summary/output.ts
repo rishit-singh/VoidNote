@@ -3,6 +3,7 @@ import type { z } from "zod";
 import { type SummaryAnalysis, summaryAnalysisV1Schema } from "../../contracts/analysis";
 import type { SummaryResearchTargets } from "../../contracts/analysis/research-targets";
 import { summaryUsesMentionProfiles } from "../../contracts/analysis/summaries";
+import { reportDiagnostic } from "../../telemetry/diagnostics";
 import type { SummaryContext } from "../context";
 import { validateSummaryAnalysis } from "../context";
 import {
@@ -42,9 +43,21 @@ function conciseDraft(
   return { analysis: projectParsedSummaryDraft(draft, context), researchTargets: null };
 }
 
-function excerptContract(version: SummaryResearchTargets["version"]) {
+function excerptContract(
+  version: SummaryResearchTargets["version"],
+  optionalActions: "strict" | "isolate" = "strict",
+) {
   return contract(summaryDraftV11Schema, (draft, context, maxBytes) => {
     const evidence = projectSummaryEvidence(context);
+    const uncertainties = new Set<string>();
+    let omittedAction = false;
+
+    function omitAction() {
+      omittedAction = true;
+      uncertainties.add(
+        "Some suggested next steps were omitted because their action evidence or claim references were invalid.",
+      );
+    }
 
     function witnesses(ids: number[], reason: "action" | "citation") {
       return ids.map((id) => {
@@ -61,33 +74,77 @@ function excerptContract(version: SummaryResearchTargets["version"]) {
       ...claim,
       support: witnesses(claim.support, "citation"),
     }));
-    const actionCandidates = draft.actionCandidates.map((candidate) => {
+    const actionCandidates = draft.actionCandidates.flatMap((candidate) => {
       const ownerPersonId = evidence.profileIds.get(candidate.ownerPersonId ?? "") ?? null;
-      if (candidate.ownerPersonId !== null && ownerPersonId === null) {
-        throw new SummaryDraftValidationError("action", "Unknown owner profile.");
+      const unknownOwner = candidate.ownerPersonId !== null && ownerPersonId === null;
+      if (unknownOwner) {
+        if (optionalActions === "strict") {
+          throw new SummaryDraftValidationError("action", "Unknown owner profile.");
+        }
+
+        uncertainties.add("Some proposed action owners could not be linked to known profiles.");
       }
 
-      return {
-        ...candidate,
-        ownerPersonId,
-        commitmentEvidence: witnesses(candidate.commitmentEvidence, "action"),
-        ownerEvidence: witnesses(candidate.ownerEvidence, "action"),
-        dueDateEvidence: witnesses(candidate.dueDateEvidence, "action"),
-      };
+      try {
+        const commitmentEvidence = witnesses(candidate.commitmentEvidence, "action");
+        const ownerEvidence = witnesses(candidate.ownerEvidence, "action");
+        const dueDateEvidence = witnesses(candidate.dueDateEvidence, "action");
+
+        return [
+          {
+            ...candidate,
+            ownerPersonId,
+            commitmentEvidence,
+            ownerEvidence: unknownOwner ? [] : ownerEvidence,
+            dueDateEvidence,
+          },
+        ];
+      } catch (error) {
+        if (
+          optionalActions !== "isolate" ||
+          !(error instanceof SummaryDraftValidationError) ||
+          error.reason !== "action"
+        ) {
+          throw error;
+        }
+
+        omitAction();
+
+        return [];
+      }
     });
 
-    return {
-      analysis: projectParsedSummaryDraft(
-        { ...draft, claims, actionCandidates },
-        context,
-        "pinned-mention",
-      ),
+    const analysis = projectParsedSummaryDraft(
+      { ...draft, claims, actionCandidates },
+      context,
+      "pinned-mention",
+      optionalActions === "isolate" ? omitAction : undefined,
+    );
+    if (uncertainties.size) {
+      analysis.uncertainties = [...uncertainties, ...analysis.uncertainties];
+    }
+
+    const publication = {
+      analysis,
       researchTargets: collectSummaryResearchTargets(draft.researchTargets, context, {
         ...evidence,
         maxBytes,
         version,
       }),
     };
+    if (uncertainties.size) {
+      reportDiagnostic({
+        operation: "summary.actions",
+        outcome: "skipped",
+        scope: { workspaceId: context.workspaceId, noteId: context.source.noteId },
+        details: {
+          stage: "publication",
+          reason: omittedAction ? "invalid-optional-action" : "unknown-owner-profile",
+        },
+      });
+    }
+
+    return publication;
   });
 }
 
@@ -117,6 +174,7 @@ const contracts = {
   "summary-v11": excerptContract("summary-research-v1"),
   "summary-v12": subjectAware,
   "summary-v13": subjectAware,
+  "summary-v14": excerptContract("summary-research-v2", "isolate"),
 } satisfies Record<SummaryPromptVersion, unknown>;
 
 function pinnedContract(version: string) {

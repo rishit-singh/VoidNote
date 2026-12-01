@@ -45,7 +45,7 @@ void test("resolves frozen historical and current prompts", () => {
     createHash("sha256").update(resolveSummaryPrompt("summary-v2").user).digest("hex"),
     "c885f818ef0e816a59799f6c3f61a888d141bec5244100000c546653f9119abb",
   );
-  assert.equal(SUMMARY_PROMPT_VERSION, "summary-v13");
+  assert.equal(SUMMARY_PROMPT_VERSION, "summary-v14");
   assert.equal(resolveSummaryPrompt("summary-v3"), summaryPromptRegistry["summary-v3"]);
   assert.equal(
     createHash("sha256").update(resolveSummaryPrompt("summary-v3").system).digest("hex"),
@@ -87,7 +87,7 @@ void test("resolves frozen historical and current prompts", () => {
   );
 });
 
-void test("v6 remains frozen and new v13 jobs retain the bounded one-step policy", () => {
+void test("v6 remains frozen and new v14 jobs retain the bounded one-step policy", () => {
   const prompt = resolveSummaryPrompt("summary-v6");
   assert.match(prompt.system, /summary-v6/u);
   assert.match(
@@ -108,7 +108,7 @@ void test("v6 remains frozen and new v13 jobs retain the bounded one-step policy
   );
 
   const policy = summaryPolicy("@cf/fixture/summary", "10000000-0000-4000-8000-000000000001");
-  assert.equal(policy.promptVersion, "summary-v13");
+  assert.equal(policy.promptVersion, "summary-v14");
   assert.equal(policy.maxSteps, 1);
   assert.equal(policy.reasoningEffort, "none");
   assert.equal(policy.maxOutputTokens, 8192);
@@ -150,4 +150,16 @@ void test("v13 changes research extraction while preserving the v12 excerpt and 
   assert.ok(summaryUsesExcerptIds("summary-v12"));
   assert.ok(summaryUsesExcerptIds("summary-v13"));
   assert.equal(summaryModelOutputSchema("summary-v13"), summaryModelOutputSchema("summary-v12"));
+});
+
+void test("v14 pins optional-action isolation without widening the model schema or research contract", () => {
+  const context = summaryQualityFixtures[0]!.context;
+  const historical = renderSummaryPrompt("summary-v13", context);
+  const current = renderSummaryPrompt("summary-v14", context);
+  assert.equal(current.user, historical.user);
+  assert.ok(summaryUsesExcerptIds("summary-v14"));
+  assert.equal(summaryModelOutputSchema("summary-v14"), summaryModelOutputSchema("summary-v13"));
+  assert.match(current.system, /Never convert an anonymous s reference to a p reference/u);
+  assert.match(current.system, /omits invalid optional actions/u);
+  assert.doesNotMatch(historical.system, /omits invalid optional actions/u);
 });

@@ -29,6 +29,13 @@ export const assistantPolicySchema = z.object({
 
 export type AssistantPolicy = z.infer<typeof assistantPolicySchema>;
 
+/** Enable after all HTTP/DO instances run the new gateway, so old SQL writers
+ * cannot race native acceptance during the first deployment.
+ */
+export function usesNativeAssistantAdmission(env: { ASSISTANT_NATIVE_ACCEPTANCE?: string }) {
+  return env.ASSISTANT_NATIVE_ACCEPTANCE === "true";
+}
+
 export type AssistantPolicyEnvironment = {
   ASSISTANT_ENABLED?: string;
   ASSISTANT_MODEL?: string;

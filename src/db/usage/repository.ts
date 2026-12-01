@@ -54,6 +54,17 @@ function validCount(value: number, maximum = Number.MAX_SAFE_INTEGER) {
   return Number.isSafeInteger(value) && value >= 0 && value <= maximum;
 }
 
+function validInferenceClaim(input: ClaimInference) {
+  return (
+    validIds(input.workspaceId, input.requestId) &&
+    typeof input.model === "string" &&
+    input.model.length >= 1 &&
+    input.model.length <= 256 &&
+    validCount(input.inputTokenBound, 2_147_483_647) &&
+    validCount(input.maxOutputTokens, 2_147_483_647)
+  );
+}
+
 function validService(input: Pick<ClaimService, "workspaceId" | "provider" | "operationId">) {
   return (
     validIds(input.workspaceId, input.operationId) &&
@@ -152,17 +163,32 @@ async function legacyService(
   return operation;
 }
 
+async function settleInferenceUsage(
+  tx: Transaction,
+  receipt: typeof inferenceUsage.$inferSelect,
+  usage: Pick<RecordInference, "inputTokens" | "outputTokens">,
+) {
+  if (receipt.settledAt !== null) {
+    if (receipt.inputTokens !== usage.inputTokens || receipt.outputTokens !== usage.outputTokens) {
+      throw new WorkspaceError("conflict", "Inference usage conflicts with its receipt.");
+    }
+    return;
+  }
+
+  await tx
+    .update(inferenceUsage)
+    .set({
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      settledAt: new Date(),
+    })
+    .where(inferenceIdentity(receipt));
+}
+
 export function createUsageRepository(db: Database) {
   return {
     async claimInference(input: ClaimInference) {
-      if (
-        !validIds(input.workspaceId, input.requestId) ||
-        typeof input.model !== "string" ||
-        input.model.length < 1 ||
-        input.model.length > 256 ||
-        !validCount(input.inputTokenBound, 2_147_483_647) ||
-        !validCount(input.maxOutputTokens, 2_147_483_647)
-      ) {
+      if (!validInferenceClaim(input)) {
         throw new WorkspaceError("conflict", "Inference claim is invalid.");
       }
       return db.transaction(async (tx) => {
@@ -176,6 +202,59 @@ export function createUsageRepository(db: Database) {
           throw new WorkspaceError("conflict", "Inference claim could not be saved.");
         }
         return receipt;
+      });
+    },
+
+    /** Write back a durably admitted native request; never authorizes dispatch. */
+    async exportInference({
+      claim,
+      usage,
+    }: {
+      claim: ClaimInference;
+      usage?: Pick<RecordInference, "inputTokens" | "outputTokens"> | undefined;
+    }): Promise<void> {
+      if (!validInferenceClaim(claim)) {
+        throw new WorkspaceError("conflict", "Inference claim is invalid.");
+      }
+      if (
+        usage !== undefined &&
+        (!validCount(usage.inputTokens, 2_147_483_647) ||
+          !validCount(usage.outputTokens, 2_147_483_647))
+      ) {
+        throw new WorkspaceError("conflict", "Inference usage is invalid.");
+      }
+
+      await db.transaction(async (tx) => {
+        await lockInference(tx, claim);
+        if ((await legacyInference(tx, claim)) || (await legacySummary(tx, claim))) {
+          throw new WorkspaceError("conflict", "Inference export conflicts with a legacy receipt.");
+        }
+
+        const [existing] = await tx.select().from(inferenceUsage).where(inferenceIdentity(claim));
+        if (
+          existing &&
+          (existing.model !== claim.model ||
+            existing.inputTokenBound !== claim.inputTokenBound ||
+            existing.maxOutputTokens !== claim.maxOutputTokens)
+        ) {
+          throw new WorkspaceError("conflict", "Inference export conflicts with its claim.");
+        }
+
+        if (!existing) {
+          await tx.insert(inferenceUsage).values({
+            ...claim,
+            ...(usage && {
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              settledAt: new Date(),
+            }),
+          });
+          return;
+        }
+        if (!usage) {
+          return;
+        }
+        await settleInferenceUsage(tx, existing, usage);
       });
     },
 
@@ -196,23 +275,7 @@ export function createUsageRepository(db: Database) {
           if (await legacySummary(tx, input)) return "summary" as const;
           throw new WorkspaceError("conflict", "Inference usage has no matching claim.");
         }
-        if (receipt.settledAt !== null) {
-          if (
-            receipt.inputTokens !== input.inputTokens ||
-            receipt.outputTokens !== input.outputTokens
-          ) {
-            throw new WorkspaceError("conflict", "Inference usage conflicts with its receipt.");
-          }
-          return;
-        }
-        await tx
-          .update(inferenceUsage)
-          .set({
-            inputTokens: input.inputTokens,
-            outputTokens: input.outputTokens,
-            settledAt: new Date(),
-          })
-          .where(inferenceIdentity(input));
+        await settleInferenceUsage(tx, receipt, input);
       });
       // Old identities are immutable. Their own locked settlement reconciles
       // pinned historical accounting without creating a second usage receipt.

@@ -2,6 +2,7 @@ import "server-only";
 
 import { z } from "zod";
 
+import { readAssistantAdmissionHistory } from "@/ai/assistant/admission-history";
 import {
   assistantArtifactListItemSchema,
   assistantArtifactSchema,
@@ -19,6 +20,7 @@ import {
   openAssistantThreadSchema,
   sendAssistantTurnSchema,
 } from "@/contracts/assistant";
+import { assistantRejectedAdmissionSchema } from "@/contracts/assistant/admission";
 import {
   conversationSummarySchema,
   conversationSummaryScopeSchema,
@@ -28,9 +30,12 @@ import { createAssistantRepository } from "@/db/assistant";
 import { withDatabase } from "@/db/client";
 import { createConversationSummaryRepository } from "@/db/conversation-summaries";
 import {
+  acceptAssistantTurn,
+  assistantAgent,
   assistantPolicy,
   createAssistantOutputLease,
   createAssistantThreadOutputLease,
+  nativeAssistantAdmissionEnabled,
   notifyAssistantTurn,
 } from "@/server/assistant";
 import { captureTraceContext } from "@/telemetry/context";
@@ -43,6 +48,38 @@ function repository<T>(work: (repo: ReturnType<typeof createAssistantRepository>
 }
 
 export const assistantRouter = router({
+  rejectedAdmissions: procedure
+    .input(
+      assistantScopeSchema.extend({
+        threadId: z.uuid(),
+        cursor: z.string().max(200).optional(),
+        revision: z.string().max(200).optional(),
+        limit: z.number().int().min(1).max(50).default(20),
+      }),
+    )
+    .output(
+      z.object({
+        items: z.array(assistantRejectedAdmissionSchema),
+        nextCursor: z.string().nullable(),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      if (!nativeAssistantAdmissionEnabled()) {
+        await repository((repo) =>
+          repo.authorizeThread(ctx.principal, input.workspaceId, input.threadId),
+        );
+
+        return { items: [], nextCursor: null };
+      }
+
+      return assistantAgent(input).rejectedAdmissions({
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        limit: input.limit,
+        ...(input.cursor ? { cursor: input.cursor } : {}),
+        actorId: ctx.principal.id,
+      });
+    }),
   conversationSummary: procedure
     .input(conversationSummaryScopeSchema)
     .output(conversationSummarySchema.nullable())
@@ -111,54 +148,77 @@ export const assistantRouter = router({
     .input(assistantHistoryInputSchema)
     .output(assistantHistorySchema)
     .query(({ ctx, input }) =>
-      repository((repo) =>
-        repo.history(ctx.principal, input.workspaceId, input.threadId, input.cursor, input.limit),
-      ),
+      readAssistantAdmissionHistory({
+        readAdmission: () =>
+          input.cursor || !nativeAssistantAdmissionEnabled()
+            ? Promise.resolve(null)
+            : assistantAgent(input).admissionSnapshot({
+                workspaceId: input.workspaceId,
+                threadId: input.threadId,
+                actorId: ctx.principal.id,
+              }),
+        readHistory: (rejectedAdmissionId) =>
+          repository((repo) =>
+            repo.history(
+              ctx.principal,
+              input.workspaceId,
+              input.threadId,
+              input.cursor,
+              input.limit,
+              rejectedAdmissionId,
+            ),
+          ),
+      }),
     ),
   send: procedure
-    .input(sendAssistantTurnSchema)
+    .input(sendAssistantTurnSchema.extend({ acceptance: z.literal("durable-v1").optional() }))
     .output(assistantSendReceiptSchema)
     .mutation(async ({ ctx, input }) => {
       enrichOperation({ "voidnote.request.input": input });
-      const policy = assistantPolicy();
 
-      if (!policy) {
-        // Exact retry remains a read of the accepted command even after a flag
-        // changes. The repository rejects a new acceptance without a policy.
-        return repository((repo) =>
+      if (!nativeAssistantAdmissionEnabled()) {
+        const receipt = await repository((repo) =>
           repo.requestTurnReceipt(
             ctx.principal,
             input.workspaceId,
             input.threadId,
             input.turnId,
             input.text,
-            null,
+            assistantPolicy(),
+            captureTraceContext(),
           ),
         );
+
+        if (receipt.status === "queued") {
+          notifyAssistantTurn(input.workspaceId, input.threadId, input.turnId);
+        }
+
+        return receipt;
       }
 
-      const turn = await repository((repo) =>
-        repo.requestTurnReceipt(
-          ctx.principal,
-          input.workspaceId,
-          input.threadId,
-          input.turnId,
-          input.text,
-          policy,
-          captureTraceContext(),
-        ),
-      );
-
-      if (turn.status === "queued") {
-        notifyAssistantTurn(input.workspaceId, input.threadId, input.turnId);
-      }
-
-      return turn;
+      return acceptAssistantTurn(ctx.principal, input);
     }),
   cancel: procedure
-    .input(assistantScopeSchema.extend({ turnId: z.uuid() }))
+    .input(assistantScopeSchema.extend({ turnId: z.uuid(), threadId: z.uuid().optional() }))
     .output(assistantTurnSchema)
     .mutation(async ({ ctx, input }) => {
+      if (nativeAssistantAdmissionEnabled()) {
+        const threadId =
+          input.threadId ??
+          (await repository((repo) => repo.getTurn(ctx.principal, input.workspaceId, input.turnId)))
+            .threadId;
+
+        const native = await assistantAgent({ ...input, threadId }).cancelAcceptedTurn({
+          ...input,
+          threadId,
+          actorId: ctx.principal.id,
+        });
+
+        if (native) {
+          return native;
+        }
+      }
+
       const turn = await repository((repo) =>
         repo.cancelTurn(ctx.principal, input.workspaceId, input.turnId),
       );

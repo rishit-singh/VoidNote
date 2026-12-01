@@ -167,7 +167,12 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
       }
     }
     void applyActivityChanges(workspaceId, changesQuery.data.items, runtime).catch(() => {});
-    const listFilter = runtime.trpc.activity.list.queryFilter({ workspaceId });
+    // Replay advances the inbox head. Historical pages are explicit pagination,
+    // not additional polling subscriptions to every new background event.
+    const listFilter = {
+      queryKey: activityPageQueryOptions(workspaceId).queryKey,
+      exact: true,
+    };
     void runtime.queryClient
       .cancelQueries(listFilter)
       .then(() => {

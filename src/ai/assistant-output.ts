@@ -1,8 +1,16 @@
 import {
   ASSISTANT_OUTPUT_LEASE_MS,
+  ASSISTANT_OUTPUT_POLICY,
   ASSISTANT_OUTPUT_PROTOCOL,
+  ASSISTANT_OUTPUT_PROTOCOL_V1,
+  ASSISTANT_OUTPUT_PROTOCOL_V2,
+  assistantOutputAckSchema,
   assistantOutputFrameSchema,
+  assistantOutputReauthSchema,
+  assistantOutputResumeSchema,
   assistantOutputScopeSchema,
+  assistantOutputThreadScopeSchema,
+  assistantOutputV2FrameSchema,
 } from "../contracts/assistant";
 import { WorkspaceError } from "../contracts/workspace";
 import { reportDiagnostic } from "../telemetry/diagnostics";
@@ -46,17 +54,27 @@ export async function assistantOutputResponse(
     return new Response("Request not allowed.", { status: 403 });
   }
 
-  const scope = assistantOutputScopeSchema.safeParse(Object.fromEntries(url.searchParams));
+  const params = Object.fromEntries(url.searchParams);
   const protocols = request.headers
     .get("sec-websocket-protocol")
     ?.split(",")
     .map((part) => part.trim());
   const ticket = protocols?.[1];
+  const version = protocols?.[0];
+  const isLegacy = version === ASSISTANT_OUTPUT_PROTOCOL_V1;
+  const isV2 = version === ASSISTANT_OUTPUT_PROTOCOL_V2;
+  const legacyScope = isLegacy ? assistantOutputScopeSchema.safeParse(params) : null;
+  const threadScope = isV2 ? assistantOutputThreadScopeSchema.safeParse(params) : null;
+  const scope = legacyScope?.success
+    ? legacyScope.data
+    : threadScope?.success
+      ? threadScope.data
+      : null;
 
   if (
-    !scope.success ||
+    !scope ||
     protocols?.length !== 2 ||
-    protocols[0] !== ASSISTANT_OUTPUT_PROTOCOL ||
+    (!isLegacy && !isV2) ||
     !ticket ||
     !/^[a-f0-9]{64}$/.test(ticket)
   ) {
@@ -64,13 +82,24 @@ export async function assistantOutputResponse(
   }
 
   let stream: ReadableStream<Uint8Array>;
+  let connectionId: string | null = null;
+  const agent = env.ASSISTANT_AGENT.get(env.ASSISTANT_AGENT.idFromName(assistantAgentName(scope)));
 
   try {
-    const agent = env.ASSISTANT_AGENT.get(
-      env.ASSISTANT_AGENT.idFromName(assistantAgentName(scope.data)),
-    );
-
-    stream = await agent.openAcceptedTurnOutput({ ...scope.data, ticket });
+    if (isLegacy && legacyScope?.success) {
+      stream = await agent.openAcceptedTurnOutput({ ...legacyScope.data, ticket });
+    } else if (threadScope?.success) {
+      connectionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+      ).join("");
+      stream = await agent.openAcceptedThreadOutput({
+        ...threadScope.data,
+        ticket,
+        connectionId,
+      });
+    } else {
+      return new Response("Invalid output subscription.", { status: 400 });
+    }
   } catch (error) {
     const expected =
       error instanceof WorkspaceError &&
@@ -81,8 +110,8 @@ export async function assistantOutputResponse(
         outcome: "failed",
         error,
         scope: {
-          workspaceId: scope.data.workspaceId,
-          turnId: scope.data.turnId,
+          workspaceId: scope.workspaceId,
+          ...(legacyScope?.success ? { turnId: legacyScope.data.turnId } : {}),
         },
         details: { stage: "open" },
       });
@@ -114,16 +143,54 @@ export async function assistantOutputResponse(
         operation: "assistant.output.websocket",
         outcome: "deferred",
         error,
-        scope: { workspaceId: scope.data.workspaceId, turnId: scope.data.turnId },
+        scope: {
+          workspaceId: scope.workspaceId,
+          ...(legacyScope?.success ? { turnId: legacyScope.data.turnId } : {}),
+        },
         details: { stage: "reader_cancel" },
       });
     });
   };
 
-  server.addEventListener("message", () => stop(1008));
+  server.addEventListener("message", (event) => {
+    if (!isV2 || typeof event.data !== "string" || !connectionId) {
+      stop(1008);
+      return;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(event.data) as unknown;
+    } catch {
+      stop(1008);
+      return;
+    }
+    const ack = assistantOutputAckSchema.safeParse(value);
+    if (ack.success && ack.data.connectionId === connectionId) {
+      void agent.acknowledgeThreadOutput(ack.data).catch(() => stop(1008));
+      return;
+    }
+    const reauth = assistantOutputReauthSchema.safeParse(value);
+    if (reauth.success && reauth.data.connectionId === connectionId) {
+      void agent
+        .reauthorizeThreadOutput({
+          workspaceId: scope.workspaceId,
+          threadId: scope.threadId,
+          connectionId,
+          ticket: reauth.data.ticket,
+        })
+        .catch(() => stop(1008));
+      return;
+    }
+    const resume = assistantOutputResumeSchema.safeParse(value);
+    if (resume.success && resume.data.connectionId === connectionId) {
+      void agent.resetThreadOutput(connectionId).catch(() => stop(1008));
+      return;
+    }
+    stop(1008);
+  });
   server.addEventListener("close", () => stop(1000));
   server.addEventListener("error", () => stop(1011));
-  const deadline = setTimeout(() => stop(1000), ASSISTANT_OUTPUT_LEASE_MS);
+  const deadline = isLegacy ? setTimeout(() => stop(1000), ASSISTANT_OUTPUT_LEASE_MS) : null;
 
   ctx.waitUntil(
     (async () => {
@@ -139,13 +206,19 @@ export async function assistantOutputResponse(
             break;
           }
 
-          if (chunk.value.byteLength > MAX_FRAME_BYTES) {
+          if (
+            chunk.value.byteLength >
+            (isV2 ? ASSISTANT_OUTPUT_POLICY.maxFrameBytes : MAX_FRAME_BYTES)
+          ) {
             throw new Error("Oversized output frame");
           }
 
           pending += decoder.decode(chunk.value, { stream: true });
 
-          if (pending.length > MAX_FRAME_BYTES) {
+          if (
+            new TextEncoder().encode(pending).byteLength >
+            (isV2 ? ASSISTANT_OUTPUT_POLICY.maxFrameBytes : MAX_FRAME_BYTES)
+          ) {
             throw new Error("Oversized output frame");
           }
 
@@ -159,22 +232,23 @@ export async function assistantOutputResponse(
               continue;
             }
 
-            const frame = assistantOutputFrameSchema.parse(JSON.parse(line));
-
-            if (frame.turnId !== scope.data.turnId || closed) {
+            const frame = isV2
+              ? assistantOutputV2FrameSchema.parse(JSON.parse(line))
+              : assistantOutputFrameSchema.parse(JSON.parse(line));
+            if (closed || (!isV2 && frame.turnId !== legacyScope?.data.turnId)) {
               throw new Error("Output scope changed");
             }
 
             const encoded = JSON.stringify(frame);
             sentBytes += new TextEncoder().encode(encoded).byteLength;
 
-            if (sentBytes > MAX_LEASE_OUTPUT_BYTES) {
+            if (!isV2 && sentBytes > MAX_LEASE_OUTPUT_BYTES) {
               throw new Error("Output subscription byte limit reached");
             }
 
             server.send(encoded);
 
-            if (frame.type === "terminal") {
+            if (!isV2 && frame.type === "terminal") {
               return;
             }
           }
@@ -185,14 +259,17 @@ export async function assistantOutputResponse(
             operation: "assistant.output.websocket",
             outcome: "failed",
             error,
-            scope: { workspaceId: scope.data.workspaceId, turnId: scope.data.turnId },
+            scope: {
+              workspaceId: scope.workspaceId,
+              ...(legacyScope?.success ? { turnId: legacyScope.data.turnId } : {}),
+            },
             details: { stage: "stream" },
           });
         }
 
         stop(1011);
       } finally {
-        clearTimeout(deadline);
+        if (deadline) clearTimeout(deadline);
         stop(1000);
         await (readerCancellation ??
           reader.cancel().catch((error: unknown) => {
@@ -200,7 +277,10 @@ export async function assistantOutputResponse(
               operation: "assistant.output.websocket",
               outcome: "deferred",
               error,
-              scope: { workspaceId: scope.data.workspaceId, turnId: scope.data.turnId },
+              scope: {
+                workspaceId: scope.workspaceId,
+                ...(legacyScope?.success ? { turnId: legacyScope.data.turnId } : {}),
+              },
               details: { stage: "reader_cancel" },
             });
           }));
@@ -213,7 +293,7 @@ export async function assistantOutputResponse(
     status: 101,
     webSocket: client,
     headers: {
-      "Sec-WebSocket-Protocol": ASSISTANT_OUTPUT_PROTOCOL,
+      "Sec-WebSocket-Protocol": isV2 ? ASSISTANT_OUTPUT_PROTOCOL_V2 : ASSISTANT_OUTPUT_PROTOCOL,
       "Cache-Control": "private, no-store",
     },
   });

@@ -254,6 +254,40 @@ void describe("research-run repository persistence", () => {
         status: "active",
         limit: 6,
       });
+      const compactTasks = await runs.listCompact(scope.principal, scope.workspaceId, {
+        threadId: thread.id,
+        status: "active",
+        limit: 6,
+      });
+      assert.deepEqual(
+        compactTasks.map(({ id, question, status, stage, gaps, error, updatedAt }) => ({
+          id,
+          question,
+          status,
+          stage,
+          gaps,
+          error,
+          updatedAt,
+        })),
+        tasks.map(({ id, question, status, stage, gaps, error, updatedAt }) => ({
+          id,
+          question,
+          status,
+          stage,
+          gaps,
+          error,
+          updatedAt,
+        })),
+      );
+      assert.deepEqual(await runs.getStatus(scope.principal, scope.workspaceId, accepted.id), {
+        id: tasks.find((task) => task.id === accepted.id)!.id,
+        question: tasks.find((task) => task.id === accepted.id)!.question,
+        status: "queued",
+        stage: "queued",
+        gaps: tasks.find((task) => task.id === accepted.id)!.gaps,
+        error: null,
+        updatedAt: tasks.find((task) => task.id === accepted.id)!.updatedAt,
+      });
       assert.ok(tasks.some((task) => task.id === accepted.id));
       await assistant.completeTurn(scope.workspaceId, turnId, {
         text: "Accepted.",
@@ -262,6 +296,91 @@ void describe("research-run repository persistence", () => {
       });
     }
     assert.equal(new Set(acceptedIds).size, 1);
+  });
+
+  void it("resolves bounded command receipts to the accepted run within the requesting thread", async () => {
+    const scope = await workspace();
+    const assistant = createAssistantRepository(db);
+    const thread = await assistant.openThread(
+      scope.principal,
+      scope.workspaceId,
+      randomUUID(),
+      null,
+    );
+    const turnIds = [randomUUID(), randomUUID()];
+    const acceptedRuns: ResearchRunDetail[] = [];
+    const commandIds = [randomUUID(), randomUUID()];
+
+    for (let index = 0; index < turnIds.length; index += 1) {
+      const turnId = turnIds[index]!;
+      await assistant.requestTurn(
+        scope.principal,
+        scope.workspaceId,
+        thread.id,
+        turnId,
+        "Research the requested claim.",
+        { version: 1, model: "fixture", maxSteps: 3 },
+      );
+      await assistant.beginTurn(scope.workspaceId, turnId);
+      acceptedRuns.push(
+        await runs.request(
+          scope.principal,
+          request(scope.workspaceId, { commandId: commandIds[index]! }),
+          directPolicy,
+          turnId,
+        ),
+      );
+      await assistant.completeTurn(scope.workspaceId, turnId, {
+        text: "Accepted.",
+        tools: [],
+        sources: [],
+      });
+    }
+
+    assert.equal(acceptedRuns[1]?.id, acceptedRuns[0]?.id);
+    const key = { workspaceId: scope.workspaceId, runId: acceptedRuns[0]!.id };
+    assert.equal(await runs.claim(key), true);
+    assert.equal(
+      await runs.finish(key, {
+        status: "completed",
+        report: report("The accepted work completed."),
+      }),
+      true,
+    );
+
+    const acknowledgements = await runs.listCommandAcknowledgements(
+      scope.principal,
+      scope.workspaceId,
+      thread.id,
+      [commandIds[1]!, randomUUID()],
+    );
+    assert.equal(acknowledgements.length, 1);
+    assert.deepEqual(acknowledgements[0], {
+      operationId: commandIds[1],
+      runId: acceptedRuns[0]!.id,
+      originTurnId: turnIds[1],
+      question: acceptedRuns[0]!.question,
+      status: "completed",
+      stage: "finished",
+      updatedAt: acknowledgements[0]!.updatedAt,
+    });
+    assert.ok(acknowledgements[0].updatedAt instanceof Date);
+    assert.deepEqual(
+      await runs.listCommandAcknowledgements(scope.principal, scope.workspaceId, randomUUID(), [
+        commandIds[1]!,
+      ]),
+      [],
+    );
+    const otherScope = await workspace();
+    assert.deepEqual(
+      await runs.listCommandAcknowledgements(
+        otherScope.principal,
+        otherScope.workspaceId,
+        thread.id,
+        [commandIds[1]!],
+      ),
+      [],
+    );
   });
 
   void it("validates assistant artifacts against the exact saved research run, source and URL", async () => {

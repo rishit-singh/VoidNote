@@ -99,6 +99,19 @@ export const researchRunDetailSchema = z
   .strict();
 export type ResearchRunDetail = z.infer<typeof researchRunDetailSchema>;
 
+export const researchRunStatusSchemaCompact = z
+  .object({
+    id: z.uuid(),
+    question: z.string(),
+    status: researchRunStatusSchema,
+    stage: researchRunStageSchema,
+    gaps: z.array(z.string()),
+    error: z.string().nullable(),
+    updatedAt: z.iso.datetime(),
+  })
+  .strict();
+export type ResearchRunStatusCompact = z.infer<typeof researchRunStatusSchemaCompact>;
+
 export const requestResearchRunSchema = z
   .object({
     workspaceId: z.uuid(),

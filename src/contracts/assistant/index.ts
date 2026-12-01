@@ -1,11 +1,28 @@
 import { z } from "zod";
-export type { AssistantOutputFrame, AssistantOutputScope } from "./output.ts";
+export type {
+  AssistantOutputAck,
+  AssistantOutputFrame,
+  AssistantOutputScope,
+  AssistantOutputThread,
+  AssistantOutputThreadScope,
+  AssistantOutputV2Frame,
+} from "./output.ts";
 export {
   ASSISTANT_OUTPUT_LEASE_MS,
+  ASSISTANT_OUTPUT_POLICY,
   ASSISTANT_OUTPUT_PROTOCOL,
+  ASSISTANT_OUTPUT_PROTOCOL_V1,
+  ASSISTANT_OUTPUT_PROTOCOL_V2,
+  assistantOutputAckSchema,
   assistantOutputFrameSchema,
   assistantOutputLeaseSchema,
+  assistantOutputMessageScopeSchema,
+  assistantOutputReauthSchema,
+  assistantOutputResumeSchema,
   assistantOutputScopeSchema,
+  assistantOutputThreadScopeSchema,
+  assistantOutputThreadSchema,
+  assistantOutputV2FrameSchema,
 } from "./output.ts";
 export { ObsoleteResearchMemorySourceError } from "./research-memory";
 

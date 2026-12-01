@@ -70,6 +70,12 @@ export default {
           async saveFinding() {
             await Promise.resolve();
             if (mode === "/failure") throw expected;
+            if (mode === "/connection-failure") {
+              const cause = Object.assign(new Error("PRIVATE database host and credentials"), {
+                code: "CONNECTION_CLOSED",
+              });
+              throw new Error("PRIVATE failed query and parameters", { cause });
+            }
             if (mode === "/wrapped-failure") {
               const databaseError = Object.assign(
                 new Error("PRIVATE SQL, bind values, prompt, and provider token"),

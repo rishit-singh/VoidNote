@@ -3,10 +3,17 @@ import { z } from "zod";
 
 import {
   ASSISTANT_OUTPUT_LEASE_MS,
+  ASSISTANT_OUTPUT_POLICY,
   type AssistantOutputFrame,
   assistantOutputFrameSchema,
+  assistantOutputAckSchema,
   type AssistantOutputScope,
   assistantOutputScopeSchema,
+  type AssistantOutputThread,
+  type AssistantOutputThreadScope,
+  assistantOutputThreadScopeSchema,
+  assistantOutputV2FrameSchema,
+  type AssistantOutputV2Frame,
 } from "../../contracts/assistant/output";
 import { WorkspaceError } from "../../contracts/workspace";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
@@ -52,6 +59,25 @@ type NativeOutputHost = {
     role: string;
     parts: readonly { type: string; text?: string }[];
   } | null>;
+};
+
+type OutputRange = {
+  streamId: string;
+  from: number;
+  next: number;
+  text: string;
+  lastTextId: string | undefined;
+  reset: boolean;
+};
+
+type ThreadOutputHost = {
+  thread(scope: AssistantOutputThreadScope & { actorId: string }): Promise<AssistantOutputThread>;
+  range(
+    turnId: string,
+    from: number,
+    lastTextId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<OutputRange | null>;
 };
 
 /** Think 0.24 / agents chat stores a string body or an array of string bodies
@@ -173,6 +199,144 @@ export async function readAssistantOutputText(
   const current = await host.inspect();
 
   return current?.messageId ? persisted(current.messageId) : text;
+}
+
+/** Reads a captured native segment range. `seq` is the native stream cursor,
+ * not a packed-body or websocket message number.
+ */
+export async function readAssistantOutputRange(
+  host: NativeOutputHost,
+  turnId: string,
+  from: number,
+  initialTextId: string | undefined,
+  signal: AbortSignal,
+): Promise<OutputRange | null> {
+  const persisted = async (messageId: string): Promise<OutputRange> => {
+    const message = await host.message(messageId);
+    const text =
+      message?.role === "assistant"
+        ? message.parts
+            .filter((part) => part.type === "text")
+            .map((part) => part.text ?? "")
+            .join("\n")
+            .slice(0, ASSISTANT_OUTPUT_POLICY.maxTextLength)
+        : "";
+    return {
+      streamId: `persisted:${turnId}:${messageId}`,
+      from: 0,
+      next: 0,
+      text,
+      lastTextId: undefined,
+      reset: true,
+    };
+  };
+
+  const submission = await host.inspect();
+  if (submission?.messageId) {
+    return persisted(submission.messageId);
+  }
+  if (!submission?.requestId || signal.aborted) {
+    return null;
+  }
+
+  host.flush();
+  const info = host.streamInfo(submission.requestId);
+  if (!info) {
+    return null;
+  }
+
+  const status = await host.streams.status(info.id);
+  if (!status) {
+    const current = await host.inspect();
+    return current?.messageId && !signal.aborted ? persisted(current.messageId) : null;
+  }
+  if (status.cursor > ASSISTANT_OUTPUT_POLICY.maxReplaySegments || from > status.cursor) {
+    throw new Error("Assistant output replay exceeds its segment limit.");
+  }
+  if (from === status.cursor) {
+    return {
+      streamId: info.id,
+      from,
+      next: from,
+      text: "",
+      lastTextId: initialTextId,
+      reset: from === 0,
+    };
+  }
+
+  let next = from;
+  let bytes = 0;
+  let text = "";
+  let lastTextId = initialTextId;
+  try {
+    for await (const batch of host.streams.readBatches(info.id, {
+      from,
+      batchSize: 32,
+      signal,
+    })) {
+      for (const segment of batch) {
+        if (segment.seq >= status.cursor) {
+          break;
+        }
+        if (segment.seq !== next) {
+          throw new Error("Assistant native output range contains a gap.");
+        }
+        next = segment.seq + 1;
+        const bodies = Array.isArray(segment.chunk) ? segment.chunk : [segment.chunk];
+        for (const body of bodies) {
+          if (typeof body !== "string") {
+            throw new Error("Unsupported native output segment.");
+          }
+          bytes += new TextEncoder().encode(body).byteLength;
+          if (bytes > ASSISTANT_OUTPUT_POLICY.maxReplayBytes) {
+            throw new Error("Assistant output range exceeds its byte limit.");
+          }
+          const chunk: unknown = JSON.parse(body);
+          if (
+            typeof chunk !== "object" ||
+            chunk === null ||
+            !("type" in chunk) ||
+            chunk.type !== "text-delta" ||
+            !("delta" in chunk) ||
+            typeof chunk.delta !== "string" ||
+            !("id" in chunk) ||
+            typeof chunk.id !== "string"
+          ) {
+            continue;
+          }
+          if (lastTextId !== undefined && lastTextId !== chunk.id) {
+            text += "\n";
+          }
+          lastTextId = chunk.id;
+          text = (text + chunk.delta).slice(0, ASSISTANT_OUTPUT_POLICY.maxTextLength);
+        }
+      }
+      if (next >= status.cursor) {
+        break;
+      }
+    }
+  } catch (error) {
+    const current = await host.inspect();
+    if (current?.messageId && !signal.aborted) {
+      return persisted(current.messageId);
+    }
+    throw error;
+  }
+  if (next !== status.cursor) {
+    const current = await host.inspect();
+    if (current?.messageId && !signal.aborted) {
+      return persisted(current.messageId);
+    }
+    throw new Error("Assistant native output range ended before its captured cursor.");
+  }
+  return {
+    streamId: info.id,
+    from,
+    next,
+    text,
+    lastTextId,
+    reset: from === 0,
+  };
 }
 
 async function ticketHash(ticket: string): Promise<string> {
@@ -423,5 +587,426 @@ export class AssistantOutput {
     }
 
     return execution;
+  }
+}
+
+type ThreadLease = AssistantOutputThreadScope & {
+  actorId: string;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+type ThreadReader = {
+  scope: AssistantOutputThreadScope & { actorId: string };
+  connectionId: string;
+  expiresAt: number;
+  controller: ReadableStreamDefaultController<Uint8Array>;
+  abort: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+  expiryTimer?: ReturnType<typeof setTimeout>;
+  running: boolean;
+  closed: boolean;
+  acknowledged: number;
+  waitingForAck: Promise<void> | null;
+  acknowledge: (() => void) | null;
+  turnId: string | null;
+  streamId: string | null;
+  cursor: number;
+  lastTextId: string | undefined;
+  lastFrame: AssistantOutputV2Frame | null;
+  terminalTurnId: string | null;
+  resetRequested: boolean;
+  wake?: () => void;
+};
+
+const threadLeaseSchema = assistantOutputThreadScopeSchema.extend({
+  actorId: z.string().min(1).max(256),
+});
+const threadOpenSchema = assistantOutputThreadScopeSchema.extend({
+  ticket: z.string().regex(/^[a-f0-9]{64}$/),
+  connectionId: z.string().regex(/^[a-f0-9]{32}$/),
+});
+/** Thread-scoped v2 output. It retains only bounded in-memory capabilities and
+ * native cursors; SQL remains the authority for turn status and publication.
+ */
+export class AssistantThreadOutput {
+  #leases = new Map<string, ThreadLease>();
+  #readers = new Map<string, ThreadReader>();
+  #wakes = new Set<() => void>();
+  #host: ThreadOutputHost;
+
+  constructor(host: ThreadOutputHost) {
+    this.#host = host;
+  }
+
+  async createLease(input: AssistantOutputThreadScope & { actorId: string }) {
+    const scope = threadLeaseSchema.parse(input);
+    await this.#authorizedThread(scope);
+
+    if (this.#leases.size >= maxLeases) {
+      throw new Error("Too many assistant output leases.");
+    }
+
+    const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const hash = await ticketHash(ticket);
+    if (this.#leases.size >= maxLeases) {
+      throw new Error("Too many assistant output leases.");
+    }
+
+    const expiresAt = Date.now() + ASSISTANT_OUTPUT_LEASE_MS;
+    const timer = setTimeout(() => this.#leases.delete(hash), ASSISTANT_OUTPUT_LEASE_MS);
+    this.#leases.set(hash, { ...scope, expiresAt, timer });
+
+    return { ticket, expiresAt: new Date(expiresAt).toISOString() };
+  }
+
+  async open(input: AssistantOutputThreadScope & { ticket: string; connectionId: string }) {
+    const scope = threadOpenSchema.parse(input);
+    const hash = await ticketHash(scope.ticket);
+    const lease = this.#leases.get(hash);
+    this.#leases.delete(hash);
+    if (lease) {
+      clearTimeout(lease.timer);
+    }
+    if (
+      !lease ||
+      lease.expiresAt <= Date.now() ||
+      lease.workspaceId !== scope.workspaceId ||
+      lease.threadId !== scope.threadId
+    ) {
+      throw new Error("Assistant output ticket is unavailable.");
+    }
+    await this.#authorizedThread(lease);
+    if (this.#readers.size >= maxReaders) {
+      throw new Error("Assistant output reader limit reached.");
+    }
+
+    const reader: ThreadReader = {
+      scope: { workspaceId: lease.workspaceId, threadId: lease.threadId, actorId: lease.actorId },
+      connectionId: scope.connectionId,
+      expiresAt: lease.expiresAt,
+      controller: undefined as unknown as ReadableStreamDefaultController<Uint8Array>,
+      abort: new AbortController(),
+      running: false,
+      closed: false,
+      acknowledged: 0,
+      waitingForAck: null,
+      acknowledge: null,
+      turnId: null,
+      streamId: null,
+      cursor: 0,
+      lastTextId: undefined,
+      lastFrame: null,
+      terminalTurnId: null,
+      resetRequested: false,
+    };
+    this.#readers.set(reader.connectionId, reader);
+    this.#armExpiry(reader);
+
+    const wake = () => {
+      if (!reader.closed && !reader.running) {
+        clearTimeout(reader.timer);
+        reader.timer = setTimeout(() => {
+          reader.timer = undefined;
+          void this.#pump(reader);
+        }, 0);
+      }
+    };
+    reader.wake = wake;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        reader.controller = controller;
+        this.#wakes.add(wake);
+        wake();
+      },
+      pull: wake,
+      cancel: () => this.#close(reader, false),
+    });
+    return stream;
+  }
+
+  async reauthorize(input: {
+    workspaceId: string;
+    threadId: string;
+    connectionId: string;
+    ticket: string;
+  }) {
+    const request = z
+      .object({
+        ...assistantOutputThreadScopeSchema.shape,
+        connectionId: z.string().regex(/^[a-f0-9]{32}$/),
+        ticket: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .strict()
+      .parse(input);
+    const reader = this.#readers.get(request.connectionId);
+    if (
+      !reader ||
+      reader.closed ||
+      reader.scope.workspaceId !== request.workspaceId ||
+      reader.scope.threadId !== request.threadId
+    ) {
+      throw new Error("Assistant output connection is unavailable.");
+    }
+
+    const hash = await ticketHash(request.ticket);
+    const lease = this.#leases.get(hash);
+    this.#leases.delete(hash);
+    if (lease) {
+      clearTimeout(lease.timer);
+    }
+    if (
+      !lease ||
+      lease.expiresAt <= Date.now() ||
+      lease.actorId !== reader.scope.actorId ||
+      lease.workspaceId !== reader.scope.workspaceId ||
+      lease.threadId !== reader.scope.threadId
+    ) {
+      throw new Error("Assistant output reauthorization is unavailable.");
+    }
+    if (reader.expiresAt <= Date.now()) {
+      this.#close(reader);
+      throw new Error("Assistant output connection has expired.");
+    }
+    await this.#authorizedThread(reader.scope);
+    reader.expiresAt = lease.expiresAt;
+    this.#armExpiry(reader);
+    return true;
+  }
+
+  async acknowledge(input: unknown) {
+    const ack = assistantOutputAckSchema.parse(input);
+    const reader = this.#readers.get(ack.connectionId);
+    if (!reader || reader.closed) {
+      return false;
+    }
+    const frame = reader.lastFrame;
+    if (
+      !frame ||
+      frame.type === "terminal" ||
+      frame.streamId !== ack.streamId ||
+      frame.turnId !== ack.turnId ||
+      frame.next !== ack.next
+    ) {
+      // Fully duplicated ACKs are harmless; partial or future ACKs cannot move
+      // the native cursor.
+      if (ack.next <= reader.acknowledged) {
+        return true;
+      }
+      throw new Error("Assistant output acknowledgement is out of sequence.");
+    }
+    reader.acknowledged = ack.next;
+    reader.acknowledge?.();
+    return true;
+  }
+
+  reset(connectionId: string) {
+    const reader = this.#readers.get(connectionId);
+    if (!reader || reader.closed) {
+      return false;
+    }
+    reader.resetRequested = true;
+    reader.acknowledged = 0;
+    reader.acknowledge?.();
+    return true;
+  }
+
+  wake(): void {
+    for (const wake of this.#wakes) {
+      wake();
+    }
+  }
+
+  async #authorizedThread(scope: AssistantOutputThreadScope & { actorId: string }) {
+    const result = await this.#host.thread(scope);
+    if (!result) {
+      throw new WorkspaceError("not_found", "Conversation output is unavailable.");
+    }
+    if (result && result.threadId !== scope.threadId) {
+      throw new Error("Assistant output scope changed.");
+    }
+    return result;
+  }
+
+  async #pump(reader: ThreadReader) {
+    if (reader.closed || reader.running || reader.waitingForAck) {
+      return;
+    }
+    if (reader.expiresAt <= Date.now()) {
+      this.#close(reader);
+      return;
+    }
+    reader.running = true;
+    try {
+      if (reader.resetRequested) {
+        reader.resetRequested = false;
+        reader.turnId = null;
+        reader.streamId = null;
+        reader.cursor = 0;
+        reader.lastTextId = undefined;
+        reader.lastFrame = null;
+        reader.terminalTurnId = null;
+      }
+      const current = await this.#authorizedThread(reader.scope);
+      if (reader.closed) {
+        return;
+      }
+      if (!current) {
+        throw new WorkspaceError("not_found", "Conversation output is unavailable.");
+      }
+      const turn = current.turn;
+      if (!turn) {
+        reader.timer = setTimeout(() => {
+          reader.timer = undefined;
+          void this.#pump(reader);
+        }, idleAuthorizationMs);
+        return;
+      }
+      if (reader.turnId && reader.turnId !== turn.id) {
+        reader.turnId = null;
+        reader.streamId = null;
+        reader.cursor = 0;
+        reader.lastTextId = undefined;
+        reader.terminalTurnId = null;
+      }
+      if (!reader.turnId) {
+        reader.turnId = turn.id;
+        reader.cursor = 0;
+        reader.streamId = null;
+        reader.lastTextId = undefined;
+        reader.terminalTurnId = null;
+      }
+
+      const terminal =
+        turn.status === "succeeded" ||
+        turn.status === "failed" ||
+        turn.status === "cancelled" ||
+        turn.status === "interrupted";
+      const range =
+        terminal && turn.status !== "succeeded"
+          ? null
+          : await this.#host.range(turn.id, reader.cursor, reader.lastTextId, reader.abort.signal);
+      if (reader.closed) {
+        return;
+      }
+      if (range) {
+        const streamChanged = reader.streamId !== range.streamId;
+        const reset = range.reset || streamChanged || reader.lastFrame === null;
+        const frame = assistantOutputV2FrameSchema.parse({
+          type: reset ? "reset" : "delta",
+          streamId: range.streamId,
+          turnId: turn.id,
+          from: reset ? 0 : reader.cursor,
+          next: range.next,
+          text: range.text,
+        });
+        if (range.next > reader.cursor || streamChanged || reader.lastFrame === null) {
+          this.#send(reader, frame);
+          reader.streamId = range.streamId;
+          reader.cursor = range.next;
+          reader.lastTextId = range.lastTextId;
+          await this.#waitForAck(reader, frame);
+        }
+      }
+      if (terminal && reader.terminalTurnId !== turn.id && !reader.closed) {
+        const terminal: AssistantOutputV2Frame = {
+          type: "terminal",
+          turnId: turn.id,
+          status: turn.status,
+        };
+        this.#send(reader, terminal);
+        reader.lastFrame = terminal;
+        reader.terminalTurnId = turn.id;
+        // Keep the socket open for the next turn; SQL terminal status never
+        // means that the thread subscription itself has ended.
+      }
+    } catch (error) {
+      const expected =
+        reader.abort.signal.aborted ||
+        (error instanceof WorkspaceError &&
+          ["forbidden", "not_found", "conflict"].includes(error.code));
+      reportDiagnostic({
+        operation: "assistant.output.thread",
+        outcome: expected ? "skipped" : "failed",
+        error,
+        scope: {
+          workspaceId: reader.scope.workspaceId,
+          operationId: reader.scope.threadId,
+          ...(reader.turnId ? { turnId: reader.turnId } : {}),
+        },
+        details: { stage: "reauthorize_or_read" },
+      });
+      this.#close(reader);
+    } finally {
+      reader.running = false;
+      if (!reader.closed && !reader.waitingForAck && !reader.timer) {
+        reader.timer = setTimeout(() => {
+          reader.timer = undefined;
+          void this.#pump(reader);
+        }, idleAuthorizationMs);
+      }
+    }
+  }
+
+  #send(reader: ThreadReader, frame: AssistantOutputV2Frame) {
+    const encoded = new TextEncoder().encode(
+      `${JSON.stringify(assistantOutputV2FrameSchema.parse(frame))}\n`,
+    );
+    if (
+      encoded.byteLength > ASSISTANT_OUTPUT_POLICY.maxFrameBytes ||
+      encoded.byteLength > ASSISTANT_OUTPUT_POLICY.maxQueuedBytes ||
+      (reader.controller.desiredSize ?? 0) <= 0
+    ) {
+      throw new Error("Assistant output observer is over its bounded frame queue.");
+    }
+    reader.controller.enqueue(encoded);
+    if (frame.type !== "terminal") {
+      reader.lastFrame = frame;
+    }
+  }
+
+  #waitForAck(reader: ThreadReader, frame: AssistantOutputV2Frame) {
+    if (frame.type === "terminal") {
+      return Promise.resolve();
+    }
+    reader.waitingForAck = new Promise<void>((resolve) => {
+      reader.acknowledge = resolve;
+    });
+    return reader.waitingForAck.finally(() => {
+      reader.waitingForAck = null;
+      reader.acknowledge = null;
+    });
+  }
+
+  #close(reader: ThreadReader, closeController = true) {
+    if (reader.closed) {
+      return;
+    }
+    reader.closed = true;
+    clearTimeout(reader.timer);
+    clearTimeout(reader.expiryTimer);
+    this.#readers.delete(reader.connectionId);
+    if (reader.wake) {
+      this.#wakes.delete(reader.wake);
+    }
+    reader.abort.abort();
+    reader.acknowledge?.();
+    if (closeController) {
+      try {
+        reader.controller.close();
+      } catch {
+        // A cancelled ReadableStream already owns its closed state.
+      }
+    }
+  }
+
+  #armExpiry(reader: ThreadReader) {
+    clearTimeout(reader.expiryTimer);
+    reader.expiryTimer = setTimeout(
+      () => this.#close(reader),
+      Math.max(0, reader.expiresAt - Date.now()),
+    );
   }
 }

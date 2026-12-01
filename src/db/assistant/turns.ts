@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import {
@@ -6,6 +6,7 @@ import {
   assistantHistoryInputSchema,
   type AssistantMessage,
   assistantMessageSchema,
+  assistantOutputThreadSchema,
   type AssistantThread,
   type AssistantTurn,
   openAssistantThreadSchema,
@@ -25,7 +26,7 @@ import {
   assistantTurns,
 } from "../assistant-schema";
 import type { Database } from "../repository";
-import { notes } from "../schema";
+import { notes, workspaceMemberships, workspaces } from "../schema";
 import { verifiedMemorySupersessions } from "./lineage";
 import { verifiedProfileSupersessions } from "./profile-lineage";
 import {
@@ -198,6 +199,124 @@ export function createTurnOperations(db: Database) {
 
         return rows.map(({ thread }) => publicThread(thread));
       });
+    },
+
+    async outputThread(principal: Principal, workspaceId: string, threadId: string) {
+      idSchema.parse(workspaceId);
+      idSchema.parse(threadId);
+      idSchema.parse(principal.id);
+
+      const [row] = await db
+        .select({
+          threadId: assistantThreads.id,
+          turnId: assistantTurns.id,
+          turnThreadId: assistantTurns.threadId,
+          turnStatus: assistantTurns.status,
+        })
+        .from(assistantThreads)
+        .innerJoin(
+          workspaceMemberships,
+          and(
+            eq(workspaceMemberships.workspaceId, workspaceId),
+            eq(workspaceMemberships.userId, principal.id),
+            isNull(workspaceMemberships.revokedAt),
+          ),
+        )
+        .innerJoin(workspaces, and(eq(workspaces.id, workspaceId), isNull(workspaces.deletedAt)))
+        .leftJoin(
+          notes,
+          and(eq(notes.workspaceId, workspaceId), eq(notes.id, assistantThreads.noteId)),
+        )
+        .leftJoin(
+          assistantTurns,
+          and(
+            eq(assistantTurns.workspaceId, workspaceId),
+            eq(assistantTurns.threadId, threadId),
+            eq(assistantTurns.actorId, principal.id),
+          ),
+        )
+        .where(
+          and(
+            eq(assistantThreads.workspaceId, workspaceId),
+            eq(assistantThreads.id, threadId),
+            eq(assistantThreads.actorId, principal.id),
+            or(
+              isNull(assistantThreads.noteId),
+              and(eq(notes.id, assistantThreads.noteId), isNull(notes.deletedAt)),
+            ),
+          ),
+        )
+        .orderBy(desc(assistantTurns.createdAt), desc(assistantTurns.id))
+        .limit(1);
+
+      return assistantOutputThreadSchema.parse(
+        row
+          ? {
+              threadId: row.threadId,
+              turn:
+                row.turnId && row.turnThreadId && row.turnStatus
+                  ? {
+                      id: row.turnId,
+                      threadId: row.turnThreadId,
+                      status: row.turnStatus,
+                    }
+                  : null,
+            }
+          : null,
+      );
+    },
+
+    async outputMessage(
+      principal: Principal,
+      workspaceId: string,
+      threadId: string,
+      turnId: string,
+    ): Promise<AssistantMessage | null> {
+      idSchema.parse(workspaceId);
+      idSchema.parse(threadId);
+      idSchema.parse(turnId);
+      idSchema.parse(principal.id);
+
+      const [row] = await db
+        .select({ message: assistantMessages })
+        .from(assistantMessages)
+        .innerJoin(
+          assistantThreads,
+          and(
+            eq(assistantThreads.workspaceId, workspaceId),
+            eq(assistantThreads.id, threadId),
+            eq(assistantThreads.actorId, principal.id),
+          ),
+        )
+        .innerJoin(
+          workspaceMemberships,
+          and(
+            eq(workspaceMemberships.workspaceId, workspaceId),
+            eq(workspaceMemberships.userId, principal.id),
+            isNull(workspaceMemberships.revokedAt),
+          ),
+        )
+        .innerJoin(workspaces, and(eq(workspaces.id, workspaceId), isNull(workspaces.deletedAt)))
+        .leftJoin(
+          notes,
+          and(
+            eq(notes.workspaceId, workspaceId),
+            eq(notes.id, assistantThreads.noteId),
+            isNull(notes.deletedAt),
+          ),
+        )
+        .where(
+          and(
+            eq(assistantMessages.workspaceId, workspaceId),
+            eq(assistantMessages.threadId, threadId),
+            eq(assistantMessages.turnId, turnId),
+            eq(assistantMessages.role, "assistant"),
+            or(isNull(assistantThreads.noteId), isNotNull(notes.id)),
+          ),
+        )
+        .limit(1);
+
+      return row ? publicMessage(row.message) : null;
     },
 
     async contextHistory(

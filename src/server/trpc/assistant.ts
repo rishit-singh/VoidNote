@@ -5,10 +5,13 @@ import { z } from "zod";
 import {
   assistantArtifactListItemSchema,
   assistantArtifactSchema,
+  assistantMessageSchema,
   assistantHistoryInputSchema,
   assistantHistorySchema,
   assistantOutputLeaseSchema,
+  assistantOutputMessageScopeSchema,
   assistantOutputScopeSchema,
+  assistantOutputThreadScopeSchema,
   assistantScopeSchema,
   assistantThreadSchema,
   assistantTurnSchema,
@@ -26,6 +29,7 @@ import { createConversationSummaryRepository } from "@/db/conversation-summaries
 import {
   assistantPolicy,
   createAssistantOutputLease,
+  createAssistantThreadOutputLease,
   notifyAssistantTurn,
 } from "@/server/assistant";
 import { captureTraceContext } from "@/telemetry/context";
@@ -54,6 +58,18 @@ export const assistantRouter = router({
     .input(assistantOutputScopeSchema)
     .output(assistantOutputLeaseSchema)
     .mutation(({ ctx, input }) => createAssistantOutputLease(ctx.principal, input)),
+  outputThreadLease: procedure
+    .input(assistantOutputThreadScopeSchema)
+    .output(assistantOutputLeaseSchema)
+    .mutation(({ ctx, input }) => createAssistantThreadOutputLease(ctx.principal, input)),
+  outputMessage: procedure
+    .input(assistantOutputMessageScopeSchema)
+    .output(assistantMessageSchema.nullable())
+    .query(({ ctx, input }) =>
+      repository((repo) =>
+        repo.outputMessage(ctx.principal, input.workspaceId, input.threadId, input.turnId),
+      ),
+    ),
   availability: procedure
     .input(assistantScopeSchema)
     .output(z.object({ enabled: z.boolean(), reason: z.string().nullable() }))

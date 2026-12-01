@@ -7,7 +7,7 @@ import {
   type Span,
 } from "@opentelemetry/api";
 import { captureAttributes } from "./capture";
-import { reportDiagnostic } from "./diagnostics";
+import { errorMetadata, reportDiagnostic } from "./diagnostics";
 
 // Next may insert unexported spans between the Worker and a procedure. Keep
 // the owning application span in the async OTel context across those layers.
@@ -62,6 +62,13 @@ export async function traceOperation<T>(name: string, work: () => Promise<T>): P
   } catch (error) {
     try {
       span.setStatus({ code: SpanStatusCode.ERROR });
+      const metadata = errorMetadata(error);
+      span.setAttributes(
+        captureAttributes({
+          "voidnote.error.code": metadata.errorCode,
+          "voidnote.error.causes": metadata.errorCauses,
+        }),
+      );
     } catch {
       // Preserve the domain error even if the telemetry provider fails.
     }

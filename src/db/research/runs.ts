@@ -17,6 +17,8 @@ import {
   type ResearchRunLookupCandidate,
   type ResearchRunLookupInput,
   researchRunLookupInputSchema,
+  type ResearchRunStatusCompact,
+  researchRunStatusSchemaCompact,
 } from "../../contracts/research/runs";
 import { type Principal, WorkspaceError } from "../../contracts/workspace";
 import { appendApplicationEvent } from "../activity";
@@ -249,24 +251,29 @@ async function detail(
   workspaceId: string,
   runId: string,
 ): Promise<ResearchRunDetail> {
-  const [run] = await tx
-    .select()
-    .from(researchRuns)
-    .where(and(eq(researchRuns.workspaceId, workspaceId), eq(researchRuns.id, runId)))
-    .limit(1);
+  const [run] = await details(tx, workspaceId, [runId]);
+  // details either resolves every requested identity or rejects the read.
 
-  if (!run) {
-    throw new WorkspaceError("not_found", "Research run not found.");
+  return run!;
+}
+
+async function details(tx: Transaction, workspaceId: string, runIds: string[]) {
+  if (runIds.length === 0) {
+    return [];
   }
 
-  const [questions, findings] = await Promise.all([
+  const [runs, questions, findings] = await Promise.all([
+    tx
+      .select()
+      .from(researchRuns)
+      .where(and(eq(researchRuns.workspaceId, workspaceId), inArray(researchRuns.id, runIds))),
     tx
       .select()
       .from(researchRunQuestions)
       .where(
         and(
           eq(researchRunQuestions.workspaceId, workspaceId),
-          eq(researchRunQuestions.runId, runId),
+          inArray(researchRunQuestions.runId, runIds),
         ),
       )
       .orderBy(asc(researchRunQuestions.ordinal)),
@@ -274,54 +281,75 @@ async function detail(
       .select()
       .from(researchRunFindings)
       .where(
-        and(eq(researchRunFindings.workspaceId, workspaceId), eq(researchRunFindings.runId, runId)),
+        and(
+          eq(researchRunFindings.workspaceId, workspaceId),
+          inArray(researchRunFindings.runId, runIds),
+        ),
       ),
   ]);
 
-  const byId = new Map(questions.map((question) => [question.id, question.question]));
+  const questionByRun = new Map<string, typeof questions>();
 
-  const mapped = findings.map((finding) => ({
-    id: finding.id,
-    questionId: finding.questionId,
-    question: byId.get(finding.questionId) ?? "",
-    outcome: finding.outcome,
-    statement: finding.statement,
-    classification: finding.classification,
-    explanation: finding.explanation,
-    citations: finding.citations,
-  }));
+  const findingsByRun = new Map<string, typeof findings>();
 
-  const quality = run.report?.quality ?? null;
+  for (const question of questions) {
+    questionByRun.set(question.runId, [...(questionByRun.get(question.runId) ?? []), question]);
+  }
 
-  const gaps = questions
-    .filter((question) => question.outcome === "pending" || question.outcome === "failed")
-    .map((question) => question.error ?? question.question);
+  for (const finding of findings) {
+    findingsByRun.set(finding.runId, [...(findingsByRun.get(finding.runId) ?? []), finding]);
+  }
 
-  const payload = run.payload as RequestResearchRun & {
-    factQuestions?: ResearchRunDetail["factRequests"];
-  };
+  return runIds.map((runId) => {
+    const run = runs.find((candidate) => candidate.id === runId);
 
-  return researchRunDetailSchema.parse({
-    id: run.id,
-    workspaceId,
-    noteId: run.noteId,
-    personId: run.personId,
-    personRevision: run.personRevision,
-    contactRevision: run.contactRevision,
-    factRequests: payload.factQuestions ?? [],
-    subquestions: payload.subquestions ?? [],
-    sourceUrls: payload.sourceUrls ?? [],
-    summaryOrigin: payload.summaryOrigin,
-    question: run.question,
-    status: run.status,
-    stage: run.stage,
-    report: run.report,
-    quality,
-    findings: mapped,
-    gaps,
-    error: run.error,
-    createdAt: run.createdAt.toISOString(),
-    updatedAt: run.updatedAt.toISOString(),
+    if (!run) {
+      throw new WorkspaceError("not_found", "Research run not found.");
+    }
+
+    const runQuestions = questionByRun.get(runId) ?? [];
+
+    const byId = new Map(runQuestions.map((question) => [question.id, question.question]));
+
+    const payload = run.payload as RequestResearchRun & {
+      factQuestions?: ResearchRunDetail["factRequests"];
+    };
+
+    const gaps = runQuestions
+      .filter((question) => question.outcome === "pending" || question.outcome === "failed")
+      .map((question) => question.error ?? question.question);
+
+    return researchRunDetailSchema.parse({
+      id: run.id,
+      workspaceId,
+      noteId: run.noteId,
+      personId: run.personId,
+      personRevision: run.personRevision,
+      contactRevision: run.contactRevision,
+      factRequests: payload.factQuestions ?? [],
+      subquestions: payload.subquestions ?? [],
+      sourceUrls: payload.sourceUrls ?? [],
+      summaryOrigin: payload.summaryOrigin,
+      question: run.question,
+      status: run.status,
+      stage: run.stage,
+      report: run.report,
+      quality: run.report?.quality ?? null,
+      findings: (findingsByRun.get(runId) ?? []).map((finding) => ({
+        id: finding.id,
+        questionId: finding.questionId,
+        question: byId.get(finding.questionId) ?? "",
+        outcome: finding.outcome,
+        statement: finding.statement,
+        classification: finding.classification,
+        explanation: finding.explanation,
+        citations: finding.citations,
+      })),
+      gaps,
+      error: run.error,
+      createdAt: run.createdAt.toISOString(),
+      updatedAt: run.updatedAt.toISOString(),
+    });
   });
 }
 
@@ -676,6 +704,126 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     });
   }
 
+  async function getStatus(
+    principal: Principal,
+    workspaceId: string,
+    runId: string,
+  ): Promise<ResearchRunStatusCompact> {
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const [run] = await tx
+        .select({
+          id: researchRuns.id,
+          question: researchRuns.question,
+          status: researchRuns.status,
+          stage: researchRuns.stage,
+          error: researchRuns.error,
+          updatedAt: researchRuns.updatedAt,
+        })
+        .from(researchRuns)
+        .where(and(eq(researchRuns.workspaceId, workspaceId), eq(researchRuns.id, runId)))
+        .limit(1);
+
+      if (!run) {
+        throw new WorkspaceError("not_found", "Research run not found.");
+      }
+
+      const questions = await tx
+        .select({
+          question: researchRunQuestions.question,
+          outcome: researchRunQuestions.outcome,
+          error: researchRunQuestions.error,
+        })
+        .from(researchRunQuestions)
+        .where(
+          and(
+            eq(researchRunQuestions.workspaceId, workspaceId),
+            eq(researchRunQuestions.runId, runId),
+          ),
+        )
+        .orderBy(asc(researchRunQuestions.ordinal));
+
+      return researchRunStatusSchemaCompact.parse({
+        ...run,
+        updatedAt: run.updatedAt.toISOString(),
+        gaps: questions
+          .filter((question) => question.outcome === "pending" || question.outcome === "failed")
+          .map((question) => question.error ?? question.question),
+      });
+    });
+  }
+
+  async function listCommandAcknowledgements(
+    principal: Principal,
+    workspaceId: string,
+    threadId: string,
+    operationIds: string[],
+  ) {
+    const boundedOperationIds = [...new Set(operationIds)].slice(0, 50);
+
+    if (boundedOperationIds.length === 0) {
+      return [];
+    }
+
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+
+      const rows = await tx
+        .select({
+          operationId: researchRunCommands.commandId,
+          runId: researchRunCommands.runId,
+          originTurnId: assistantTurns.id,
+          question: researchRuns.question,
+          status: researchRuns.status,
+          stage: researchRuns.stage,
+          updatedAt: researchRuns.updatedAt,
+        })
+        .from(researchRunCommands)
+        .innerJoin(
+          researchRuns,
+          and(
+            eq(researchRuns.workspaceId, researchRunCommands.workspaceId),
+            eq(researchRuns.id, researchRunCommands.runId),
+          ),
+        )
+        .innerJoin(
+          assistantTurns,
+          and(
+            eq(assistantTurns.workspaceId, researchRunCommands.workspaceId),
+            sql`${assistantTurns.id}::text = ${researchRunCommands.payload}->>'originTurnId'`,
+          ),
+        )
+        .innerJoin(
+          assistantThreads,
+          and(
+            eq(assistantThreads.workspaceId, assistantTurns.workspaceId),
+            eq(assistantThreads.id, assistantTurns.threadId),
+          ),
+        )
+        .where(
+          and(
+            eq(researchRunCommands.workspaceId, workspaceId),
+            eq(researchRunCommands.actorId, principal.id),
+            eq(researchRuns.actorId, principal.id),
+            eq(assistantTurns.actorId, principal.id),
+            eq(assistantThreads.actorId, principal.id),
+            eq(assistantThreads.id, threadId),
+            inArray(researchRunCommands.commandId, boundedOperationIds),
+          ),
+        );
+
+      const operationOrder = new Map(
+        boundedOperationIds.map((operationId, index) => [operationId, index]),
+      );
+
+      return rows.sort(
+        (left, right) =>
+          (operationOrder.get(left.operationId) ?? Number.MAX_SAFE_INTEGER) -
+          (operationOrder.get(right.operationId) ?? Number.MAX_SAFE_INTEGER),
+      );
+    });
+  }
+
   async function cancel(
     principal: Principal,
     workspaceId: string,
@@ -820,6 +968,98 @@ export function createResearchRunsRepository(db: Database | Transaction) {
     });
   }
 
+  async function listIds(
+    tx: Transaction,
+    principal: Principal,
+    workspaceId: string,
+    input: ResearchRunListInput,
+  ) {
+    const rows = await tx
+      .select({ id: researchRuns.id })
+      .from(researchRuns)
+      .where(
+        and(
+          eq(researchRuns.workspaceId, workspaceId),
+          eq(researchRuns.actorId, principal.id),
+          input.personId
+            ? or(
+                eq(researchRuns.personId, input.personId),
+                inArray(
+                  researchRuns.id,
+                  tx
+                    .select({ runId: summaryResearchTargets.runId })
+                    .from(summaryResearchTargets)
+                    .where(
+                      and(
+                        eq(summaryResearchTargets.workspaceId, workspaceId),
+                        eq(summaryResearchTargets.kind, "assignment"),
+                        sql`${summaryResearchTargets.personIds} @> ${JSON.stringify([input.personId])}::jsonb`,
+                      ),
+                    ),
+                ),
+              )
+            : undefined,
+          input.noteId ? eq(researchRuns.noteId, input.noteId) : undefined,
+          input.threadId
+            ? or(
+                inArray(
+                  researchRuns.originTurnId,
+                  tx
+                    .select({ id: assistantTurns.id })
+                    .from(assistantTurns)
+                    .innerJoin(
+                      assistantThreads,
+                      and(
+                        eq(assistantThreads.workspaceId, assistantTurns.workspaceId),
+                        eq(assistantThreads.id, assistantTurns.threadId),
+                      ),
+                    )
+                    .where(
+                      and(
+                        eq(assistantTurns.workspaceId, workspaceId),
+                        eq(assistantThreads.id, input.threadId),
+                      ),
+                    ),
+                ),
+                inArray(
+                  researchRuns.id,
+                  tx
+                    .select({ runId: researchRunCommands.runId })
+                    .from(researchRunCommands)
+                    .innerJoin(
+                      assistantTurns,
+                      and(
+                        eq(assistantTurns.workspaceId, researchRunCommands.workspaceId),
+                        sql`${assistantTurns.id}::text = ${researchRunCommands.payload}->>'originTurnId'`,
+                      ),
+                    )
+                    .where(
+                      and(
+                        eq(researchRunCommands.workspaceId, workspaceId),
+                        eq(researchRunCommands.actorId, principal.id),
+                        eq(assistantTurns.threadId, input.threadId),
+                      ),
+                    ),
+                ),
+              )
+            : undefined,
+          input.status === "active"
+            ? or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running"))
+            : input.status === "finished"
+              ? or(
+                  eq(researchRuns.status, "completed"),
+                  eq(researchRuns.status, "failed"),
+                  eq(researchRuns.status, "cancelled"),
+                )
+              : undefined,
+        ),
+      )
+      .orderBy(desc(researchRuns.createdAt), desc(researchRuns.id))
+      .limit(input.limit);
+
+    return rows.map((row) => row.id);
+  }
+
   async function list(
     principal: Principal,
     workspaceId: string,
@@ -829,86 +1069,83 @@ export function createResearchRunsRepository(db: Database | Transaction) {
 
     return db.transaction(async (tx) => {
       await authorize(tx, principal, workspaceId);
-      const rows = await tx
-        .select({ id: researchRuns.id })
-        .from(researchRuns)
-        .leftJoin(
-          assistantTurns,
-          and(
-            eq(assistantTurns.workspaceId, researchRuns.workspaceId),
-            eq(assistantTurns.id, researchRuns.originTurnId),
-          ),
-        )
-        .leftJoin(
-          assistantThreads,
-          and(
-            eq(assistantThreads.workspaceId, assistantTurns.workspaceId),
-            eq(assistantThreads.id, assistantTurns.threadId),
-          ),
-        )
-        .where(
-          and(
-            eq(researchRuns.workspaceId, workspaceId),
-            eq(researchRuns.actorId, principal.id),
-            input.personId
-              ? or(
-                  eq(researchRuns.personId, input.personId),
-                  inArray(
-                    researchRuns.id,
-                    tx
-                      .select({ runId: summaryResearchTargets.runId })
-                      .from(summaryResearchTargets)
-                      .where(
-                        and(
-                          eq(summaryResearchTargets.workspaceId, workspaceId),
-                          eq(summaryResearchTargets.kind, "assignment"),
-                          sql`${summaryResearchTargets.personIds} @> ${JSON.stringify([input.personId])}::jsonb`,
-                        ),
-                      ),
-                  ),
-                )
-              : undefined,
-            input.noteId ? eq(researchRuns.noteId, input.noteId) : undefined,
-            input.threadId
-              ? or(
-                  eq(assistantThreads.id, input.threadId),
-                  inArray(
-                    researchRuns.id,
-                    tx
-                      .select({ runId: researchRunCommands.runId })
-                      .from(researchRunCommands)
-                      .innerJoin(
-                        assistantTurns,
-                        and(
-                          eq(assistantTurns.workspaceId, researchRunCommands.workspaceId),
-                          sql`${assistantTurns.id}::text = ${researchRunCommands.payload}->>'originTurnId'`,
-                        ),
-                      )
-                      .where(
-                        and(
-                          eq(researchRunCommands.workspaceId, workspaceId),
-                          eq(researchRunCommands.actorId, principal.id),
-                          eq(assistantTurns.threadId, input.threadId),
-                        ),
-                      ),
-                  ),
-                )
-              : undefined,
-            input.status === "active"
-              ? or(eq(researchRuns.status, "queued"), eq(researchRuns.status, "running"))
-              : input.status === "finished"
-                ? or(
-                    eq(researchRuns.status, "completed"),
-                    eq(researchRuns.status, "failed"),
-                    eq(researchRuns.status, "cancelled"),
-                  )
-                : undefined,
-          ),
-        )
-        .orderBy(desc(researchRuns.createdAt), desc(researchRuns.id))
-        .limit(input.limit);
+      const ids = await listIds(tx, principal, workspaceId, input);
 
-      return Promise.all(rows.map((row) => detail(tx, workspaceId, row.id)));
+      return details(tx, workspaceId, ids);
+    });
+  }
+
+  async function listCompact(
+    principal: Principal,
+    workspaceId: string,
+    raw: ResearchRunListInput,
+  ): Promise<ResearchRunStatusCompact[]> {
+    const input = researchRunListInputSchema.parse(raw);
+
+    return db.transaction(async (tx) => {
+      await authorize(tx, principal, workspaceId);
+      const ids = await listIds(tx, principal, workspaceId, input);
+
+      if (!ids.length) {
+        return [];
+      }
+
+      const [runs, questions] = await Promise.all([
+        tx
+          .select({
+            id: researchRuns.id,
+            question: researchRuns.question,
+            status: researchRuns.status,
+            stage: researchRuns.stage,
+            error: researchRuns.error,
+            updatedAt: researchRuns.updatedAt,
+          })
+          .from(researchRuns)
+          .where(and(eq(researchRuns.workspaceId, workspaceId), inArray(researchRuns.id, ids))),
+        tx
+          .select({
+            runId: researchRunQuestions.runId,
+            question: researchRunQuestions.question,
+            outcome: researchRunQuestions.outcome,
+            error: researchRunQuestions.error,
+            ordinal: researchRunQuestions.ordinal,
+          })
+          .from(researchRunQuestions)
+          .where(
+            and(
+              eq(researchRunQuestions.workspaceId, workspaceId),
+              inArray(researchRunQuestions.runId, ids),
+            ),
+          )
+          .orderBy(asc(researchRunQuestions.ordinal)),
+      ]);
+
+      const gapsByRun = new Map<string, string[]>();
+
+      for (const question of questions) {
+        if (question.outcome === "pending" || question.outcome === "failed") {
+          gapsByRun.set(question.runId, [
+            ...(gapsByRun.get(question.runId) ?? []),
+            question.error ?? question.question,
+          ]);
+        }
+      }
+
+      const runById = new Map(runs.map((run) => [run.id, run]));
+
+      return ids.map((id) => {
+        const run = runById.get(id);
+
+        if (!run) {
+          throw new WorkspaceError("not_found", "Research run not found.");
+        }
+
+        return researchRunStatusSchemaCompact.parse({
+          ...run,
+          updatedAt: run.updatedAt.toISOString(),
+          gaps: gapsByRun.get(id) ?? [],
+        });
+      });
     });
   }
 
@@ -1878,8 +2115,11 @@ export function createResearchRunsRepository(db: Database | Transaction) {
   return {
     request,
     get,
+    getStatus,
+    listCommandAcknowledgements,
     lookup,
     list,
+    listCompact,
     cancel,
     acknowledgeCancellation,
     pendingDispatch,

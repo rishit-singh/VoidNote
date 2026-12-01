@@ -163,6 +163,17 @@ void test("source failures expose a static stage without raw upstream errors", a
   assert.equal(attributes.get("voidnote.source_error_code"), "source_tls_failed");
 });
 
+void test("database transport failures retain the driver code without query or host content", async (t) => {
+  const { mf, bodies } = start(t);
+  const response = await mf.dispatchFetch("https://app.test/connection-failure");
+  assert.equal(response.status, 503);
+  const body = bodies[0]!;
+  assert.doesNotMatch(body, /PRIVATE|credentials|parameters/);
+  const failure = spans(body).find((span) => span.name === "research.persistence.save-finding")!;
+  const attributes = new Map(failure.attributes.map(({ key, value }) => [key, value.stringValue]));
+  assert.equal(attributes.get("voidnote.error.cause_code"), "CONNECTION_CLOSED");
+});
+
 void test("HTTP source diagnostics export bounded metadata without response content", async (t) => {
   const { mf, bodies } = start(t);
   const response = await mf.dispatchFetch("https://app.test/source-http-error");

@@ -40,6 +40,7 @@ export class AssistantAgent extends ApplicationAssistantAgent {
   protected override createServices(): AssistantServices {
     const services: AssistantServices = {
       execution: (...args) => invoke("execution", args),
+      outputThread: (...args) => invoke("outputThread", args),
       beginTurn: (...args) => invoke("beginTurn", args),
       completeTurn: (...args) => invoke("completeTurn", args),
       failTurn: (...args) => invoke("failTurn", args),
@@ -47,6 +48,7 @@ export class AssistantAgent extends ApplicationAssistantAgent {
       isCancelled: (...args) => invoke("isCancelled", args),
       authorize: (...args) => invoke("authorize", args),
       history: (...args) => invoke("history", args),
+      researchCommandAcknowledgements: (...args) => invoke("researchCommandAcknowledgements", args),
       executeTool: (...args) => invoke("executeTool", args),
       admitModelRequest: (...args) => invoke("admitModelRequest", args),
     };

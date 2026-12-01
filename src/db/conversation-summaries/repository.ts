@@ -1,4 +1,16 @@
-import { and, asc, desc, eq, inArray, lte, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 
 import type { AssistantSource } from "../../contracts/assistant";
@@ -25,6 +37,7 @@ import { assistantMessages, assistantThreads, assistantTurns } from "../assistan
 import { conversationSummaryJobs, conversationSummaryScans } from "../conversation-summary-schema";
 import { inferenceReceipts } from "../inference-schema";
 import type { Database } from "../repository";
+import { notes, workspaceMemberships, workspaces } from "../schema";
 import { inferenceUsage } from "../usage-schema";
 
 export type Key = { workspaceId: string; threadId: string; jobId: string };
@@ -34,6 +47,20 @@ export type PendingKey = Key & {
 };
 
 type Job = typeof conversationSummaryJobs.$inferSelect;
+
+const summaryColumns = {
+  id: conversationSummaryJobs.id,
+  threadId: conversationSummaryJobs.threadId,
+  status: conversationSummaryJobs.status,
+  fromSequence: conversationSummaryJobs.fromSequence,
+  throughSequence: conversationSummaryJobs.throughSequence,
+  messageCount: conversationSummaryJobs.messageCount,
+  text: conversationSummaryJobs.text,
+  sources: conversationSummaryJobs.sources,
+  error: conversationSummaryJobs.error,
+  createdAt: conversationSummaryJobs.createdAt,
+  completedAt: conversationSummaryJobs.completedAt,
+};
 
 const MAX_SNAPSHOT_MESSAGES = 50;
 
@@ -57,7 +84,7 @@ function keyOf(job: Job): Key {
   return { workspaceId: job.workspaceId, threadId: job.threadId, jobId: job.id };
 }
 
-function publicSummary(job: Job): ConversationSummary {
+function publicSummary(job: Pick<Job, keyof typeof summaryColumns>): ConversationSummary {
   return conversationSummarySchema.parse({
     id: job.id,
     threadId: job.threadId,
@@ -324,7 +351,7 @@ export function createConversationSummaryRepository(db: Database) {
       await authorize(tx, principal, workspaceId);
       await requireThread(tx, principal, workspaceId, threadId);
       const [job] = await tx
-        .select()
+        .select(summaryColumns)
         .from(conversationSummaryJobs)
         .where(
           and(
@@ -355,27 +382,52 @@ export function createConversationSummaryRepository(db: Database) {
     ): Promise<ConversationSummary | null> {
       idSchema.parse(workspaceId);
       idSchema.parse(threadId);
-      const [thread] = await db
-        .select({ actorId: assistantThreads.actorId })
-        .from(assistantThreads)
-        .where(
-          and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
+      // Context is a read-only snapshot. Check live visibility and select its
+      // latest saved summary in one statement rather than holding a connection
+      // through an actor lookup and a second authorization transaction.
+      // Model admission/publication still recheck live authority at their effects.
+      const [row] = await db
+        .select(summaryColumns)
+        .from(conversationSummaryJobs)
+        .innerJoin(
+          assistantThreads,
+          and(
+            eq(assistantThreads.workspaceId, conversationSummaryJobs.workspaceId),
+            eq(assistantThreads.id, conversationSummaryJobs.threadId),
+            eq(assistantThreads.actorId, conversationSummaryJobs.actorId),
+          ),
         )
+        .innerJoin(
+          workspaceMemberships,
+          and(
+            eq(workspaceMemberships.workspaceId, assistantThreads.workspaceId),
+            eq(workspaceMemberships.userId, assistantThreads.actorId),
+            isNull(workspaceMemberships.revokedAt),
+          ),
+        )
+        .innerJoin(
+          workspaces,
+          and(eq(workspaces.id, assistantThreads.workspaceId), isNull(workspaces.deletedAt)),
+        )
+        .leftJoin(
+          notes,
+          and(
+            eq(notes.workspaceId, assistantThreads.workspaceId),
+            eq(notes.id, assistantThreads.noteId),
+            isNull(notes.deletedAt),
+          ),
+        )
+        .where(
+          and(
+            eq(assistantThreads.workspaceId, workspaceId),
+            eq(assistantThreads.id, threadId),
+            or(isNull(assistantThreads.noteId), isNotNull(notes.id)),
+          ),
+        )
+        .orderBy(desc(conversationSummaryJobs.throughSequence))
         .limit(1);
 
-      if (!thread) {
-        return null;
-      }
-
-      try {
-        return await latest({ id: thread.actorId, email: null }, workspaceId, threadId);
-      } catch (error) {
-        if (unavailable(error)) {
-          return null;
-        }
-
-        throw error;
-      }
+      return row ? publicSummary(row) : null;
     },
 
     async enqueueIdle(policyValue: ConversationSummaryPolicy, limit = 10): Promise<Key[]> {

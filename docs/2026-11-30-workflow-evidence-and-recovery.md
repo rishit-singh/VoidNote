@@ -100,6 +100,65 @@ Hosted delivery and acceptance remain separate from these local checks.
 Complete the authorized staging journey before claiming product acceptance.
 Chat acknowledgement and transport work remain subsequent slices.
 
+## Live staging findings and performance follow-up
+
+The citation-repair candidate shipped as `872a03e` through staging workflow
+`46545113664`, Cloudflare version `3b715499-7a9d-45b5-be91-b2eae6dd9884`.
+The one authorized saved Lex/George regeneration succeeded after browser
+disconnect and retained nine citation controls on reload. Its twelve automatic
+research runs are terminal: two answered, one partial, two insufficient-evidence,
+and seven failed. Completed/insufficient-evidence is a saved report quality, not
+an execution failure. Warning-callout presentation is deferred to the UI phase.
+
+Six runs failed during database access. The seventh, person-linked run
+`62328940-50aa-5ff6-a996-6a35a2f6cf20`, also encountered a database transport error:
+`retrieve_sources` returned `CONNECTION_CLOSED`, leaving no issued passages.
+Its initial and corrected candidates used a search-result URL as a passage ref.
+Saved Workflow outputs and the model trace establish that the citation rejection
+was correct; this is not evidence that valid issued excerpts are being rejected.
+No retry, repin or replacement research was submitted while diagnosing it.
+
+An Ask turn in trace `70eda15ed746046e5e5f3a63d6ee0f96` failed during its
+conversation-summary read (20.128 seconds). Its first terminal persistence
+attempt also failed (12.6 seconds); the saved SQL turn subsequently became failed.
+During automatic research, API mean/p95 latency rose from 1.201/3.034 seconds to
+4.9/19.7 seconds. Pool contention is supported by the timing and configuration,
+but a specific cause of every closed connection has not been established.
+
+Staging Hyperdrive's origin connection limit was raised from 5 to 15 on
+December 1 at approximately 01:18 UTC. The preceding database snapshot showed
+29 connections out of 60, three reserved slots, no idle transactions and no
+lock waiters. This is a soft pool limit, not an application concurrency guarantee.
+Caching remains disabled for authorized database reads.
+
+A bounded authenticated probe (six concurrent read routes, two rounds, no model
+calls) measured 3.834 seconds mean before the capacity change and 2.058 seconds
+afterward. Maximum latency fell from 7.974 to 5.833 seconds. This small sequential
+sample is diagnostic evidence, not a controlled load benchmark; research listing
+still took roughly 5–6 seconds before the query changes were deployed.
+
+The follow-up implementation targets the existing owners:
+
+- `db/research/runs.ts`: batch full list projections and add compact tool
+  list/status reads. Twenty-run full history uses four data queries rather than
+  sixty-one (authorization and transaction commands are additional).
+- `db/conversation-summaries/repository.ts`: one live-authorized context-summary
+  read; public reads select summary fields rather than immutable input messages
+  and private execution policy.
+- `db/connection.ts`: shared request/step-scoped lifecycle and bounded query-count,
+  first-dispatch/work/close telemetry. First dispatch includes caller preparation
+  and connection setup; it is not an exact pool-wait measurement.
+- Activity and research queries: stop historical inbox/terminal-run polling and
+  coalesce a research completion batch into one shared list invalidation.
+- Assistant history and output: receipt-backed continuity and native incremental
+  streaming are being integrated; their acceptance must be recorded separately.
+
+Supporting checks so far: 13 research repository tests on isolated PostgreSQL 17,
+22 conversation-summary/query-invalidation checks, and 20 Worker telemetry and
+real database-socket checks passed. The independent read-efficiency review found
+no blocker; its duplicated detail projection was consolidated. These results do
+not establish deployed streaming, fresh research success, or new personal memory.
+
 ## Remaining product acceptance
 
 - Exercise corrected-generation admission, a source change before inference,

@@ -24,7 +24,10 @@ import {
   type AssistantProfileMutation,
   assistantProfileMutationSchema,
 } from "../../contracts/assistant/lineage";
-import type { AssistantOutputScope } from "../../contracts/assistant/output";
+import type {
+  AssistantOutputScope,
+  AssistantOutputThreadScope,
+} from "../../contracts/assistant/output";
 import { conversationSummarySchema } from "../../contracts/conversation-summaries";
 import { WorkspaceError } from "../../contracts/workspace";
 import { createAgentTelemetry } from "../../telemetry/agent";
@@ -32,7 +35,13 @@ import { type TraceCarrier, withTraceContext } from "../../telemetry/context";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
 import { executionTrace } from "../../telemetry/execution";
 import { assistantModelEvidence } from "./evidence";
-import { AssistantOutput, readAssistantOutputText } from "./output";
+import { projectAssistantHistory } from "./history";
+import {
+  AssistantOutput,
+  AssistantThreadOutput,
+  readAssistantOutputRange,
+  readAssistantOutputText,
+} from "./output";
 import type {
   AssistantCompletion,
   AssistantExecution,
@@ -211,6 +220,7 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
   #contextLimitedStep = -1;
   #exporting: Promise<boolean> | null = null;
   #output: AssistantOutput | null = null;
+  #threadOutput: AssistantThreadOutput | null = null;
   #refreshedSkillVersion: string | null = null;
   #telemetry: ReturnType<typeof createAgentTelemetry>;
 
@@ -222,6 +232,33 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     input: AssistantOutputScope & { ticket: string },
   ): Promise<ReadableStream<Uint8Array>> {
     return this.#outputTransport().open(input);
+  }
+
+  async createThreadOutputLease(input: AssistantOutputThreadScope & { actorId: string }) {
+    return this.#threadOutputTransport().createLease(input);
+  }
+
+  async openAcceptedThreadOutput(
+    input: AssistantOutputThreadScope & { ticket: string; connectionId: string },
+  ) {
+    return this.#threadOutputTransport().open(input);
+  }
+
+  async reauthorizeThreadOutput(input: {
+    workspaceId: string;
+    threadId: string;
+    connectionId: string;
+    ticket: string;
+  }) {
+    return this.#threadOutputTransport().reauthorize(input);
+  }
+
+  async acknowledgeThreadOutput(input: unknown) {
+    return this.#threadOutputTransport().acknowledge(input);
+  }
+
+  async resetThreadOutput(connectionId: string) {
+    return this.#threadOutputTransport().reset(connectionId);
   }
 
   #outputTransport(): AssistantOutput {
@@ -249,9 +286,37 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
     return this.#output;
   }
 
+  #threadOutputTransport(): AssistantThreadOutput {
+    this.#threadOutput ??= new AssistantThreadOutput({
+      thread: (scope) =>
+        this.createServices().outputThread(
+          { id: scope.actorId, email: null },
+          scope.workspaceId,
+          scope.threadId,
+        ),
+      range: (turnId, from, lastTextId, signal) =>
+        readAssistantOutputRange(
+          {
+            streams: this.streams,
+            inspect: () => this.inspectSubmission(turnId),
+            streamInfo: (requestId) => this._resumableStream.latestStreamInfoForRequest(requestId),
+            flush: () => this._resumableStream.flushBuffer(),
+            message: (id) => this.session.getMessage(id),
+          },
+          turnId,
+          from,
+          lastTextId,
+          signal,
+        ),
+    });
+
+    return this.#threadOutput;
+  }
+
   override onChunk(): void {
     // Coalesced by the adapter, after Think has stored this native chunk.
     this.#output?.wake();
+    this.#threadOutput?.wake();
   }
 
   /** Main supplies application-owned service ports; no live database handle is
@@ -532,20 +597,38 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       policy.skillVersion === "assistant-skills-v5" ||
       policy.skillVersion === "assistant-skills-v6";
 
-    const priorMessages = history.filter(
+    const priorHistory = history.filter((message) => message.turnId !== input.turnId);
+    const priorMessages = priorHistory.filter(
       (message) =>
-        message.turnId !== input.turnId &&
-        (!summary || !coveredMessages.has(message.id) || (grounded && message.role === "user")),
+        !summary || !coveredMessages.has(message.id) || (grounded && message.role === "user"),
     );
+    const researchOperationIds = [
+      ...new Set(
+        priorHistory.flatMap((message) =>
+          message.tools
+            .filter((toolResult) => toolResult.name === "research_dispatch")
+            .map((toolResult) => toolResult.id),
+        ),
+      ),
+    ].slice(0, 50);
+    const acknowledgements =
+      researchOperationIds.length > 0
+        ? await services.researchCommandAcknowledgements(
+            execution.principal,
+            input.workspaceId,
+            execution.thread.id,
+            researchOperationIds,
+          )
+        : [];
+    await this.#checkActive(input.turnId);
 
     // History preserves conversational continuity, not current answer provenance.
     // Only evidence explicitly retrieved in this turn is published with its answer.
-    const messages = priorMessages.map((message) => ({
-      role: message.role,
-      content: grounded
-        ? message.text
-        : `[Historical conversation; not a current contact/profile read.]\n${message.text}\nHistorical source dependencies: ${JSON.stringify(message.sources)}`,
-    }));
+    const messages = projectAssistantHistory(
+      priorMessages,
+      acknowledgements,
+      policy.maxHistoryMessages,
+    );
 
     if (summary) {
       messages.unshift({
@@ -1029,6 +1112,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
   override async onChatResponse(result: ChatResponseResult): Promise<void> {
     this.#output?.wake();
+    this.#threadOutput?.wake();
     const active = this.state.active;
 
     if (!active || result.requestId !== active.requestId) {
@@ -1115,6 +1199,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     submission: ThinkSubmissionInspection,
   ): Promise<void> {
     this.#output?.wake();
+    this.#threadOutput?.wake();
     const active = this.state.active;
 
     if (!active || submission.submissionId !== active.turnId) {
@@ -1156,6 +1241,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     this.#assertIdentity(params, execution);
     await this.createServices().cancelTurn(params.workspaceId, params.turnId);
     this.#output?.wake();
+    this.#threadOutput?.wake();
 
     if (this.state.active?.turnId === params.turnId) {
       this.#updateActive({ cancelled: true });
@@ -1250,6 +1336,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       }
 
       this.#output?.wake();
+      this.#threadOutput?.wake();
 
       return true;
     } catch (error) {

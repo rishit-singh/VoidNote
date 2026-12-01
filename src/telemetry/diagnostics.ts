@@ -55,7 +55,7 @@ function safeCode(value: unknown): string | number | undefined {
   return undefined;
 }
 
-function errorMetadata(error: unknown): Record<string, unknown> {
+export function errorMetadata(error: unknown): Record<string, unknown> {
   try {
     if (typeof error !== "object" || error === null) {
       return typeof error === "string" ? { errorCategory: "Error" } : {};

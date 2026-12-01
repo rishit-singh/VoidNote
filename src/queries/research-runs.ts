@@ -2,6 +2,7 @@
 
 import { MutationObserver } from "@tanstack/react-query";
 
+import { queryPolicy } from "@/config/query";
 import type {
   ResearchRunDetail,
   ResearchRunListInput,
@@ -12,7 +13,6 @@ import { getQueryRuntime, type QueryRuntime } from "@/lib/query-runtime";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
 
 export const RESEARCH_RUN_ACTIVE_INTERVAL_MS = 5_000;
-export const RESEARCH_RUN_SAFETY_INTERVAL_MS = 20_000;
 
 export function isResearchRunActive(status: ResearchRunStatus | undefined) {
   return status === "queued" || status === "running";
@@ -25,12 +25,10 @@ export function researchRunQueryOptions(workspaceId: string, runId: string) {
     { workspaceId, runId },
     {
       enabled: !!workspaceId && !!runId && runtime.identity?.workspaceId === workspaceId,
-      staleTime: 0,
+      staleTime: queryPolicy.staleTimeMs,
       trpc: { abortOnUnmount: true },
       refetchInterval: (query) =>
-        isResearchRunActive(query.state.data?.status)
-          ? RESEARCH_RUN_ACTIVE_INTERVAL_MS
-          : RESEARCH_RUN_SAFETY_INTERVAL_MS,
+        isResearchRunActive(query.state.data?.status) ? RESEARCH_RUN_ACTIVE_INTERVAL_MS : false,
       refetchIntervalInBackground: false,
     },
   );
@@ -46,12 +44,12 @@ export function researchRunListQueryOptions(
     { workspaceId, ...input },
     {
       enabled: !!workspaceId && runtime.identity?.workspaceId === workspaceId,
-      staleTime: 0,
+      staleTime: queryPolicy.staleTimeMs,
       trpc: { abortOnUnmount: true },
       refetchInterval: (query) =>
         query.state.data?.some((run: ResearchRunDetail) => isResearchRunActive(run.status))
           ? RESEARCH_RUN_ACTIVE_INTERVAL_MS
-          : RESEARCH_RUN_SAFETY_INTERVAL_MS,
+          : false,
       refetchIntervalInBackground: false,
     },
   );

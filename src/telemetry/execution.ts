@@ -122,6 +122,28 @@ function safeCauseAttributes(error: unknown): Attribute[] {
   let current: unknown = error;
   let causeCount = 0;
   while (current instanceof Error && causeCount < MAX_ERROR_CAUSES) {
+    try {
+      const code: unknown = Reflect.get(current, "code");
+      if (
+        typeof code === "string" &&
+        (/^[A-Z0-9]{5}$/.test(code) ||
+          [
+            "CONNECTION_CLOSED",
+            "CONNECT_TIMEOUT",
+            "CONNECTION_ENDED",
+            "CONNECTION_DESTROYED",
+            "CONNECTION_WRITE",
+            "ECONNRESET",
+            "ECONNREFUSED",
+            "ETIMEDOUT",
+          ].includes(code))
+      ) {
+        const key = causeCount === 0 ? "voidnote.error.code" : "voidnote.error.cause_code";
+        attributes.set(key, text(key, code));
+      }
+    } catch {
+      // Do not inspect untrusted exception getters beyond bounded metadata.
+    }
     let cause: unknown;
     try {
       cause = Reflect.get(current, "cause");

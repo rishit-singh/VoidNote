@@ -84,6 +84,39 @@ export default {
             }),
             { headers: { "content-type": "application/x-ndjson" } },
           );
+        case "/thread-lease":
+          return Response.json(
+            await agent.createThreadOutputLease({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              actorId: url.searchParams.get("actorId") ?? scope.workspaceId,
+            }),
+          );
+        case "/thread-output":
+          return new Response(
+            await agent.openAcceptedThreadOutput({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              ticket: url.searchParams.get("ticket") ?? "",
+              connectionId: url.searchParams.get("connectionId") ?? "",
+            }),
+            { headers: { "content-type": "application/x-ndjson" } },
+          );
+        case "/thread-ack":
+          return Response.json(await agent.acknowledgeThreadOutput(await request.json()));
+        case "/thread-reauth":
+          return Response.json(
+            await agent.reauthorizeThreadOutput({
+              workspaceId: scope.workspaceId,
+              threadId: scope.threadId,
+              connectionId: url.searchParams.get("connectionId") ?? "",
+              ticket: url.searchParams.get("ticket") ?? "",
+            }),
+          );
+        case "/thread-reset":
+          return Response.json(
+            await agent.resetThreadOutput(url.searchParams.get("connectionId") ?? ""),
+          );
         case "/start":
           return Response.json(
             await agent.startTurn({ workspaceId: scope.workspaceId, turnId: scope.turnId }),

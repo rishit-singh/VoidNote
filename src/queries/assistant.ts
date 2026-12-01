@@ -6,11 +6,13 @@ import { queryPolicy } from "@/config/query";
 import {
   assistantOutputLeaseSchema,
   type AssistantOutputScope,
+  type AssistantOutputThreadScope,
   type AssistantThread,
   type AssistantTurn,
 } from "@/contracts/assistant";
 import { ApiError, asApiError, rpcCall } from "@/lib/api-error";
 import { getQueryRuntime, notifyQueryChange, type QueryRuntime } from "@/lib/query-runtime";
+import { isAssistantOutputConnected } from "@/queries/assistant-output";
 import {
   type AssistantCancellation,
   type AssistantRecoveryScope,
@@ -48,35 +50,98 @@ export async function requestAssistantOutputLease(
   }
 }
 
+export async function requestAssistantThreadOutputLease(
+  scope: AssistantOutputThreadScope,
+  runtime = getQueryRuntime(),
+) {
+  if (runtime !== getQueryRuntime() || runtime.identity?.workspaceId !== scope.workspaceId) {
+    throw new Error("The Assistant output session changed.");
+  }
+  const mutation = new MutationObserver(
+    runtime.queryClient,
+    runtime.trpc.assistant.outputThreadLease.mutationOptions({ retry: false, gcTime: 0 }),
+  );
+  try {
+    const lease = await rpcCall(() => mutation.mutate(scope));
+    if (runtime !== getQueryRuntime()) {
+      throw new Error("The Assistant output session changed.");
+    }
+    return assistantOutputLeaseSchema.parse(lease);
+  } finally {
+    mutation.reset();
+  }
+}
+
 /** Socket terminal hints refresh SQL-backed records; they never publish text. */
 export async function refreshAssistantOutput(
-  scope: AssistantOutputScope & { noteId: string },
+  scope: AssistantOutputScope & {
+    noteId: string;
+    status: "succeeded" | "failed" | "cancelled" | "interrupted";
+  },
   runtime = getQueryRuntime(),
 ) {
   if (runtime !== getQueryRuntime() || runtime.identity?.workspaceId !== scope.workspaceId) {
     return;
   }
 
-  const filters: QueryFilters[] = [
-    runtime.trpc.assistant.history.queryFilter({
-      workspaceId: scope.workspaceId,
-      threadId: scope.threadId,
-    }),
-    runtime.trpc.assistant.history.infiniteQueryFilter({
-      workspaceId: scope.workspaceId,
-      threadId: scope.threadId,
-    }),
-    runtime.trpc.assistant.artifacts.queryFilter({
-      workspaceId: scope.workspaceId,
-      noteId: scope.noteId,
-    }),
-  ];
-  await Promise.all(filters.map((filter) => runtime.queryClient.cancelQueries(filter)));
+  const input = {
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    turnId: scope.turnId,
+  };
+  const historyFilter = runtime.trpc.assistant.history.infiniteQueryFilter({
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+  });
+  await runtime.queryClient.cancelQueries(historyFilter);
   if (runtime !== getQueryRuntime()) {
     return;
   }
 
-  await Promise.all(filters.map((filter) => runtime.queryClient.invalidateQueries(filter)));
+  const message = await rpcCall(() => runtime.client.assistant.outputMessage.query(input));
+  if (runtime !== getQueryRuntime()) {
+    return;
+  }
+  const query = runtime.trpc.assistant.history.infiniteQueryOptions({
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    limit: 30,
+  });
+  runtime.queryClient.setQueryData(query.queryKey, (current) => {
+    if (!current) return current;
+    return {
+      ...current,
+      pages: current.pages.map((page, index) => {
+        const messages =
+          index !== 0 || !message
+            ? page.messages
+            : [...page.messages.filter((entry) => entry.id !== message.id), message].sort(
+                (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+              );
+        return {
+          ...page,
+          messages,
+          activeTurn: page.activeTurn?.id === scope.turnId ? null : page.activeTurn,
+          latestTurn:
+            page.latestTurn?.id === scope.turnId
+              ? { ...page.latestTurn, status: scope.status }
+              : page.latestTurn,
+        };
+      }),
+    };
+  });
+  if (
+    message?.tools.some((tool) => tool.name === "artifact_create" && tool.status === "succeeded")
+  ) {
+    const artifactFilter = runtime.trpc.assistant.artifacts.queryFilter({
+      workspaceId: scope.workspaceId,
+      noteId: scope.noteId,
+    });
+    await runtime.queryClient.cancelQueries(artifactFilter);
+    if (runtime === getQueryRuntime()) {
+      await runtime.queryClient.invalidateQueries(artifactFilter);
+    }
+  }
 }
 
 export function assistantAvailabilityQueryOptions(workspaceId: string) {
@@ -122,7 +187,10 @@ export function assistantHistoryQueryOptions(workspaceId: string, threadId: stri
       trpc: { abortOnUnmount: true },
       getNextPageParam: (page) => page.nextCursor ?? undefined,
       refetchInterval: (query) =>
-        isAssistantTurnActive(query.state.data?.pages[0]?.activeTurn) ? ACTIVE_INTERVAL_MS : false,
+        isAssistantTurnActive(query.state.data?.pages[0]?.activeTurn) &&
+        !isAssistantOutputConnected(runtime, { workspaceId, threadId })
+          ? ACTIVE_INTERVAL_MS
+          : false,
     },
   );
   const queryFn = options.queryFn;

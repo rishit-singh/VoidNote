@@ -1,10 +1,8 @@
 import "server-only";
 
 import { getCloudflareContext } from "@opennextjs/cloudflare";
-import postgres from "postgres";
-import { drizzle } from "drizzle-orm/postgres-js";
+import { withDatabaseConnection } from "./connection";
 import type { Database } from "./repository";
-import * as schema from "./schema";
 
 export type { Database } from "./repository";
 
@@ -34,19 +32,5 @@ function requestConnectionString(): string {
 
 /** One request owns one client; Hyperdrive owns the underlying remote pool. */
 export async function withDatabase<T>(work: (db: Database) => Promise<T>): Promise<T> {
-  const client = postgres(requestConnectionString(), {
-    max: 1,
-    fetch_types: false,
-    // Hyperdrive requires prepared statements with Postgres.js. Disabling them
-    // causes extra protocol discovery messages that transaction pooling cannot
-    // reliably handle (Cloudflare's Postgres.js guidance, October 2026).
-    prepare: true,
-    connect_timeout: 10,
-    idle_timeout: 20,
-  });
-  try {
-    return await work(drizzle(client, { schema }));
-  } finally {
-    await client.end({ timeout: 5 });
-  }
+  return withDatabaseConnection(requestConnectionString(), work);
 }

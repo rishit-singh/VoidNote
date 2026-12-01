@@ -10,7 +10,9 @@ import { assistantPolicySchema } from "../../src/config/assistant.ts";
 import {
   assistantOutputFrameSchema,
   assistantOutputLeaseSchema,
+  assistantOutputV2FrameSchema,
   type AssistantOutputFrame,
+  type AssistantOutputV2Frame,
 } from "../../src/contracts/assistant/output.ts";
 
 const workspaceId = "10000000-0000-4000-8000-000000000001";
@@ -94,6 +96,17 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
     }
     const args = z.array(z.unknown()).parse(await request.json());
     switch (url.pathname) {
+      case "/outputThread": {
+        const principal = z.object({ id: z.string() }).parse(args[0]);
+        if (executionUnavailable || principal.id !== actorId) {
+          return Response.json(null);
+        }
+
+        return Response.json({
+          threadId,
+          turn: { id: turnId, threadId, status },
+        });
+      }
       case "/execution":
         executionCalls++;
         if (executionCalls === 3) firstOutputCheck.resolve();
@@ -202,6 +215,17 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
 
     return mf.dispatchFetch(`https://fixture.test${path}?${query.toString()}`);
   }
+  async function threadRequest(
+    path: string,
+    extra: Record<string, string> = {},
+    body?: unknown,
+  ) {
+    const query = new URLSearchParams({ workspaceId, threadId, ...extra });
+    return mf.dispatchFetch(`https://fixture.test${path}?${query.toString()}`, {
+      method: body === undefined ? "GET" : "POST",
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  }
   async function lease() {
     const response = await request("/lease");
     assert.equal(response.status, 200);
@@ -232,6 +256,48 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
 
     return { next, cancel: () => reader.cancel() };
   }
+  async function threadLease() {
+    const response = await threadRequest("/thread-lease");
+    assert.equal(response.status, 200);
+    return assistantOutputLeaseSchema.parse(await response.json());
+  }
+  async function openThread(ticket?: string) {
+    const leaseResult = ticket ? null : await threadLease();
+    const credential = ticket ?? leaseResult!.ticket;
+    const connectionId = randomUUID().replaceAll("-", "");
+    const response = await threadRequest("/thread-output", {
+      ticket: credential,
+      connectionId,
+    });
+    assert.equal(response.status, 200);
+    assert.ok(response.body);
+    const reader = response.body.getReader();
+    let buffer = "";
+    const decoder = new TextDecoder();
+    async function next(): Promise<AssistantOutputV2Frame | null> {
+      while (!buffer.includes("\n")) {
+        const result = await reader.read();
+        if (result.done) return null;
+        buffer += decoder.decode(result.value, { stream: true });
+      }
+      const end = buffer.indexOf("\n");
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      return assistantOutputV2FrameSchema.parse(JSON.parse(line));
+    }
+    async function acknowledge(frame: AssistantOutputV2Frame) {
+      if (frame.type === "terminal") return;
+      const result = await threadRequest("/thread-ack", {}, {
+        type: "ack",
+        connectionId,
+        streamId: frame.streamId,
+        turnId: frame.turnId,
+        next: frame.next,
+      });
+      assert.equal(result.status, 200);
+    }
+    return { connectionId, next, acknowledge, cancel: () => reader.cancel() };
+  }
   function send(delta: Record<string, unknown>) {
     assert.ok(modelController);
     modelController.enqueue(
@@ -250,8 +316,11 @@ function fixture(t: TestContext, options: { rejectPublication?: boolean } = {}) 
 
   return {
     request,
+    threadRequest,
     lease,
+    threadLease,
     open,
+    openThread,
     send,
     finish,
     modelStarted: modelStarted.promise,
@@ -329,6 +398,55 @@ void test(
     assert.equal(await completed.next(), null);
     assert.equal(worker.counts().modelCalls, 1);
     assert.equal(worker.counts().admissions, 1);
+  },
+);
+
+void test(
+  "v2 streams native segment ranges, requires applied ACKs, and keeps a thread socket through SQL terminal",
+  { timeout: 20_000 },
+  async (t) => {
+    const worker = fixture(t);
+    const output = await worker.openThread();
+    try {
+      assert.equal((await worker.request("/start")).status, 200);
+      await worker.modelStarted;
+
+      worker.send({ content: "Hello" });
+      let first: AssistantOutputV2Frame | null;
+      do {
+        first = await output.next();
+        assert.ok(first);
+        if (first.type !== "terminal") await output.acknowledge(first);
+      } while (first.type === "reset" && !first.text);
+      assert.ok(first.type === "reset" || first.type === "delta");
+      assert.equal(first.text, "Hello");
+      assert.equal(first.from, 0);
+      assert.ok(first.next > first.from);
+
+      worker.send({ content: " world" });
+      const second = await output.next();
+      assert.ok(second);
+      assert.equal(second.type, "delta");
+      assert.equal(second.from, first.next);
+      assert.ok(second.next > second.from);
+      assert.equal(second.text, " world");
+      await output.acknowledge(second);
+
+      worker.finish();
+      await worker.published;
+      let terminal: AssistantOutputV2Frame | null;
+      do {
+        terminal = await output.next();
+        assert.ok(terminal);
+        if (terminal.type !== "terminal") await output.acknowledge(terminal);
+      } while (terminal.type !== "terminal");
+      assert.deepEqual(terminal, { type: "terminal", turnId, status: "succeeded" });
+      assert.equal(worker.counts().modelCalls, 1);
+      assert.equal(worker.counts().admissions, 1);
+      await output.cancel();
+    } finally {
+      await output.cancel();
+    }
   },
 );
 

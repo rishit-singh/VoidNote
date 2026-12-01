@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { it } from "node:test";
 import { QueryObserver, type QueryKey } from "@tanstack/react-query";
+import type { ActivityItem } from "../../src/contracts/activity";
 import {
   configureQueryIdentity,
   applyActivityChanges,
@@ -145,6 +146,50 @@ void it("research completion refreshes its run and task lists without invalidati
     );
   } finally {
     cache.clear();
+    configureQueryIdentity(() => null);
+    if (descriptor) Object.defineProperty(globalThis, "window", descriptor);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+void it("a research completion batch refreshes its shared task list only once", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+  const identity = { userId: randomUUID(), workspaceId: randomUUID(), epoch: 1 };
+  configureQueryIdentity(() => identity);
+  const runtime = getQueryRuntime();
+  const { workspaceId } = identity;
+  let reads = 0;
+  const observer = new QueryObserver(runtime.queryClient, {
+    queryKey: runtime.trpc.researchRuns.list.queryKey({ workspaceId, status: "all", limit: 20 }),
+    staleTime: Infinity,
+    initialData: 0,
+    queryFn: () => Promise.resolve(++reads),
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    const items: ActivityItem[] = Array.from({ length: 12 }, (_, index) => {
+      const runId = randomUUID();
+      return {
+        id: randomUUID(),
+        sequence: String(index + 1),
+        type: "research.completed",
+        title: "Research ready",
+        href: `/research/${runId}`,
+        executor: "workflow",
+        createdAt: new Date().toISOString(),
+        readAt: null,
+        noteId: null,
+        personId: null,
+        runId,
+      };
+    });
+    await applyActivityChanges(workspaceId, items, runtime);
+    assert.equal(reads, 1);
+    assert.equal(observer.getCurrentResult().data, 1);
+  } finally {
+    unsubscribe();
+    runtime.queryClient.clear();
     configureQueryIdentity(() => null);
     if (descriptor) Object.defineProperty(globalThis, "window", descriptor);
     else Reflect.deleteProperty(globalThis, "window");

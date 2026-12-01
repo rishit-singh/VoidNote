@@ -1,13 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 
 import {
   ASSISTANT_OUTPUT_LEASE_MS,
   ASSISTANT_OUTPUT_PROTOCOL,
   assistantOutputFrameSchema,
   assistantOutputLeaseSchema,
-  type AssistantOutputScope,
   type AssistantTurn,
 } from "@/contracts/assistant";
 import { ApiError, asApiError } from "@/lib/api-error";
@@ -16,8 +15,9 @@ import { reportDiagnostic } from "@/telemetry/diagnostics";
 import {
   isAssistantTurnActive,
   refreshAssistantOutput,
-  requestAssistantOutputLease,
+  requestAssistantThreadOutputLease,
 } from "@/queries/assistant";
+import { assistantOutputOwner } from "@/queries/assistant-output";
 
 const outputPolicy = {
   maxFrameCharacters: 400_000, // Includes worst-case JSON escaping of a 64,000-character snapshot.
@@ -229,6 +229,37 @@ function connectBrowserOutput(url: string, protocols: string[], handlers: Output
   };
 }
 
+function connectBrowserThreadOutput(
+  url: string,
+  protocols: string[],
+  handlers: {
+    open: () => void;
+    message: (data: unknown) => void;
+    error: () => void;
+    close: () => void;
+  },
+) {
+  const socket = new WebSocket(url, protocols);
+  const open = () => handlers.open();
+  const message = (event: MessageEvent<unknown>) => handlers.message(event.data);
+  socket.addEventListener("open", open);
+  socket.addEventListener("message", message);
+  socket.addEventListener("error", handlers.error);
+  socket.addEventListener("close", handlers.close);
+  return {
+    send: (data: string) => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(data);
+    },
+    close: () => {
+      socket.removeEventListener("open", open);
+      socket.removeEventListener("message", message);
+      socket.removeEventListener("error", handlers.error);
+      socket.removeEventListener("close", handlers.close);
+      socket.close();
+    },
+  };
+}
+
 export function useAssistantOutput({
   workspaceId,
   noteId,
@@ -244,39 +275,56 @@ export function useAssistantOutput({
 }) {
   const runtime = getQueryRuntime();
   const turnId = activeTurn?.id;
-  const active = isAssistantTurnActive(activeTurn) && activeTurn?.threadId === threadId;
-  // Owner identity also changes when disabled and re-enabled for the same turn.
-  // Old text is hidden synchronously during render, before effect cleanup runs.
-  const owner = useMemo(
+  const threadScope = useMemo(
     () =>
-      active && turnId && !disabled && runtime.identity?.workspaceId === workspaceId
-        ? { runtime, noteId, scope: { workspaceId, threadId, turnId } }
+      !disabled && runtime.identity?.workspaceId === workspaceId
+        ? { runtime, noteId, scope: { workspaceId, threadId } }
         : null,
-    [active, disabled, noteId, runtime, threadId, turnId, workspaceId],
+    [disabled, noteId, runtime, threadId, workspaceId],
   );
-  const [snapshot, setSnapshot] = useState<{
-    owner: NonNullable<typeof owner>;
-    text: string | null;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!owner || typeof WebSocket === "undefined") return;
-    return observeAssistantOutput({
-      scope: owner.scope,
-      origin: window.location.origin,
-      lease: () => requestAssistantOutputLease(owner.scope, owner.runtime),
-      connect: connectBrowserOutput,
+  const owner = useMemo(() => {
+    if (!threadScope) return null;
+    return assistantOutputOwner({
+      runtime: threadScope.runtime,
+      scope: threadScope.scope,
+      origin: typeof window === "undefined" ? "" : window.location.origin,
+      lease: () => requestAssistantThreadOutputLease(threadScope.scope, threadScope.runtime),
+      connect: connectBrowserThreadOutput,
       schedule: (callback, milliseconds) => {
         const timer = window.setTimeout(callback, milliseconds);
         return () => window.clearTimeout(timer);
       },
       now: Date.now,
-      isCurrent: () => getQueryRuntime() === owner.runtime,
-      onText: (text) => setSnapshot({ owner, text }),
-      onTerminal: () =>
-        refreshAssistantOutput({ ...owner.scope, noteId: owner.noteId }, owner.runtime),
+      isCurrent: () => getQueryRuntime() === threadScope.runtime,
+      onConnectionChange: (connected) => {
+        if (connected || getQueryRuntime() !== threadScope.runtime) return;
+        const filter = threadScope.runtime.trpc.assistant.history.infiniteQueryFilter({
+          workspaceId: threadScope.scope.workspaceId,
+          threadId: threadScope.scope.threadId,
+        });
+        void threadScope.runtime.queryClient.cancelQueries(filter).then(() => {
+          if (getQueryRuntime() === threadScope.runtime) {
+            return threadScope.runtime.queryClient.invalidateQueries(filter);
+          }
+        });
+      },
+      onTerminal: (completedTurnId, status) =>
+        refreshAssistantOutput(
+          {
+            ...threadScope.scope,
+            turnId: completedTurnId,
+            noteId: threadScope.noteId,
+            status,
+          },
+          threadScope.runtime,
+        ),
     });
-  }, [owner]);
+  }, [threadScope]);
 
-  return owner && snapshot?.owner === owner ? snapshot.text : null;
+  const text = useSyncExternalStore(
+    owner?.subscribe ?? (() => () => {}),
+    () => (owner && turnId ? owner.text(turnId) : null),
+    () => null,
+  );
+  return owner && turnId && isAssistantTurnActive(activeTurn) ? text : null;
 }

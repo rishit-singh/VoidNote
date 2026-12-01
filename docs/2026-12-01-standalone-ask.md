@@ -77,8 +77,22 @@ format. Note-v1 keys remain intact; standalone recovery is per user/workspace/th
 Corrupt discovery blocks new sends visibly, and pending/cancellation/prepare thread
 identities must match the recovery key.
 
-Local supporting checks and independent review are complete. Staging delivery is
-next. Catalog/schema checks do not establish actual model skill selection or report quality. Hosted
+Local supporting checks and independent review are complete. Staging CI run
+`46640989008` for commit `b8d37e3` passed format/lint/types, then stopped on one
+native-admission recovery assertion (expected one terminal completion immediately
+after reconciliation; observed zero). Its 349 other Worker checks passed, with one
+existing skip. Deployment did not run. The test now waits for the fixture's existing
+completion signal before asserting one completion and one model request, preserving
+the exact-ID/no-replay assertions. All 14 native-recovery tests pass locally; no
+application runtime change was needed. The full local Worker rerun used concurrency
+two after host resource pressure; its only remaining failures were database-backed
+tests because the isolated PostgreSQL server had stopped. After restarting that
+test cluster, all six affected database/Worker checks passed. All Worker cases now
+have passing local evidence, with the existing intentional skip retained.
+Previously passed database/auth/build/browser evidence remains valid for this
+test-only correction.
+
+Catalog/schema checks do not establish actual model skill selection or report quality. Hosted
 acceptance must inspect the real saved document, citations, reload behavior,
 usage receipts and pending research, with authorized model calls.
 

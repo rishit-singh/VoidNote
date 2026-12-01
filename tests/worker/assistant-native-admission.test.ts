@@ -596,6 +596,7 @@ void test(
     );
     worker.restoreExport();
     await worker.dispatch("/reconcile");
+    await bounded(worker.completionStarted, "reconciled terminal completion");
     assert.equal(worker.completions.length, 1);
     assert.equal(worker.models.length, 1);
   },

@@ -9,6 +9,11 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
 
 ## Start here
 
+- First, check which skills apply and load them before investigating, planning,
+  delegating, implementing, reviewing, or testing. Repeat when scope
+  changes. Load `change-with-confidence` for substantive changes and
+  `domain-first-stack` for cross-layer architecture or domain slices. The
+  project copies in `.opencode/skills/` are canonical.
 - Before substantive planning, architecture changes, or cross-layer implementation,
   load `grounded-implementation-planning`. Read the governing plans and trace the
   current contracts and consumers before claiming a capability is missing or
@@ -35,15 +40,37 @@ and the next action. Diagnostics and supporting tests are not full acceptance.
 - Preserve existing user changes. Do not commit, push, deploy, or rewrite applied
   migrations without authorization for that action.
 
+## Planning checks
+
+- Before adding custom logic, identify the caller and current owner. Check what
+  the installed library version already supports and use its native API where it
+  meets the contract. Add an adapter only for a concrete local requirement such
+  as authorization, a transaction or a runtime boundary.
+- Reuse existing scripts and CI entry points. Check their current discovery,
+  input assumptions, installed versions and exit behavior for drift. Fix the
+  owning script if it is stale and in scope; otherwise route the finding to its
+  owner. Age alone does not establish drift.
+- Before implementing a change to SQL or to how often an existing database
+  operation is called, record:
+  1. The user action or job → caller → repository operation, expected result,
+     and identity scope.
+  2. Expected page or batch sizes and how SQL round trips grow at the outer
+     operation, including per-item calls dispatched in parallel.
+  3. Predicates, joins, ordering and cursor columns, and how they match indexes
+     already in migrations (including partial predicates and unique constraints).
+     Justify new indexes with measured plan evidence and their write and migration costs.
+  4. The verification case: check result scope, ordering and coverage; measure
+     round trips across representative sizes and, for planner claims, inspect the
+     real parameterized query with normal planner settings on isolated test data.
+
+  If the change has no database path, record “No database path affected.”
+
 ## Modification and module conventions
 
 - Start with the simplest approach that meets the current requirement. Durability
   is required, not a justification for speculative machinery, repeated checks or
   extra persistence. Add complexity only for a demonstrated failure, measured
   bottleneck or explicit product requirement; state the evidence and tradeoff.
-- Load `change-with-confidence` for substantive fixes, modifications and refactors.
-  Load `domain-first-stack` for cross-layer architecture or domain slices. Canonical
-  instructions live in `.opencode/skills/`; the plan-directory copies are handoff records.
 - Use domain → responsibility consistently across contracts, server operations,
   persistence, queries, stores, UI, workflows and agents. Cohesive modules may be
   single files; multi-file modules expose explicit `index.ts` exports. Consumers
@@ -176,8 +203,12 @@ target as already implemented.
 - **Reconciler (normally the main agent):** verify scope/roadmap, define shared
   contracts, assign file ownership, integrate results and report actual status.
 - **Implementer:** complete a bounded slice and its focused verification.
-- **Reviewer/finalizer:** independently inspect substantive changes, check
-  integration/recovery, reconcile documentation and finalize authorized delivery.
+- **Independent reviewers:** use `standards-reviewer` for boundaries and
+  simplification and `correctness-reviewer` for behavior and recovery. Give them
+  the same candidate and collect separate findings before reconciling them.
+- **Test agent:** use `test-agent` for evidence from existing checks. It can
+  inspect fixtures during implementation; run against the integrated candidate
+  and recheck affected evidence if the inputs change.
 - Small isolated changes can stay with the main agent. Medium work usually needs
   one implementer plus main review. Cross-cutting work benefits from parallel,
   disjoint implementers and an independent reviewer. Start with 2–3 active agents;
@@ -185,12 +216,13 @@ target as already implemented.
 - Every handoff states goal, acceptance criteria, exclusions, existing findings,
   shared contracts, owned files, allowed actions, relevant tools/skills and checks.
 - Define contracts before parallel edits. One owner per shared file. The reconciler
-  owns dependency installation, builds, browser preview and deployments unless
-  explicitly delegated. Do not duplicate investigations or launch competing servers.
+  owns shared config, migrations, dependency installation, builds, browser
+  preview and deployments unless explicitly delegated. Route fixes to the file
+  owner and coordinate shared test databases and generated outputs.
 - Route tools by task: Paper/shadcn/browser for UI; repository/database/framework
   docs for data; Cloudflare/Wrangler for runtime; Logfire for telemetry; Nulldown
-  for hosted plans when applicable and authenticated. Load matching skills.
-  Verify actual tool availability; prompt guidance is not enforced tool isolation.
+  for hosted plans when applicable and authenticated. Verify actual tool
+  availability; prompt guidance is not enforced tool isolation.
 - Agents return changes, verification evidence, unresolved issues and integration
   needs. Route findings to their owner and rerun only affected checks.
 
@@ -206,17 +238,25 @@ target as already implemented.
   or silently grant a new allowance.
 - Production delivery belongs to `.github/workflows/ci.yml`: checked pushes to
   `main` deploy the tested build, record its commit/Cloudflare version and run a
-  health smoke test. PRs and manual workflow dispatch run checks only. Treat local
-  Wrangler deployment as an explicitly authorized recovery exception, not normal
-  delivery. Commit/push/merge authorization remains separate from implementation.
+  health smoke test. PRs and manual dispatch of CI run checks only. Manual
+  dispatch of [Staging](.github/workflows/staging.yml) can migrate and deploy.
+  Treat local Wrangler deployment as an explicitly authorized recovery exception,
+  not normal delivery. Commit/push/merge authorization remains separate from
+  implementation.
 
 - Use Node 24 and Bun; preserve `bun.lock`. Keep secrets out of commands/output.
+  Do not include local credential files in source searches.
 - Run checks appropriate to the change. For state work, prioritize request
   deduplication, hydration races, exact retries, pagination and account switching.
-  Use an isolated `TEST_DATABASE_URL`, never application data, for database tests.
-- Main commands: `bun run typecheck`, `bun run lint`, `bun run format:check`,
-  `bun run test:db`, `bun run build:worker`, `bun run test:e2e`.
-  Browser tests use the built Worker preview, not an unrelated dev server.
+  For database tests, confirm a dedicated empty `TEST_DATABASE_URL` and
+  coordinate its exclusive use; fixtures apply migrations and tear down tables.
+  Never fall back to application data.
+- Prefer `bun run check` for CI parity: it checks formatting, generates types
+  once, then runs module boundary checks, ESLint and TypeScript. For focused
+  verification, use `bun run format:check`, `bun run lint:modules`,
+  `bun run lint` or `bun run typecheck`.
+- Run `bun run test:db`, `bun run build:worker` and `bun run test:e2e` as
+  applicable. Browser tests use the built Worker preview, not an unrelated dev server.
 - Do not repeatedly run a full suite after focused fixes without a new reason.
   UI screenshots, mocked browser tests, real-provider checks and hosted acceptance
   are distinct evidence. Do not claim one establishes the others.

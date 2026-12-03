@@ -591,9 +591,14 @@ void describe("derived idle conversation summaries", () => {
     assert.ok(recovered.jobId);
   });
 
-  void it("uses bounded identity pages and indexed, explicitly scoped eligibility reads", async () => {
+  void it("uses bounded identity pages and indexed, explicitly scoped eligibility reads", async (t) => {
     const f = await fixture();
-    await messages(f, 60);
+    const acceptedThrough = 4000;
+    const newMessageCount = 60;
+    await messages(f, acceptedThrough);
+    await summaries.fail(await enqueue(f), "Fixture historical cutoff");
+    await messages(f, newMessageCount);
+
     const queries: Array<{ query: string; params: unknown[] }> = [];
     const observed = createConversationSummaryRepository(
       drizzle(sql, {
@@ -617,11 +622,13 @@ void describe("derived idle conversation summaries", () => {
     );
     const eligibility = historyReads.find(
       ({ query }) =>
-        query.startsWith('select "sequence", "created_at"') && query.includes('"thread_id" ='),
+        query.startsWith('select "sequence", "created_at" from "assistant_messages"') &&
+        query.includes('"thread_id" ='),
     );
     assert.ok(eligibility, "new-message eligibility must be one scoped, limited index read");
     assert.ok(eligibility.params.includes(f.workspaceId));
     assert.ok(eligibility.params.includes(f.thread.id));
+    assert.ok(eligibility.params.includes(acceptedThrough));
     assert.equal(eligibility.params.at(-1), policy.minNewMessages);
     const snapshotRead = historyReads.find(({ query }) => query.includes("octet_length"));
     assert.ok(snapshotRead);
@@ -633,6 +640,60 @@ void describe("derived idle conversation summaries", () => {
       assert.ok(typeof value === "string" || typeof value === "number");
       return value;
     });
+
+    const observePlan = async (label: string) => {
+      await sql`analyze assistant_messages`;
+      const [result] = await sql.unsafe<{ "QUERY PLAN": { Plan: { "Actual Rows": number } }[] }[]>(
+        `explain (analyze, buffers, format json) ${eligibility.query}`,
+        params,
+      );
+      const plan = result?.["QUERY PLAN"][0];
+      assert.equal(plan?.Plan["Actual Rows"], policy.minNewMessages);
+      const [row] = await sql<{ count: number }[]>`select count(*)::int from assistant_messages`;
+      t.diagnostic(
+        `${label}, ${row?.count} table rows; scoped messages=${acceptedThrough + newMessageCount}, ` +
+          `sequence>${acceptedThrough} matches ${newMessageCount}, limit=${policy.minNewMessages}: ${JSON.stringify(plan)}`,
+      );
+    };
+
+    await observePlan("Unforced baseline");
+
+    // Add competing rows both within the target workspace and across workspaces.
+    // Replay the same SELECT and binds so the additional histories are the variable.
+    const addSiblingThreads = async (owner: Fixture, counts: number[]) => {
+      for (const count of counts) {
+        const thread = await assistant.openThread(
+          owner.principal,
+          owner.workspaceId,
+          randomUUID(),
+          owner.note.id,
+        );
+        await messages({ ...owner, thread }, count);
+      }
+    };
+    const targetSiblingCounts = [2000, 2000, 2000, 2000];
+    const peerCount = 8;
+    const peerHistoryCount = 2000;
+    const peerSiblingCounts = [80, 80, 80, 80, 80];
+    await addSiblingThreads(f, targetSiblingCounts);
+    for (let index = 0; index < peerCount; index += 1) {
+      const peer = await fixture();
+      await messages(peer, peerHistoryCount);
+      await addSiblingThreads(peer, peerSiblingCounts);
+    }
+    await observePlan(
+      `Unforced skewed fixture: target workspace sibling thread sizes [${targetSiblingCounts.join(", ")}]; ` +
+        `${peerCount} peer workspaces with thread sizes [${[peerHistoryCount, ...peerSiblingCounts].join(", ")}]`,
+    );
+    const scopedMessages = await sql.unsafe<{ sequence: number }[]>(eligibility.query, params);
+    assert.deepEqual(
+      scopedMessages.map(({ sequence }) => sequence),
+      Array.from(
+        { length: policy.minNewMessages },
+        (_, index) => acceptedThrough + newMessageCount - index,
+      ),
+    );
+
     await sql.begin(async (tx) => {
       await tx`set local enable_seqscan=off`;
       const result = await tx.unsafe(`explain (format json) ${eligibility.query}`, params);

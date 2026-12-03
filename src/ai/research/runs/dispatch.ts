@@ -91,7 +91,9 @@ export async function dispatchResearchRun(
     return;
   }
 
-  if (researchRunPolicySchema.parse(work.policy).executionVersion === "research-workflow-v3") {
+  const { executionVersion } = researchRunPolicySchema.parse(work.policy);
+
+  if (executionVersion === "research-workflow-v3") {
     const binding = env.RESEARCH_INVESTIGATION_WORKFLOW;
 
     if (!binding) {
@@ -195,7 +197,7 @@ export async function dispatchResearchRun(
     return;
   }
 
-  if (researchRunPolicySchema.parse(work.policy).executionVersion === "research-agent-v2") {
+  if (executionVersion === "research-agent-v2") {
     if (!env.RESEARCH_AGENT) {
       throw new Error("Research Agent binding is unavailable.");
     }

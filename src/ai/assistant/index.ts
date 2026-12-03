@@ -1,4 +1,4 @@
-export { AssistantAgent, assistantAgentName } from "./agent";
+export { AssistantAgent, assistantAgentName } from "./runtime";
 export type {
   AssistantCompletion,
   AssistantExecution,
@@ -6,7 +6,7 @@ export type {
   AssistantToolContext,
   AssistantToolOutput,
   AssistantTurnInput,
-} from "./services";
+} from "./services/ports";
 export { assistantIdentity, assistantSkillVersions, loadAssistantSkills } from "./skills";
 export type { AssistantToolInput, AssistantToolName } from "./tools";
 export { assistantOperationId, assistantToolNames, assistantToolSchemas } from "./tools";

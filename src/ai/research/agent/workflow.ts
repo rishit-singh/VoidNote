@@ -19,11 +19,11 @@ import {
 import { type TraceCarrier, withTraceContext } from "../../../telemetry/context";
 import { reportDiagnostic } from "../../../telemetry/diagnostics";
 import { executionTrace } from "../../../telemetry/execution";
-import type { ResearchWorkflowAgent, ResearchWorkflowAgentEnvironment } from "./agent";
 import {
   researchWorkflowAssignmentPrompt,
   researchWorkflowCorrectionInstructions,
 } from "./instructions";
+import type { ResearchWorkflowAgent, ResearchWorkflowAgentEnvironment } from "./investigation";
 
 const MAX_FEEDBACK_CHARACTERS = 1000;
 

@@ -66,12 +66,15 @@ before(async () => {
           builder.onResolve({ filter: /.*/ }, (args) => {
             if (
               args.path === "test-boundaries" ||
-              ((args.importer.endsWith("/assistant-services.ts") ||
+              ((args.importer.endsWith("/assistant/services/implementation.ts") ||
                 args.importer.endsWith("/research/runs/dispatch.ts") ||
                 args.importer.endsWith("/server/research-runs.ts")) &&
                 (/\/db\/|\/telemetry\/|^agents$/.test(args.path) ||
                   [
-                    "./assistant-context",
+                    "../context/retrieval",
+                    "../../jobs",
+                    "../../research",
+                    "../../research/runs",
                     "./jobs",
                     "./research",
                     "./research/runs",

@@ -17,7 +17,7 @@ import {
 } from "../../contracts/assistant/output";
 import { WorkspaceError } from "../../contracts/workspace";
 import { reportDiagnostic } from "../../telemetry/diagnostics";
-import type { AssistantExecution } from "./services";
+import type { AssistantExecution } from "./services/ports";
 
 const mintSchema = assistantOutputScopeSchema.extend({ actorId: z.string().min(1).max(256) });
 

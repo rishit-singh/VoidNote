@@ -1038,7 +1038,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     await assert.rejects(s.command(command), code("not_found"));
   });
 
-  void it("paginates transcript100/history20/appearances20 with scoped cursors and bounded queries", async () => {
+  void it("paginates transcript100/history20/appearances20 with scoped cursors and bounded queries", async (t) => {
     const s = await fixture(
       Array.from({ length: 103 }, (_, i) => ({
         start: i,
@@ -1047,14 +1047,36 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
         text: `Speech ${i}`,
       })),
     );
+    // Two authorization reads, two scope/lock reads, and two batched page
+    // reads. The first read may also materialize the overlay in two statements.
+    const pageReadBudget = 6;
+    queryCount = 0;
     const page = await s.page();
+    const fullPageQueries = queryCount;
     assert.equal(page.items.length, 100);
     assert.ok(page.nextCursor);
+    assert.ok(
+      fullPageQueries > 0 && fullPageQueries <= pageReadBudget + 2,
+      `full transcript page made ${fullPageQueries} queries`,
+    );
+
     queryCount = 0;
     const tail = await s.page(page.nextCursor);
+    const tailQueries = queryCount;
     assert.equal(tail.items.length, 3);
     assert.equal(tail.nextCursor, null);
-    assert.ok(queryCount <= 8, `transcript made ${queryCount} queries`);
+    assert.ok(
+      tailQueries > 0 && tailQueries <= pageReadBudget,
+      `transcript tail made ${tailQueries} queries`,
+    );
+    assert.deepEqual(
+      [...page.items, ...tail.items].map((item) => item.sequence),
+      Array.from({ length: 103 }, (_, i) => i),
+    );
+    t.diagnostic(
+      `Transcript statements: ${fullPageQueries} for ${page.items.length} items on first read; ${tailQueries} for ${tail.items.length} items on tail.`,
+    );
+
     const other = await newRun(s);
     await assert.rejects(other.page(page.nextCursor), code("invalid_cursor"));
     await assert.rejects(s.page("not-a-cursor"), code("invalid_cursor"));

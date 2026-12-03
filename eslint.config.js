@@ -26,8 +26,9 @@ const qualityFiles = [
   "src/hooks/{use-note-autosave,use-workspace-queries,use-transcript-corrections}.ts",
 ];
 
+// The resolved checker owns its adopted modules; this still covers the earlier notes/people rule.
 const domainImports = {
-  regex: "^@/(contracts|server|db|queries|stores|components)/(notes|people|analysis)/",
+  regex: "^@/(contracts|server|db|queries|stores|components)/(notes|people)/",
   message: "Import the domain's public entry point; internal files use sibling imports.",
 };
 

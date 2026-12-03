@@ -90,18 +90,11 @@ Next-only UI iteration and does not run the background Workflow bindings.
 ### Checks and Cloudflare preview
 
 ```bash
-bun run format:check
-bun run lint
-bun run typecheck
-bun run test:worker
-bun run test:auth
-bun run build:worker
-bun run deploy:check
-bunx --no-install playwright install chromium
-bun run test:e2e
+bun run check
 ```
 
-`test:e2e` starts its own built app in local Cloudflare `workerd`, not `next dev`.
+See the [testing guide](docs/development/testing.md) for the Worker, database,
+auth, and browser checks, including Chromium and WebKit setup.
 For authenticated manual development, use `dev:local` as described above.
 
 For offline Summary evaluation, run `bun run eval:summary --list` or
@@ -174,14 +167,9 @@ Open a pull request. If you break something in style, we might even keep it.
 
 ## Docs
 
-- [Saved notes and people setup](docs/2026-11-13-02-saved-notes-and-people.md)
-- [Current foundation setup](docs/2026-11-13-01-foundation.md)
-- [Re-entry index](docs/2026-05-16-01-project-index.md)
-- [Codebase map](docs/2026-05-16-02-codebase-map.md)
-- [Runtime and data flow](docs/2026-05-16-03-runtime-and-data-flow.md)
-- [Product and design approach](docs/2026-05-16-04-product-and-design-approach.md)
-- [Project history](docs/2026-05-16-05-project-history.md)
-- [Upgrade backlog](docs/2026-05-16-06-upgrade-backlog.md)
+- [Engineering documentation](docs/README.md)
+- [Engineering walkthrough](docs/architecture/engineering-walkthrough.md)
+- [Architecture by subsystem](docs/architecture/README.md)
 
 ## License
 

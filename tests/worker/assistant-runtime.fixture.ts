@@ -47,7 +47,6 @@ export class AssistantAgent extends ApplicationAssistantAgent {
       failTurn: (...args) => invoke("failTurn", args),
       cancelTurn: (...args) => invoke("cancelTurn", args),
       isCancelled: (...args) => invoke("isCancelled", args),
-      authorize: (...args) => invoke("authorize", args),
       history: (...args) => invoke("history", args),
       researchCommandAcknowledgements: async (...args) => {
         const records = await invoke<

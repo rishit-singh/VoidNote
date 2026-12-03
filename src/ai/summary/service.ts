@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 import type { Principal } from "../../contracts/workspace";
-import { loadSummaryResearchSource } from "../../db/analysis/repository";
+import { loadSummaryResearchSource } from "../../db/analysis";
 import { createUsageRepository } from "../../db/usage";
 import type { ContextReference } from "../context";
 import { contextReferenceSchema, readSummarySnapshot, validateSummaryContext } from "../context";

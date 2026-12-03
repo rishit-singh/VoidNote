@@ -1,0 +1,25 @@
+# Agent architecture
+
+Think supplies the Assistant's native submission, inspection, session, model
+loop, tool calls, and cancellation. The application supplies the command
+identity, live authority, policy, evidence, and canonical persistence around
+those primitives. Workflow-driven domains use their own durable step boundaries.
+The Worker binds these implementations in [one entry point](../../worker.ts).
+
+| Domain                 | Entry and runtime                                                                                                                                                                                                       | Definition and context                                                                                                                                                                                                      | Publication and recovery                                                                                                                                                                               |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Assistant              | [`assistant.send`](../../src/server/trpc/assistant.ts) → [`acceptAssistantTurn`](../../src/server/assistant.ts) → [Think runtime](../../src/ai/assistant/runtime.ts)                                                    | [policy decoder](../../src/config/assistant.ts), [versioned tools](../../src/ai/assistant/tools/index.ts), [skills](../../src/ai/assistant/skills/index.ts), [context readers](../../src/ai/assistant/context/retrieval.ts) | [SQL admission](../../src/db/assistant/admission.ts), [final publication](../../src/db/assistant/turns.ts), [Worker composition and usage](../../src/ai/assistant-runtime.ts), DO-local reconciliation |
+| Recording Summary      | [dispatch](../../src/ai/summary/dispatch.ts) → [Workflow](../../src/ai/summary/workflow.ts) → [Summary agent](../../src/ai/summary/agent.ts)                                                                            | [policy](../../src/ai/runtime/policy.ts), [preparation](../../src/ai/summary/preparation.ts), [instructions](../../src/ai/summary/instructions.ts), [structured output](../../src/ai/summary/output.ts)                     | [application service](../../src/ai/summary/service.ts), [analysis repository](../../src/db/analysis/repository.ts); failure and usage are explicit                                                     |
+| Research               | [run dispatch](../../src/ai/research/runs/dispatch.ts) → [Investigation Workflow](../../src/ai/research/agent/workflow.ts) → [agent](../../src/ai/research/agent/investigation.ts)                                      | [selection policy](../../src/config/research-runs.ts), [context](../../src/ai/research/agent/context.ts), [tool contract](../../src/ai/research/agent/tools.ts)                                                             | [publication transaction](../../src/db/research/agent-publication.ts), [operations](../../src/db/research/agent-operations.ts), recorded compatibility pins                                            |
+| Conversation Summaries | [idle scanner and dispatch](../../src/ai/conversation-summaries/dispatch.ts) → [Workflow](../../src/ai/conversation-summaries/workflow.ts) → [checkpointed execution](../../src/ai/conversation-summaries/execution.ts) | [prompt](../../src/ai/conversation-summaries/prompt.ts), [model wiring](../../src/ai/conversation-summaries/runtime.ts), pinned message sources                                                                             | [SQL jobs and summary](../../src/db/conversation-summaries/repository.ts), checkpoint settlement/publication recovery                                                                                  |
+
+Runtime selection for new work differs from decoding a saved pin. Assistant
+policy chooses `assistant-skills-v8` for new turns, but resolves historical
+schemas and skills for earlier turns. Research dispatch reads the saved lane,
+even after environment defaults change. Summary uses the output contract
+selected for its job. These compatibility paths can share execution machinery
+without sharing the meaning of a versioned prompt, tool input, or output.
+
+See the [module conventions](../development/module-conventions.md) for the
+dependency rules and vocabulary. See [events and reconciliation](events-and-reconciliation.md)
+for how background entry points relate to one another.

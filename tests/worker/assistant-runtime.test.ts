@@ -208,8 +208,6 @@ function fixture(
         return Response.json(options.researchAcknowledgements ?? []);
       case "/contextSummary":
         return Response.json(options.contextSummary ?? null);
-      case "/authorize":
-        return Response.json(null);
       case "/isCancelled":
         beforeSubmit.resolve();
         await releaseBeforeSubmit.promise;
@@ -2008,7 +2006,6 @@ void test("model and tool boundaries avoid redundant execution reloads", async (
   const count = (name: string) => worker.serviceCalls.filter((call) => call === name).length;
   // Start + two history boundaries + two per model + one serialized tool boundary.
   assert.equal(count("/execution"), 8);
-  assert.equal(count("/authorize"), 0);
   // Before initial submission and before final publication only.
   assert.equal(count("/isCancelled"), 2);
   assert.equal(count("/admitModelRequest"), 2);

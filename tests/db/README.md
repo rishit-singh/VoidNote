@@ -4,7 +4,7 @@ Run against a **dedicated, empty PostgreSQL database** whose name contains a
 `test` segment (for example `voidnote_test`):
 
 ```sh
-TEST_DATABASE_URL=postgresql://voidnote_test:voidnote_test@127.0.0.1:55432/voidnote_test bun test tests/db
+TEST_DATABASE_URL=postgresql://voidnote_test:voidnote_test@127.0.0.1:55432/voidnote_test bun run test:db
 bunx --no-install tsc --project tsconfig.db-tests.json --noEmit
 ```
 

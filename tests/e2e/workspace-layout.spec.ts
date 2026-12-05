@@ -290,6 +290,9 @@ for (const viewport of [
     const region = page.getByRole("region", { name: "Note content", exact: true });
     const transcript = page.getByRole("tabpanel", { name: "Transcript", exact: true });
     await expect(transcript.getByText(/^Passage 32\./)).toBeVisible();
+    await expect(transcript.getByRole("heading", { name: "Transcript", exact: true })).toHaveCount(
+      0,
+    );
     const titleBox = await box(title);
     const actions = page.getByRole("button", { name: "Note actions", exact: true });
     const actionsBox = await box(actions);
@@ -299,6 +302,8 @@ for (const viewport of [
     const recorder = page.getByRole("region", { name: "Audio recorder", exact: true });
     await expect(page.getByRole("button", { name: "Play audio", exact: true })).toBeEnabled();
     const recorderBox = await box(recorder);
+    const tabBarBox = await box(page.getByRole("tablist", { name: "Note content", exact: true }));
+    expect(recorderBox.x).toBeCloseTo(tabBarBox.x, 0);
     await wheelOverflow(page, region);
     await scrollToEnd(region);
     const more = transcript.getByRole("button", { name: "Load more", exact: true });
@@ -457,7 +462,8 @@ for (const width of [390, 1100, 1101]) {
     await page.setViewportSize({ width, height: 640 });
     await page.goto("/profiles");
     const list = page.getByRole("complementary", { name: "Profiles", exact: true });
-    await expect(list.getByRole("link")).toHaveCount(35);
+    const profileLinks = list.getByRole("link", { name: /^Speaker \d+$/ });
+    await expect(profileLinks).toHaveCount(35);
     const heading = page.getByRole("heading", { name: "Profiles", exact: true });
     const headingBox = await box(heading);
     const search = page.getByRole("searchbox", { name: "Search profiles", exact: true });
@@ -467,23 +473,33 @@ for (const width of [390, 1100, 1101]) {
     const more = list.getByRole("button", { name: "Load more profiles", exact: true });
     await expect(more).toBeInViewport({ ratio: 1 });
     await more.click();
-    await expect(list.getByRole("link")).toHaveCount(36);
+    await expect(profileLinks).toHaveCount(36);
     await scrollToEnd(list);
-    await expect(list.getByRole("link").last()).toBeInViewport({ ratio: 1 });
+    await expect(profileLinks.last()).toBeInViewport({ ratio: 1 });
     await expectStationary(heading, headingBox);
     await expectStationary(search, searchBox);
     await expectContained(page);
-    await list.getByRole("link").last().click();
+    await profileLinks.last().click();
     await expect(page).toHaveURL(new RegExp(`/profiles/${people[35]!.id}$`));
-    await expect(page.getByLabel("Display name", { exact: true })).toHaveValue(
+    const details = page.getByRole("region", { name: "Profile pane", exact: true });
+    const detailHeading = details.getByRole("heading", {
+      name: people[35]!.displayName,
+      exact: true,
+    });
+    await expect(detailHeading).toBeVisible();
+    await expect(details.getByRole("tab", { name: "Research" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await details.getByRole("tab", { name: "Recordings" }).click();
+    await expect(details.getByRole("region", { name: "Recording appearances" })).toBeVisible();
+    await details.getByRole("button", { name: "Edit profile", exact: true }).click();
+    await expect(details.getByLabel("Display name", { exact: true })).toHaveValue(
       people[35]!.displayName,
     );
-    const details = page.getByRole("region", { name: "Profile pane", exact: true });
     await details.evaluate(async (element) => {
       await Promise.all(element.getAnimations().map((animation) => animation.finished));
     });
-    const detailHeading = page.getByRole("heading", { name: people[35]!.displayName, exact: true });
-    const detailHeadingBox = await box(detailHeading);
     if (width <= 1100) {
       await expect(list).toBeHidden();
       await expect(search).toBeHidden();
@@ -506,7 +522,7 @@ for (const width of [390, 1100, 1101]) {
     await expect(
       details.getByRole("button", { name: "Delete profile", exact: true }),
     ).toBeInViewport({ ratio: 1 });
-    await expectStationary(detailHeading, detailHeadingBox);
+    await expect(detailHeading).toBeInViewport();
     await expectContained(page);
     if (width === 1101) await attachLayout(page, "desktop-profiles-independent-scroll");
   });

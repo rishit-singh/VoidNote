@@ -180,7 +180,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
         )}
         <RecordingController noteId={noteId ?? undefined} />
         <aside
-          className="flex min-h-0 flex-[0_0_224px] flex-col gap-6 overflow-y-auto border-r border-vn-divider bg-vn-sidebar px-4 pb-5 pt-7 [@media(max-width:760px)]:hidden"
+          className="flex min-h-0 flex-[0_0_224px] flex-col gap-8 overflow-y-auto border-r border-vn-divider bg-vn-sidebar px-4 py-9 [@media(max-height:760px)]:gap-6 [@media(max-height:760px)]:py-5 [@media(max-width:760px)]:hidden"
           aria-label="Primary navigation"
         >
           <Link
@@ -271,7 +271,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
           </div>
         </aside>
         <main
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [--note-column-width:800px] [&:has([data-note-wide])]:[--note-column-width:1104px]"
           id="main-content"
           aria-label={
             pathname.startsWith("/my-profile")

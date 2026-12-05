@@ -55,6 +55,9 @@ for (const viewport of [
     await page.getByRole("link", { name: "Profiles", exact: true }).first().click();
     await expect(page).toHaveURL(/\/profiles$/);
     await page.getByRole("link", { name: /Alex Rivera/ }).click();
+    await expect(page.getByRole("heading", { name: "Alex Rivera", exact: true })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("profile-reader.png"), fullPage: true });
+    await page.getByRole("button", { name: "Edit profile", exact: true }).click();
     await expect(page.getByLabel("Display name", { exact: true })).toHaveValue("Alex Rivera");
     expect(
       (await page.getByLabel("Description", { exact: true }).boundingBox())?.width,
@@ -80,21 +83,26 @@ for (const width of [760, 761, 1100, 1101]) {
         profile: {
           path: `/profiles/${person.id}`,
           destination: "/profiles",
-          ready: "Display name",
+          ready: null,
         },
         settings: { path: "/settings", destination: "/", ready: null },
       }[routeType];
       await page.setViewportSize({ width, height: 640 });
       await page.goto(route.path);
       if (route.ready) await expect(page.getByLabel(route.ready, { exact: true })).toBeVisible();
-      else await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+      else if (routeType === "profile") {
+        await expect(
+          page.getByRole("heading", { name: person.displayName, exact: true }),
+        ).toBeVisible();
+      } else
+        await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
       const back = page.getByRole("main").getByRole("link", {
         name: /Back to/,
         includeHidden: true,
       });
       await expect(back).toHaveCount(1);
       await expect(back).toHaveAttribute("href", route.destination);
-      if (width <= 760) {
+      if (width <= (routeType === "profile" ? 1100 : 760)) {
         await expect(back).toBeInViewport({ ratio: 1 });
         await back.click();
       } else {

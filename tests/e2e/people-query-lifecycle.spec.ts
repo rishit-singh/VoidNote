@@ -7,6 +7,7 @@ test("profile acknowledgement preserves full content and newer typing while refr
   const description = "Full description beyond the list preview. ".repeat(80);
   const person = workspace.seedPerson({ displayName: "Before", description });
   await page.goto(`/profiles/${person.id}`);
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await expect(page.getByLabel("Description", { exact: true })).toHaveValue(description);
 
   let releaseSave!: () => void;
@@ -68,6 +69,7 @@ test("replayed profile receipt cannot restore a later deletion with refresh bloc
   const person = workspace.seedPerson({ displayName: "Before deletion" });
   await page.goto(`/profiles/${person.id}`);
   workspace.nextMutation = "lost-response";
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await page.getByLabel("Display name", { exact: true }).fill("Committed name");
   await page.getByRole("button", { name: "Save profile", exact: true }).click();
   await expect(page.getByRole("button", { name: "Retry pending change" })).toBeVisible();
@@ -102,6 +104,7 @@ test("profile deletion leaves the list immediately after acknowledgement", async
 }) => {
   const person = workspace.seedPerson({ displayName: "Delete without refresh" });
   await page.goto(`/profiles/${person.id}`);
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await expect(page.getByLabel("Display name", { exact: true })).toHaveValue(person.displayName);
   let release!: () => void;
   const held = new Promise<void>((resolve) => {

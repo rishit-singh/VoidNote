@@ -1,6 +1,7 @@
 "use client";
-import { Fragment, useRef, useState } from "react";
+import { Fragment, useMemo, useRef, useState } from "react";
 import { Play, Scissors, Undo2 } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
 import { useNoteStore } from "@/stores/use-note-store";
 import { useTranscriptCorrections } from "@/hooks/use-transcript-corrections";
 import type { CorrectedTurn } from "@/contracts/transcript-corrections";
@@ -50,6 +51,8 @@ export function TranscriptEditor(props: Props) {
 }
 function ScopedTranscriptEditor({ noteId, runId, onSeek }: Props) {
   const api = useTranscriptCorrections(noteId, runId);
+  const passages = useMemo(() => groupTranscriptPassages(api.turns), [api.turns]);
+  const reducedMotion = useReducedMotion();
   const [editing, setEditing] = useState<{
     turn: CorrectedTurn;
     range?: SpeechRange;
@@ -119,11 +122,9 @@ function ScopedTranscriptEditor({ noteId, runId, onSeek }: Props) {
       ref={heading}
       tabIndex={-1}
       aria-label="Corrected transcript"
-      className="flex min-w-0 flex-col gap-6"
+      className="flex min-w-0 flex-col gap-4"
     >
-      <div className="flex justify-end">
-        <TranscriptDownload noteId={noteId} runId={runId} disabled={locked} />
-      </div>
+      <TranscriptDownload noteId={noteId} runId={runId} disabled={locked} />
       {!editing && recovery}
       {api.receipt && !api.pending && (
         <div role="status" className="flex items-center gap-2 text-meta text-muted-foreground">
@@ -158,108 +159,123 @@ function ScopedTranscriptEditor({ noteId, runId, onSeek }: Props) {
         </Alert>
       )}
       {api.loading && !api.turns.length && (
-        <Skeleton className="h-24 w-full" aria-label="Loading transcript" />
+        <div role="status" aria-label="Loading transcript">
+          <Skeleton className="h-24 w-full" />
+        </div>
       )}
       {!api.loading && !api.readError && !api.turns.length && (
         <p className="text-body text-muted-foreground">No speech was detected.</p>
       )}
-      <ol className="flex flex-col gap-8" aria-label="Timestamped transcript">
-        {groupTranscriptPassages(api.turns).map((passage) => {
-          const turn = passage.turns[0]!;
-          return (
-            <li key={passage.id} className="flex flex-col gap-2">
-              <div className="flex flex-wrap items-center gap-2">
+      {passages.length > 0 && (
+        <motion.ol
+          className="m-0 flex list-none flex-col gap-[30px] p-0 [@media(max-width:760px)]:gap-7"
+          aria-label="Timestamped transcript"
+          initial={reducedMotion === false ? { opacity: 0 } : false}
+          animate={{ opacity: 1 }}
+          transition={{ duration: reducedMotion === false ? 0.16 : 0 }}
+        >
+          {passages.map((passage) => {
+            const turn = passage.turns[0]!;
+            return (
+              <li
+                key={passage.id}
+                className="grid grid-cols-[60px_minmax(0,1fr)] items-start gap-x-4 gap-y-2 [@media(max-width:760px)]:grid-cols-[minmax(0,1fr)_auto] [@media(max-width:760px)]:gap-x-2"
+              >
                 <Button
                   variant="ghost"
                   size="sm"
+                  className="col-start-1 row-start-1 h-7 justify-self-start gap-1 p-0 text-[12px] font-normal leading-5 tabular-nums [@media(max-width:760px)]:col-start-2 [@media(max-width:760px)]:min-h-11"
                   disabled={!onSeek}
                   aria-label={`Play at ${transcriptTimestamp(turn.startSeconds)}`}
                   onClick={() => onSeek?.(turn.startSeconds, turn.recordingId)}
                 >
-                  <Play />
+                  <Play data-icon="inline-start" />
                   {transcriptTimestamp(turn.startSeconds)}
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={locked}
-                  aria-label={`Assign speaker at ${transcriptTimestamp(turn.startSeconds)}: ${identity(turn)}`}
-                  onClick={(event) => {
-                    initiator.current = event.currentTarget;
-                    setEditing({ turn, turns: passage.turns, endSeconds: passage.endSeconds });
-                  }}
-                >
-                  <span className="max-w-48 truncate">{identity(turn)}</span>
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="ml-auto"
-                  disabled={locked}
-                  title="Select speech"
-                  aria-label={`Select speech at ${transcriptTimestamp(turn.startSeconds)}`}
-                  onClick={(event) => {
-                    initiator.current = event.currentTarget;
-                    setEditing({ turn, range: estimatedRange(turn, 0, turn.text.length) });
-                  }}
-                >
-                  <Scissors />
-                </Button>
-              </div>
-              {passage.turns.length === 1 ? (
-                <p
-                  tabIndex={0}
-                  className="select-text whitespace-pre-wrap break-words text-body"
-                  onPointerUp={(event) => selectText(turn, event.currentTarget)}
-                  onKeyUp={(event) => {
-                    if (event.key === "Shift") selectText(turn, event.currentTarget);
-                  }}
-                >
-                  {turn.text}
-                </p>
-              ) : (
-                <p className="select-text whitespace-pre-wrap break-words text-body">
-                  {passage.turns.map((segment, index) => (
-                    <Fragment key={segment.id}>
-                      {index > 0 && " "}
-                      <span
-                        tabIndex={locked ? -1 : 0}
-                        role="button"
-                        aria-disabled={locked}
-                        aria-label={`Select speech at ${transcriptTimestamp(segment.startSeconds)}`}
-                        className="cursor-text rounded-sm focus-visible:outline focus-visible:outline-ring"
-                        onPointerUp={(event) => selectText(segment, event.currentTarget)}
-                        onClick={(event) => {
-                          if (locked || !window.getSelection()?.isCollapsed) return;
-                          initiator.current = event.currentTarget;
-                          setEditing({
-                            turn: segment,
-                            range: estimatedRange(segment, 0, segment.text.length),
-                          });
-                        }}
-                        onKeyUp={(event) => {
-                          if (event.key === "Shift") selectText(segment, event.currentTarget);
-                        }}
-                        onKeyDown={(event) => {
-                          if (locked || (event.key !== "Enter" && event.key !== " ")) return;
-                          event.preventDefault();
-                          initiator.current = event.currentTarget;
-                          setEditing({
-                            turn: segment,
-                            range: estimatedRange(segment, 0, segment.text.length),
-                          });
-                        }}
-                      >
-                        {segment.text}
-                      </span>
-                    </Fragment>
-                  ))}
-                </p>
-              )}
-            </li>
-          );
-        })}
-      </ol>
+                <div className="col-start-2 row-start-1 flex min-w-0 items-center justify-between gap-2 [@media(max-width:760px)]:col-start-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 min-w-0 justify-start p-0 text-[13px] font-medium leading-5 [@media(max-width:760px)]:min-h-11"
+                    disabled={locked}
+                    aria-label={`Assign speaker at ${transcriptTimestamp(turn.startSeconds)}: ${identity(turn)}`}
+                    onClick={(event) => {
+                      initiator.current = event.currentTarget;
+                      setEditing({ turn, turns: passage.turns, endSeconds: passage.endSeconds });
+                    }}
+                  >
+                    <span className="min-w-0 truncate">{identity(turn)}</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="size-7 shrink-0 [@media(max-width:760px)]:size-11"
+                    disabled={locked}
+                    title="Select speech"
+                    aria-label={`Select speech at ${transcriptTimestamp(turn.startSeconds)}`}
+                    onClick={(event) => {
+                      initiator.current = event.currentTarget;
+                      setEditing({ turn, range: estimatedRange(turn, 0, turn.text.length) });
+                    }}
+                  >
+                    <Scissors />
+                  </Button>
+                </div>
+                {passage.turns.length === 1 ? (
+                  <p
+                    tabIndex={0}
+                    className="col-start-2 m-0 select-text whitespace-pre-wrap break-words text-[15px] leading-[27px] [@media(max-width:760px)]:col-span-2 [@media(max-width:760px)]:col-start-1"
+                    onPointerUp={(event) => selectText(turn, event.currentTarget)}
+                    onKeyUp={(event) => {
+                      if (event.key === "Shift") selectText(turn, event.currentTarget);
+                    }}
+                  >
+                    {turn.text}
+                  </p>
+                ) : (
+                  <p className="col-start-2 m-0 select-text whitespace-pre-wrap break-words text-[15px] leading-[27px] [@media(max-width:760px)]:col-span-2 [@media(max-width:760px)]:col-start-1">
+                    {passage.turns.map((segment, index) => (
+                      <Fragment key={segment.id}>
+                        {index > 0 && " "}
+                        <span
+                          tabIndex={locked ? -1 : 0}
+                          role="button"
+                          aria-disabled={locked}
+                          aria-label={`Select speech at ${transcriptTimestamp(segment.startSeconds)}`}
+                          className="cursor-text rounded-sm focus-visible:outline focus-visible:outline-ring"
+                          onPointerUp={(event) => selectText(segment, event.currentTarget)}
+                          onClick={(event) => {
+                            if (locked || !window.getSelection()?.isCollapsed) return;
+                            initiator.current = event.currentTarget;
+                            setEditing({
+                              turn: segment,
+                              range: estimatedRange(segment, 0, segment.text.length),
+                            });
+                          }}
+                          onKeyUp={(event) => {
+                            if (event.key === "Shift") selectText(segment, event.currentTarget);
+                          }}
+                          onKeyDown={(event) => {
+                            if (locked || (event.key !== "Enter" && event.key !== " ")) return;
+                            event.preventDefault();
+                            initiator.current = event.currentTarget;
+                            setEditing({
+                              turn: segment,
+                              range: estimatedRange(segment, 0, segment.text.length),
+                            });
+                          }}
+                        >
+                          {segment.text}
+                        </span>
+                      </Fragment>
+                    ))}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </motion.ol>
+      )}
       {api.cursor && (
         <Button variant="link" disabled={api.loading} onClick={() => void api.refresh(api.cursor!)}>
           Load more

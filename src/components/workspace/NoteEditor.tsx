@@ -184,15 +184,13 @@ export function NoteEditor({
 
   return (
     <section
-      className={cn(
-        "vn-content-enter mx-auto flex min-h-0 min-w-0 w-full max-w-[960px] flex-1 flex-col overflow-hidden px-14 pb-6 [@media(max-width:760px)]:px-6 [@media(max-width:760px)]:pb-4 [@media(max-height:600px)]:!py-3 [@media(max-height:480px)]:!py-1",
-        assistantOpen && wideLayout && "max-w-none px-8",
-      )}
+      className="vn-content-enter mx-auto flex min-h-0 w-[calc(100%_-_48px)] min-w-0 max-w-[var(--note-column-width)] flex-1 flex-col overflow-hidden pb-6 [@media(max-width:760px)]:pb-4 [@media(max-height:600px)]:!py-3 [@media(max-height:480px)]:!py-1"
+      data-note-wide={assistantOpen && wideLayout ? "" : undefined}
       aria-labelledby="note-editor-title"
     >
       <Tabs
         defaultValue="transcript"
-        className="flex min-h-0 min-w-0 flex-1 flex-col gap-5 [@media(max-height:600px)]:gap-3 [@media(max-height:480px)]:!gap-1"
+        className="flex min-h-0 min-w-0 flex-1 flex-col gap-0 [@media(max-height:600px)]:gap-3 [@media(max-height:480px)]:!gap-1"
       >
         <div
           data-note-header
@@ -215,7 +213,8 @@ export function NoteEditor({
               </label>
               <Input
                 id="note-title"
-                variant="title"
+                variant="noteTitle"
+                className="font-mono text-[24px] font-medium leading-[34px] tracking-[-0.03em]"
                 maxLength={300}
                 value={note.title}
                 placeholder="Untitled note"
@@ -231,10 +230,7 @@ export function NoteEditor({
                     })
                   : "New note"}
               </p>
-              <p
-                id="note-title-hint"
-                className="m-0 text-meta text-vn-muted [@media(max-height:480px)]:sr-only"
-              >
+              <p id="note-title-hint" className="sr-only">
                 Rename this note anytime
               </p>
             </div>
@@ -246,7 +242,7 @@ export function NoteEditor({
             <TabsList
               variant="line"
               aria-label="Note content"
-              className="border-b-0 [@media(max-height:480px)]:h-8 [@media(max-height:480px)]:[&>button]:h-8"
+              className="h-[47px] border-b-0 [&>button]:h-full [@media(max-width:760px)]:h-[46px] [@media(max-height:480px)]:h-8"
             >
               <TabsTrigger variant="line" value="transcript">
                 Transcript

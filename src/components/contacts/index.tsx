@@ -18,9 +18,11 @@ import { getQueryRuntime, notifyQueryChange } from "@/lib/query-runtime";
 export function ContactDetailsEditor({
   workspaceId,
   personId,
+  editing = true,
 }: {
   workspaceId: string;
   personId: string;
+  editing?: boolean;
 }) {
   const runtime = getQueryRuntime();
   const scope = { workspaceId, personId };
@@ -45,6 +47,34 @@ export function ContactDetailsEditor({
     }),
   );
   const value = draft ?? query.data;
+
+  if (!editing && !pending) {
+    const saved = query.data;
+    const byline = [saved?.role, saved?.organization].filter(Boolean).join(" · ");
+    if (!byline && !saved?.links.length && !draft) return null;
+    return (
+      <div className="mt-2 flex flex-col gap-2 text-meta text-vn-muted">
+        {byline && <p className="m-0 break-words">{byline}</p>}
+        {!!saved?.links.length && (
+          <ul className="m-0 flex list-none flex-wrap gap-x-4 gap-y-2 p-0">
+            {saved.links.map((link, index) => (
+              <li key={index} className="min-w-0 break-words">
+                <a
+                  className="text-vn-secondary underline underline-offset-4"
+                  href={link.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {link.label} ↗
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
+        {draft && <span>Unsaved contact details</span>}
+      </div>
+    );
+  }
 
   if (!value) {
     return query.isError ? (
@@ -93,7 +123,7 @@ export function ContactDetailsEditor({
 
   return (
     <form
-      className="flex flex-col gap-4"
+      className="mt-3 flex flex-col gap-4"
       onSubmit={(event) => {
         event.preventDefault();
         submit();

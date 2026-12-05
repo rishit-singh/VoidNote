@@ -30,11 +30,12 @@ test("new note titles autosave, survive navigation and reload, and hide internal
 test("renaming a profile preserves its identity", async ({ page, workspace }) => {
   const person = workspace.seedPerson({ displayName: "Alex" });
   await page.goto(`/profiles/${person.id}`);
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await page.getByLabel("Display name", { exact: true }).fill("Alex Rivera");
   await page.getByRole("button", { name: "Save profile", exact: true }).click();
   await expect.poll(() => workspace.people.get(person.id)?.displayName).toBe("Alex Rivera");
   await page.reload();
-  await expect(page.getByLabel("Display name", { exact: true })).toHaveValue("Alex Rivera");
+  await expect(page.getByRole("heading", { name: "Alex Rivera", exact: true })).toBeVisible();
   expect(workspace.people.size).toBe(1);
 });
 
@@ -149,6 +150,7 @@ test("logout keeps unsaved profile edits local instead of implicitly saving them
   const account = workspace.session;
   const person = workspace.seedPerson({ displayName: "Original name" });
   await page.goto(`/profiles/${person.id}`);
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await page.getByLabel("Display name", { exact: true }).fill("Unsaved profile name");
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page.getByRole("button", { name: "Send sign-in link", exact: true })).toBeVisible();
@@ -156,6 +158,7 @@ test("logout keeps unsaved profile edits local instead of implicitly saving them
   expect(workspace.people.get(person.id)?.displayName).toBe("Original name");
   workspace.session = account;
   await page.reload();
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await expect(page.getByLabel("Display name", { exact: true })).toHaveValue(
     "Unsaved profile name",
   );
@@ -199,14 +202,19 @@ for (const entity of ["note", "profile"] as const) {
     if (note) {
       await page.getByRole("button", { name: "Note actions" }).click();
       await page.getByRole("menuitem", { name: "Delete note", exact: true }).click();
-    } else await page.getByRole("button", { name: "Delete profile", exact: true }).click();
+    } else {
+      await page.getByRole("button", { name: "Edit profile", exact: true }).click();
+      await page.getByRole("button", { name: "Delete profile", exact: true }).click();
+    }
     await expect
       .poll(() =>
         workspace.history.some((h) => h.entityId === record.id && h.operation === "delete"),
       )
       .toBe(true);
     await page.goto(route);
-    await expect(page.getByLabel(note ? "Title" : "Display name", { exact: true })).toHaveCount(0);
+    await expect(
+      page.getByText(note ? "Note not found" : "Profile not found", { exact: true }),
+    ).toBeVisible();
   });
 }
 

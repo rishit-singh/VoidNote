@@ -23,6 +23,7 @@ test("mobile notifications preserve focus, avoid bottom controls, and support ke
   });
 
   try {
+    await page.getByRole("button", { name: "Edit profile", exact: true }).click();
     await page.getByLabel("Display name", { exact: true }).fill("Mobile profile save");
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
     await expect.poll(() => saving).toBe(true);
@@ -84,6 +85,7 @@ test("profile save toast waits for acknowledgement, not list refresh, and surviv
 }) => {
   const person = workspace.seedPerson();
   await page.goto(`/profiles/${person.id}`);
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await expect(page.getByLabel("Display name", { exact: true })).toHaveValue(person.displayName);
   let releaseSave!: () => void;
   let releaseRefresh!: () => void;
@@ -130,6 +132,7 @@ test("lost profile response retains inline retry and only announces success afte
   const person = workspace.seedPerson();
   await page.goto(`/profiles/${person.id}`);
   workspace.nextMutation = "lost-response";
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await page.getByLabel("Display name", { exact: true }).fill("Recoverable profile");
   await page.getByRole("button", { name: "Save profile", exact: true }).click();
   await expect(page.getByRole("button", { name: "Retry pending change" })).toBeVisible();
@@ -149,6 +152,7 @@ test("verified sign-out clears notifications from the outgoing account", async (
 }) => {
   const person = workspace.seedPerson();
   await page.goto(`/profiles/${person.id}`);
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await page.getByLabel("Display name", { exact: true }).fill("Saved before sign-out");
   await page.getByRole("button", { name: "Save profile", exact: true }).click();
   await expect(

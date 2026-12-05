@@ -144,7 +144,9 @@ test("a profile appearance opens its recording and timestamp in the persistent p
     return route.fallback();
   });
   await page.goto(`/profiles/${person.id}`);
-  await page.locator(`a[href*="recordingId=${target.recordingId}"]`).click();
+  await page.getByRole("tab", { name: "Recordings", exact: true }).click();
+  const appearances = page.getByRole("region", { name: "Recording appearances", exact: true });
+  await appearances.locator(`a[href*="recordingId=${target.recordingId}"]`).click();
   await expect(page).toHaveURL(new RegExp(`recordingId=${target.recordingId}`));
   await expect(page.getByText(target.text, { exact: true })).toBeVisible();
   const player = page.getByTestId("persistent-audio");

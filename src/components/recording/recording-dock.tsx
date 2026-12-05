@@ -101,7 +101,7 @@ function PlaybackControls({ noteId }: { noteId?: string | undefined }) {
           >
             {playback.status === "playing" ? <Pause /> : <Play />}
           </Button>
-          <div className="flex min-w-[130px] flex-1 flex-col gap-1">
+          <div className="flex min-w-[130px] flex-1 flex-col gap-1 [@media(min-width:500px)_and_(max-height:480px)]:flex-row [@media(min-width:500px)_and_(max-height:480px)]:items-center [@media(min-width:500px)_and_(max-height:480px)]:gap-3">
             <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="dock-audio-seek" className="sr-only">
@@ -125,7 +125,10 @@ function PlaybackControls({ noteId }: { noteId?: string | undefined }) {
                 />
               </Field>
             </FieldGroup>
-            <span className="text-xs tabular-nums text-muted-foreground" aria-label="Playback time">
+            <span
+              className="shrink-0 text-xs tabular-nums text-muted-foreground"
+              aria-label="Playback time"
+            >
               {clock(playback.currentTime)} / {clock(playback.duration)}
             </span>
           </div>
@@ -185,9 +188,9 @@ export function RecordingDock({ noteId }: { noteId?: string | undefined }) {
   return (
     <section
       aria-label="Audio recorder"
-      className="flex max-h-[45dvh] w-full shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain bg-vn-page px-[clamp(24px,5.5vw,80px)] pb-[max(18px,env(safe-area-inset-bottom))] pt-3 [@media(max-width:760px)]:px-4 [@media(max-width:760px)]:pb-3 [@media(max-width:760px)]:pt-2"
+      className="mx-auto flex max-h-[45dvh] w-[calc(100%_-_48px)] max-w-[var(--note-column-width)] shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain bg-vn-page pb-[max(18px,env(safe-area-inset-bottom))] pt-3 [@media(max-width:760px)]:pb-3 [@media(max-width:760px)]:pt-2"
     >
-      <div className="flex min-h-[80px] w-full shrink-0 flex-wrap items-center gap-3 rounded-md border border-border bg-card px-4 py-3 sm:min-h-[68px] sm:gap-5">
+      <div className="flex min-h-[68px] w-full shrink-0 flex-wrap items-center gap-3 rounded-md border border-border bg-card px-4 py-3 sm:gap-5 [@media(max-height:480px)]:min-h-[52px] [@media(max-height:480px)]:py-1.5">
         <div className="flex shrink-0 items-center gap-2">
           {capture.status === "recording" || capture.status === "paused" ? (
             <>

@@ -314,15 +314,20 @@ async function researchFixture(page: Page, workspace: WorkspaceFixture) {
   });
 
   const panel = page.getByRole("region", { name: "Contact research", exact: true });
+  const editor = page.getByRole("dialog", { name: "New research", exact: true });
   const open = async () => {
     await page.goto(`/profiles/${person.id}`);
     await expect(panel).toBeVisible();
-    await expect(panel.getByRole("button", { name: "Add saved profile links" })).toBeEnabled();
+  };
+  const openDraft = async () => {
+    await panel.getByRole("button", { name: "New research", exact: true }).click();
+    await expect(editor.getByRole("button", { name: "Use saved links" })).toBeEnabled();
   };
   const start = async () => {
-    await panel.getByRole("textbox", { name: "Questions to check" }).fill(question);
-    await panel.getByRole("button", { name: "Add saved profile links" }).click();
-    await panel.getByRole("button", { name: "Research this contact", exact: true }).click();
+    await openDraft();
+    await editor.getByRole("textbox", { name: "Questions to check" }).fill(question);
+    await editor.getByRole("button", { name: "Use saved links" }).click();
+    await editor.getByRole("button", { name: "Start research", exact: true }).click();
     await expect(panel.getByText("Queued", { exact: true })).toBeVisible();
   };
   const finish = () => {
@@ -421,9 +426,11 @@ async function researchFixture(page: Page, workspace: WorkspaceFixture) {
   return {
     state,
     panel,
+    editor,
     person,
     contact,
     open,
+    openDraft,
     start,
     finish,
     latest,
@@ -442,18 +449,19 @@ test("explicit contact research uses saved links and questions, then shows saved
   await f.open();
   await expect(f.panel.getByText("No research yet", { exact: true })).toBeVisible();
   expect(f.state.requests).toHaveLength(0);
-  await f.panel.getByRole("textbox", { name: "Questions to check" }).fill(question);
+  await f.openDraft();
+  await f.editor.getByRole("textbox", { name: "Questions to check" }).fill(question);
   await expect(
-    f.panel.getByRole("button", { name: "Research this contact", exact: true }),
+    f.editor.getByRole("button", { name: "Start research", exact: true }),
   ).toBeDisabled();
-  await f.panel.getByRole("textbox", { name: "Public source URLs" }).fill(additionalUrl);
-  await f.panel.getByRole("button", { name: "Add saved profile links" }).click();
-  await f.panel.getByRole("button", { name: "Add saved profile links" }).click();
-  await expect(f.panel.getByRole("textbox", { name: "Public source URLs" })).toHaveValue(
+  await f.editor.getByRole("textbox", { name: "Public source URLs" }).fill(additionalUrl);
+  await f.editor.getByRole("button", { name: "Use saved links" }).click();
+  await f.editor.getByRole("button", { name: "Use saved links" }).click();
+  await expect(f.editor.getByRole("textbox", { name: "Public source URLs" })).toHaveValue(
     `${additionalUrl}\n${sourceUrl}`,
   );
   expect(f.state.requests).toHaveLength(0);
-  await f.panel.getByRole("button", { name: "Research this contact", exact: true }).click();
+  await f.editor.getByRole("button", { name: "Start research", exact: true }).click();
   await expect(f.panel.getByText("Queued", { exact: true })).toBeVisible();
   await expect(f.panel.getByText(answer, { exact: true })).toBeHidden();
   await expect(f.panel.getByText("Complete", { exact: true })).toBeHidden();
@@ -472,6 +480,7 @@ test("explicit contact research uses saved links and questions, then shows saved
   f.finish();
   await expect(f.panel.getByText("Completed", { exact: true })).toBeVisible();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
+  await f.panel.getByText("Sources (1)", { exact: true }).click();
   await expect(f.panel.getByText(`“${excerpt}”`, { exact: true })).toBeVisible();
   const citation = f.panel.getByRole("link", { name: sourceUrl, exact: true });
   await expect(citation).toHaveAttribute("href", sourceUrl);
@@ -480,7 +489,21 @@ test("explicit contact research uses saved links and questions, then shows saved
   await expect(f.panel.locator("time[datetime='2026-11-13T12:00:30.000Z']")).toBeVisible();
   await f.open();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
+  await test.info().attach("profile research desktop", {
+    body: await page.screenshot({ animations: "disabled" }),
+    contentType: "image/png",
+  });
+  await f.panel.getByText("Sources (1)", { exact: true }).click();
   await expect(f.panel.getByText(`“${excerpt}”`, { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await f.openDraft();
+  await expect(f.editor).toBeInViewport({ ratio: 1 });
+  await test.info().attach("new research mobile", {
+    body: await page.screenshot({ animations: "disabled" }),
+    contentType: "image/png",
+  });
+  await page.keyboard.press("Escape");
+  await expect(f.panel.getByRole("button", { name: "New research", exact: true })).toBeFocused();
   expect(f.state.runRequests).toHaveLength(1);
   expect(f.state.retries).toHaveLength(0);
   expect(f.state.cancellations).toHaveLength(0);
@@ -494,8 +517,9 @@ test("lost research acceptance replays the same payload after reload and preserv
   const f = await researchFixture(page, workspace);
   f.state.loseRequestResponse = true;
   await f.open();
-  await f.panel.getByRole("textbox", { name: "Questions to check" }).fill(question);
-  await f.panel.getByRole("button", { name: "Add saved profile links" }).click();
+  await f.openDraft();
+  await f.editor.getByRole("textbox", { name: "Questions to check" }).fill(question);
+  await f.editor.getByRole("button", { name: "Use saved links" }).click();
   // Local persistence can render the recovery control before the first dispatch.
   // Observe the failed POST itself before capturing the accepted command.
   const lostResponse = page.waitForEvent(
@@ -504,17 +528,18 @@ test("lost research acceptance replays the same payload after reload and preserv
       request.method() === "POST" &&
       new URL(request.url()).pathname === "/api/researchRuns.request",
   );
-  await f.panel.getByRole("button", { name: "Research this contact", exact: true }).click();
+  await f.editor.getByRole("button", { name: "Start research", exact: true }).click();
   await lostResponse;
   expect(f.state.runRequests).toHaveLength(1);
   await expect(
     f.panel.getByRole("button", { name: "Retry saved request", exact: true }),
   ).toBeVisible();
   const original = f.state.runRequests[0]!;
-  await f.panel
+  await f.openDraft();
+  await f.editor
     .getByRole("textbox", { name: "Questions to check" })
     .fill("What conference will Alex speak at?");
-  await f.panel.getByRole("textbox", { name: "Public source URLs" }).fill(additionalUrl);
+  await f.editor.getByRole("textbox", { name: "Public source URLs" }).fill(additionalUrl);
   expect(f.state.runRequests).toHaveLength(1);
   await f.open();
   await expect.poll(() => f.state.runRequests.length).toBe(2);
@@ -525,10 +550,11 @@ test("lost research acceptance replays the same payload after reload and preserv
     f.panel.getByRole("button", { name: "Retry saved request", exact: true }),
   ).toBeHidden();
   await expect(f.panel.getByRole("button", { name: "Stop research", exact: true })).toBeEnabled();
-  await expect(f.panel.getByRole("textbox", { name: "Questions to check" })).toHaveValue(
+  await f.openDraft();
+  await expect(f.editor.getByRole("textbox", { name: "Questions to check" })).toHaveValue(
     "What conference will Alex speak at?",
   );
-  await expect(f.panel.getByRole("textbox", { name: "Public source URLs" })).toHaveValue(
+  await expect(f.editor.getByRole("textbox", { name: "Public source URLs" })).toHaveValue(
     additionalUrl,
   );
 });
@@ -553,7 +579,8 @@ test("an uncertain Stop is recovered after reload without restarting cancelled r
     f.panel.getByRole("button", { name: "Retry saved request", exact: true }),
   ).toBeVisible();
   expect(f.latestRun().status).toBe("cancelled");
-  await f.panel
+  await f.openDraft();
+  await f.editor
     .getByRole("textbox", { name: "Questions to check" })
     .fill("Keep this next research question.");
   await f.open();
@@ -568,7 +595,8 @@ test("an uncertain Stop is recovered after reload without restarting cancelled r
   ).toBeHidden();
   await expect(f.panel.getByRole("button", { name: "Stop research", exact: true })).toBeHidden();
   await expect(f.panel.getByRole("button", { name: "Retry research", exact: true })).toBeHidden();
-  await expect(f.panel.getByRole("textbox", { name: "Questions to check" })).toHaveValue(
+  await f.openDraft();
+  await expect(f.editor.getByRole("textbox", { name: "Questions to check" })).toHaveValue(
     "Keep this next research question.",
   );
   await f.open();
@@ -611,7 +639,8 @@ test("failed research retries its original generation exactly after a lost retry
     requestId: retry.requestId,
   });
   expect(retry.requestId).not.toBe(f.state.requests[0]!.requestId);
-  await f.panel
+  await f.openDraft();
+  await f.editor
     .getByRole("textbox", { name: "Questions to check" })
     .fill("Do not replace this newer draft.");
   await f.open();
@@ -623,9 +652,11 @@ test("failed research retries its original generation exactly after a lost retry
   await expect(
     f.panel.getByRole("button", { name: "Retry saved request", exact: true }),
   ).toBeHidden();
-  await expect(f.panel.getByRole("textbox", { name: "Questions to check" })).toHaveValue(
+  await f.openDraft();
+  await expect(f.editor.getByRole("textbox", { name: "Questions to check" })).toHaveValue(
     "Do not replace this newer draft.",
   );
+  await page.keyboard.press("Escape");
   f.finish();
   await expect(f.panel.getByText("Complete", { exact: true })).toBeVisible();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
@@ -643,11 +674,12 @@ test("latest saved findings remain the default while a newer attempt fails", asy
   f.finish();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
 
-  await f.panel
+  await f.openDraft();
+  await f.editor
     .getByRole("textbox", { name: "Questions to check" })
     .fill("What is Alex working on?");
-  await f.panel.getByRole("button", { name: "Add saved profile links" }).click();
-  await f.panel.getByRole("button", { name: "Research this contact", exact: true }).click();
+  await f.editor.getByRole("button", { name: "Use saved links" }).click();
+  await f.editor.getByRole("button", { name: "Start research", exact: true }).click();
   await expect(f.panel.getByText("Queued", { exact: true })).toBeVisible();
   f.setRunStatus(f.latestRun(), "failed");
 
@@ -677,9 +709,10 @@ test("eight requested facts use a run while historical batch findings remain vis
     { length: 8 },
     (_, index) => `What supports professional fact ${index + 1}?`,
   );
-  await f.panel.getByRole("textbox", { name: "Questions to check" }).fill(questions.join("\n"));
-  await f.panel.getByRole("button", { name: "Add saved profile links" }).click();
-  await f.panel.getByRole("button", { name: "Research this contact", exact: true }).click();
+  await f.openDraft();
+  await f.editor.getByRole("textbox", { name: "Questions to check" }).fill(questions.join("\n"));
+  await f.editor.getByRole("button", { name: "Use saved links" }).click();
+  await f.editor.getByRole("button", { name: "Start research", exact: true }).click();
   await expect(f.panel.getByText("Queued", { exact: true })).toBeVisible();
   expect(f.state.runRequests[0]?.factRequests?.map((fact) => fact.question)).toEqual(questions);
   expect(f.latestRun().factRequests).toHaveLength(8);

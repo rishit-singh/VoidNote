@@ -92,15 +92,22 @@ export function RunStatus({
   );
 }
 
-export function RunFinding({ finding }: { finding: ResearchRunDetail["findings"][number] }) {
+export function RunFinding({
+  finding,
+  collapseSources = false,
+}: {
+  finding: ResearchRunDetail["findings"][number];
+  collapseSources?: boolean;
+}) {
   return (
-    <article className="flex flex-col gap-2">
-      <h3 className="break-words font-medium">
-        <span className="text-muted-foreground">Checked: </span>
-        {finding.question}
-      </h3>
+    <article className="flex min-w-0 flex-col gap-2 border-b border-vn-stroke pb-5">
+      <h3 className="break-words text-meta font-normal text-vn-muted">{finding.question}</h3>
       <div className="flex flex-col gap-1">
-        {finding.statement && <p className="text-sm leading-6">{finding.statement}</p>}
+        {finding.statement && (
+          <p className="m-0 break-words text-[17px] font-medium leading-[26px] tracking-[-0.02em] sm:text-[21px] sm:leading-[30px]">
+            {finding.statement}
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline">
             {finding.outcome === "supported" &&
@@ -119,33 +126,38 @@ export function RunFinding({ finding }: { finding: ResearchRunDetail["findings"]
         <p className="text-sm leading-6 text-muted-foreground">{finding.explanation}</p>
       )}
       {!!finding.citations.length && (
-        <ul className="flex list-none flex-col gap-3 p-0">
-          {finding.citations.map((citation, index) => (
-            <li
-              key={`${citation.sourceId}:${citation.startOffset}:${index}`}
-              className="flex min-w-0 flex-col gap-1 border-l-2 pl-3 text-sm"
-            >
-              <blockquote className="break-words text-muted-foreground">
-                “{citation.excerpt}”
-              </blockquote>
-              {safeCitationHref(citation.url) ? (
-                <a
-                  href={safeCitationHref(citation.url)!}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="w-fit break-all text-primary underline-offset-4 hover:underline"
-                >
-                  {citation.url}
-                </a>
-              ) : (
-                <span className="break-all text-muted-foreground">{citation.url}</span>
-              )}
-              <time dateTime={citation.retrievedAt} className="text-xs text-muted-foreground">
-                Retrieved {citation.retrievedAt.slice(0, 10)}
-              </time>
-            </li>
-          ))}
-        </ul>
+        <details open={!collapseSources}>
+          <summary className="flex min-h-11 cursor-pointer list-none items-center text-meta text-vn-secondary before:mr-2 before:content-['›'] [&::-webkit-details-marker]:hidden">
+            Sources ({finding.citations.length})
+          </summary>
+          <ul className="m-0 flex list-none flex-col gap-4 p-0">
+            {finding.citations.map((citation, index) => (
+              <li
+                key={`${citation.sourceId}:${citation.startOffset}:${index}`}
+                className="flex min-w-0 flex-col gap-2 border-l-2 border-vn-stroke-strong px-4 py-1 text-sm"
+              >
+                {safeCitationHref(citation.url) ? (
+                  <a
+                    href={safeCitationHref(citation.url)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="w-fit break-all text-primary underline-offset-4 hover:underline"
+                  >
+                    {citation.url}
+                  </a>
+                ) : (
+                  <span className="break-all text-muted-foreground">{citation.url}</span>
+                )}
+                <blockquote className="m-0 break-words text-muted-foreground">
+                  “{citation.excerpt}”
+                </blockquote>
+                <time dateTime={citation.retrievedAt} className="text-xs text-muted-foreground">
+                  Retrieved {citation.retrievedAt.slice(0, 10)}
+                </time>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
     </article>
   );

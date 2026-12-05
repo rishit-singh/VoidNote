@@ -9,9 +9,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
-import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import type { ResearchStatus } from "@/contracts/research";
 import { requestResearchRunSchema } from "@/contracts/research/runs";
 import { asApiError } from "@/lib/api-error";
@@ -43,7 +50,12 @@ const statusLabels: Record<ResearchStatus, string> = {
   failed: "Failed",
   cancelled: "Stopped",
 };
-type Props = { workspaceId: string; personId: string; profileRevision: number };
+type Props = {
+  workspaceId: string;
+  personId: string;
+  profileRevision: number;
+  displayName: string;
+};
 
 export function ContactResearchPanel(props: Props) {
   const userId = useNoteStore((state) => state.session?.user.id);
@@ -64,6 +76,7 @@ function ScopedResearchPanel({
   workspaceId,
   personId,
   profileRevision,
+  displayName,
 }: Props & { userId: string }) {
   const scope = useMemo<ResearchRecoveryScope>(
     () => ({ userId, workspaceId, personId }),
@@ -85,14 +98,12 @@ function ScopedResearchPanel({
     enabled: history.data?.some((entry) => entry.kind === "batch") ?? false,
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const fieldId = useId();
   const pending = local.saved?.pending;
   const draft = local.saved?.draft;
   const runs = (history.data ?? []).flatMap((entry) => (entry.kind === "run" ? [entry.run] : []));
-  const latestUsefulRunId = runs.find(
-    (run) => (run.report?.findings ?? run.findings).length > 0,
-  )?.id;
   const batches = (history.data ?? [])
     .flatMap((entry) =>
       entry.kind === "batch"
@@ -118,6 +129,11 @@ function ScopedResearchPanel({
   );
   const batch = batches.find((entry) => entry.id === selectedId) ?? latestUsefulBatch ?? batches[0];
   const item = batch?.items.find((entry) => entry.personId === personId);
+  const latestRun = runs[0];
+  const latestRunWithFindings = runs.find(
+    (run) => run.status === "completed" && (run.report?.findings ?? run.findings).length > 0,
+  );
+  const lastCheckedAt = latestRunWithFindings?.updatedAt ?? latestUsefulBatch?.createdAt;
   const latestBatch = batches[0];
   const latestItem = latestBatch?.items.find((entry) => entry.personId === personId);
   const active =
@@ -132,6 +148,9 @@ function ScopedResearchPanel({
   });
   const preparing = useMutation({
     mutationFn: (operation: ResearchOperation) => Promise.resolve(recovery.prepare(operation)),
+    onSuccess: (_result, operation) => {
+      if (operation.kind === "request-run") setFormOpen(false);
+    },
   });
   const pendingId = pending?.id;
   const pendingStatus = pending?.status;
@@ -163,14 +182,9 @@ function ScopedResearchPanel({
           ),
       ));
   const busy = !!pending || execution.isPending || preparing.isPending || awaitingSnapshot;
-  const canRequest =
-    local.status === "ready" &&
-    availability.data?.enabled &&
-    history.isSuccess &&
-    !active &&
-    !busy &&
-    profileRevision > 0;
-  const error = local.error ?? preparing.error ?? formError;
+  const canDraft = local.status === "ready" && !!availability.data?.enabled && profileRevision > 0;
+  const canRequest = canDraft && history.isSuccess && !active && !busy;
+  const error = local.error ?? (!formOpen ? preparing.error : null);
   const readError = availability.error ?? history.error ?? legacyAvailability.error;
 
   const changeDraft = (change: Partial<NonNullable<typeof draft>>) => {
@@ -232,12 +246,6 @@ function ScopedResearchPanel({
 
   return (
     <section aria-label="Contact research" className="flex min-w-0 flex-col gap-5">
-      <header className="flex flex-col gap-1">
-        <h2 className="text-base font-medium">Research</h2>
-        <p className="text-sm text-muted-foreground">
-          Check specific questions against public pages you provide.
-        </p>
-      </header>
       {availability.data && !availability.data.enabled && (
         <Alert>
           <AlertDescription>
@@ -265,85 +273,122 @@ function ScopedResearchPanel({
           </AlertDescription>
         </Alert>
       )}
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          request();
-        }}
-      >
-        <FieldGroup>
-          <Field data-invalid={!!formError}>
-            <FieldLabel htmlFor={`${fieldId}-questions`}>Questions to check</FieldLabel>
-            <Textarea
-              id={`${fieldId}-questions`}
-              placeholder="What is their current role?"
-              rows={3}
-              maxLength={5000}
-              value={draft?.questions ?? ""}
-              disabled={local.status !== "ready"}
-              aria-invalid={!!formError}
-              onChange={(event) => changeDraft({ questions: event.target.value })}
-            />
-            <FieldDescription>One specific question per line, up to eight.</FieldDescription>
-          </Field>
-          <Field data-invalid={!!formError}>
-            <FieldLabel htmlFor={`${fieldId}-urls`}>Public source URLs</FieldLabel>
-            <Textarea
-              id={`${fieldId}-urls`}
-              placeholder="https://example.com/team/profile"
-              rows={3}
-              maxLength={10_000}
-              value={draft?.urls ?? ""}
-              disabled={local.status !== "ready"}
-              aria-invalid={!!formError}
-              onChange={(event) => changeDraft({ urls: event.target.value })}
-            />
-            <FieldDescription>
-              One URL per line, up to four. Choose pages about this person.
-            </FieldDescription>
-            {!!contact.data?.links.length && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={local.status !== "ready"}
-                onClick={() => {
-                  const saved = recovery
-                    .read()
-                    .draft.urls.split("\n")
-                    .map((line) => line.trim())
-                    .filter(Boolean);
-                  const additions = [...new Set(contact.data.links.map((link) => link.url))]
-                    .filter((url) => !saved.includes(url))
-                    .slice(0, Math.max(0, 4 - saved.length));
-                  changeDraft({ urls: [...saved, ...additions].join("\n") });
-                }}
-              >
-                Add saved profile links
-              </Button>
+      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+        <header className="flex min-h-11 flex-wrap items-center justify-between gap-3">
+          <span className="text-meta text-vn-muted">
+            {lastCheckedAt && (
+              <>
+                Checked{" "}
+                <time dateTime={lastCheckedAt}>
+                  {new Date(lastCheckedAt).toLocaleDateString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                  })}
+                </time>
+              </>
             )}
-            {contact.error && (
-              <FieldDescription>
-                Saved profile links couldn’t load.{" "}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="link"
-                  onClick={() => void contact.refetch()}
-                >
-                  Retry links
-                </Button>
-              </FieldDescription>
-            )}
-          </Field>
-          <Button
-            type="submit"
-            disabled={!canRequest || !draft?.questions.trim() || !draft.urls.trim()}
+          </span>
+          <DialogTrigger asChild>
+            <Button variant="workspace-outline" className="h-11 w-[120px]" disabled={!canDraft}>
+              New research
+            </Button>
+          </DialogTrigger>
+        </header>
+        <DialogContent className="max-h-[90dvh] gap-[18px] overflow-y-auto [@media(max-width:640px)]:bottom-0 [@media(max-width:640px)]:left-0 [@media(max-width:640px)]:top-auto [@media(max-width:640px)]:w-full [@media(max-width:640px)]:max-w-none [@media(max-width:640px)]:translate-x-0 [@media(max-width:640px)]:translate-y-0 [@media(max-width:640px)]:rounded-b-none [@media(max-width:640px)]:rounded-t-xl [@media(max-width:640px)]:px-6 [@media(max-width:640px)]:pb-[max(24px,env(safe-area-inset-bottom))] [@media(max-width:640px)]:pt-5">
+          <DialogHeader>
+            <DialogTitle>New research</DialogTitle>
+            <DialogDescription>{displayName}</DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              request();
+            }}
           >
-            Research this contact
-          </Button>
-        </FieldGroup>
-      </form>
+            <FieldGroup className="gap-[18px]">
+              <Field data-invalid={!!formError}>
+                <FieldLabel htmlFor={`${fieldId}-questions`}>Questions to check</FieldLabel>
+                <Textarea
+                  id={`${fieldId}-questions`}
+                  placeholder="What is their current role?"
+                  rows={2}
+                  maxLength={5000}
+                  value={draft?.questions ?? ""}
+                  disabled={local.status !== "ready"}
+                  aria-invalid={!!formError}
+                  onChange={(event) => changeDraft({ questions: event.target.value })}
+                />
+                <FieldDescription>One per line · up to 8</FieldDescription>
+              </Field>
+              <Field data-invalid={!!formError}>
+                <FieldLabel htmlFor={`${fieldId}-urls`}>Public source URLs</FieldLabel>
+                <Textarea
+                  id={`${fieldId}-urls`}
+                  placeholder="https://example.com/team/profile"
+                  rows={2}
+                  maxLength={10_000}
+                  value={draft?.urls ?? ""}
+                  disabled={local.status !== "ready"}
+                  aria-invalid={!!formError}
+                  onChange={(event) => changeDraft({ urls: event.target.value })}
+                />
+                <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-2">
+                  <FieldDescription>1–4 links · one per line</FieldDescription>
+                  {!!contact.data?.links.length && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="workspace-ghost"
+                      className="min-h-11"
+                      disabled={local.status !== "ready"}
+                      onClick={() => {
+                        const saved = recovery
+                          .read()
+                          .draft.urls.split("\n")
+                          .map((line) => line.trim())
+                          .filter(Boolean);
+                        const additions = [...new Set(contact.data.links.map((link) => link.url))]
+                          .filter((url) => !saved.includes(url))
+                          .slice(0, Math.max(0, 4 - saved.length));
+                        changeDraft({ urls: [...saved, ...additions].join("\n") });
+                      }}
+                    >
+                      <span aria-hidden="true">+</span> Use saved links
+                    </Button>
+                  )}
+                </div>
+                {contact.error && (
+                  <FieldDescription>
+                    Saved profile links couldn’t load.{" "}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="link"
+                      onClick={() => void contact.refetch()}
+                    >
+                      Retry links
+                    </Button>
+                  </FieldDescription>
+                )}
+              </Field>
+              {(formError || preparing.error) && (
+                <Alert variant="destructive">
+                  <AlertDescription>
+                    {formError ?? asApiError(preparing.error).message}
+                  </AlertDescription>
+                </Alert>
+              )}
+              <Button
+                type="submit"
+                className="h-11"
+                disabled={!canRequest || !draft?.questions.trim() || !draft.urls.trim()}
+              >
+                Start research
+              </Button>
+            </FieldGroup>
+          </form>
+        </DialogContent>
+      </Dialog>
       <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
         {local.status === "loading" ? "Restoring your saved request…" : null}
         {execution.isPending ? "Sending your saved request…" : null}
@@ -373,7 +418,6 @@ function ScopedResearchPanel({
           </AlertDescription>
         </Alert>
       )}
-      <Separator />
       {history.isPending && <Skeleton className="h-32 w-full" />}
       {history.isSuccess && !batches.length && !runs.length && (
         <Empty>
@@ -385,23 +429,18 @@ function ScopedResearchPanel({
           </EmptyHeader>
         </Empty>
       )}
-      {runs.map((run, index) => (
-        <details
-          key={`run:${run.id}`}
-          open={index === 0 || run.id === latestUsefulRunId || isResearchActive(run.status)}
-          className="flex flex-col gap-3"
-        >
-          <summary className="cursor-pointer text-sm">
-            Research · {new Date(run.createdAt).toLocaleString()}
-          </summary>
-          <div className="mt-3 flex flex-col gap-4">
-            <RunStatus run={run} />
-            <Link
-              href={`/research/${run.id}`}
-              className="text-sm text-primary underline-offset-4 hover:underline"
-            >
-              View full research report
-            </Link>
+      {runs.map((run) => {
+        const content = (
+          <div className="flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <RunStatus run={run} />
+              <Link
+                href={`/research/${run.id}`}
+                className="text-meta text-primary underline-offset-4 hover:underline"
+              >
+                View full research report
+              </Link>
+            </div>
             {run.personId === personId &&
               ((run.personRevision && run.personRevision !== profileRevision) ||
                 (contact.data && run.contactRevision !== contact.data.revision)) && (
@@ -458,10 +497,15 @@ function ScopedResearchPanel({
                 Start a new attempt
               </Button>
             ) : null}
-            {run.report?.answer && <p className="text-sm leading-6">{run.report.answer}</p>}
             {(run.report?.findings ?? run.findings).map((finding) => (
-              <RunFinding key={finding.id} finding={finding} />
+              <RunFinding key={finding.id} finding={finding} collapseSources />
             ))}
+            {run.report?.answer && (
+              <details className="text-sm">
+                <summary>Report overview</summary>
+                <p className="mt-2 leading-6">{run.report.answer}</p>
+              </details>
+            )}
             {(run.report?.gaps ?? run.gaps).map((gap, gapIndex) => (
               <p key={gapIndex} className="text-sm text-muted-foreground">
                 {gap}
@@ -484,8 +528,24 @@ function ScopedResearchPanel({
               </ul>
             </details>
           </div>
-        </details>
-      ))}
+        );
+        const current =
+          run.id === latestRun?.id ||
+          run.id === latestRunWithFindings?.id ||
+          isResearchActive(run.status);
+        return current ? (
+          <section key={`run:${run.id}`} aria-label="Research result">
+            {content}
+          </section>
+        ) : (
+          <details key={`run:${run.id}`} className="border-t border-vn-stroke">
+            <summary className="min-h-11 cursor-pointer py-3 text-meta text-vn-muted">
+              Research · {new Date(run.createdAt).toLocaleString()}
+            </summary>
+            {content}
+          </details>
+        );
+      })}
       {batches.length > 0 && (
         <p role="status" className="text-xs text-muted-foreground">
           {active
@@ -634,6 +694,10 @@ function ScopedResearchPanel({
               This profile has changed since this research was saved.
             </p>
           )}
+          <p className="text-xs text-muted-foreground">
+            Checked{" "}
+            <time dateTime={batch.createdAt}>{new Date(batch.createdAt).toLocaleDateString()}</time>
+          </p>
           {item.error && (
             <Alert>
               <AlertDescription>{item.error}</AlertDescription>

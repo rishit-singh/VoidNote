@@ -184,26 +184,20 @@ for (const width of [1440, 390]) {
     workspace,
   }) => {
     await page.setViewportSize({ width, height: 700 });
-    const person = workspace.seedPerson({ displayName: "Layout profile" });
+    const person = workspace.seedPerson({
+      displayName: "Layout profile",
+      description: "A long profile description with details and sources.\n".repeat(65),
+    });
     for (let index = 0; index < 30; index++) {
       workspace.seedPerson({ displayName: `Other profile ${index}` });
     }
     await page.goto(`/profiles/${person.id}`);
-    const name = page.getByRole("textbox", { name: "Display name", exact: true });
-    await expect(name).toHaveValue("Layout profile");
-    const heading = page.getByRole("heading", { name: "Profiles", exact: true });
-    const headingTop = await top(heading);
     const back = page.getByRole("link", { name: "Back to profiles", exact: true });
     const content = page.getByRole("region", { name: "Profile pane", exact: true });
     const profileHeading = content.getByRole("heading", { name: "Layout profile", exact: true });
-    const controls = content.locator(":scope > div").first();
-    await expect(controls).toHaveCSS("position", "sticky");
-    await expect(controls).toHaveCSS("top", "0px");
-    const controlsTop = await top(content);
-    await expect.poll(() => top(controls)).toBeCloseTo(controlsTop, 1);
-    const controlsPadding = await controls.evaluate((element) =>
-      Number.parseFloat(getComputedStyle(element).paddingTop),
-    );
+    await expect(profileHeading).toBeVisible();
+    const edit = content.getByRole("button", { name: "Edit profile", exact: true });
+    await expect(content.getByRole("textbox", { name: "Display name", exact: true })).toBeHidden();
     if (width > 1100) {
       await expect(back).toBeHidden();
       const list = page.getByRole("complementary", { name: "Profiles", exact: true });
@@ -215,28 +209,33 @@ for (const width of [1440, 390]) {
       expect(await list.evaluate((element) => element.scrollTop)).toBeGreaterThan(200);
       await expect.poll(() => top(search)).toBeCloseTo(searchTop, 0);
       expect(await content.evaluate((element) => element.scrollTop)).toBe(0);
-      await content.evaluate((element) => {
-        element.scrollTop = 300;
-      });
-      expect(await content.evaluate((element) => element.scrollTop)).toBeGreaterThan(100);
-      expect(await page.locator("#main-content").evaluate((element) => element.scrollTop)).toBe(0);
-      await expect.poll(() => top(controls)).toBeCloseTo(controlsTop, 1);
-      await expect.poll(() => top(profileHeading)).toBeCloseTo(controlsTop + controlsPadding, 1);
     } else {
       await expect(back).toBeVisible();
-      await content.evaluate((element) => {
-        element.scrollTop = 300;
-      });
-      expect(await content.evaluate((element) => element.scrollTop)).toBeGreaterThan(100);
-      expect(await page.locator("#main-content").evaluate((element) => element.scrollTop)).toBe(0);
-      await expect.poll(() => top(controls)).toBeCloseTo(controlsTop, 1);
-      await expect.poll(() => top(profileHeading)).toBeCloseTo(controlsTop + controlsPadding, 1);
+    }
+    await content.evaluate((element) => {
+      element.scrollTop = 300;
+    });
+    expect(await content.evaluate((element) => element.scrollTop)).toBeGreaterThan(100);
+    expect(await page.locator("#main-content").evaluate((element) => element.scrollTop)).toBe(0);
+    await expect(edit).toBeInViewport({ ratio: 1 });
+    await content.evaluate((element) => {
+      element.scrollTop += 100;
+    });
+    const stickyTop = await top(edit);
+    await content.evaluate((element) => {
+      element.scrollTop += 100;
+    });
+    await expect.poll(() => top(edit)).toBeCloseTo(stickyTop, 0);
+    await edit.click();
+    await expect(content.getByRole("textbox", { name: "Display name", exact: true })).toHaveValue(
+      "Layout profile",
+    );
+    if (width <= 760) {
       const nav = await page
         .getByRole("navigation", { name: "Mobile workspace navigation" })
         .boundingBox();
       expect(nav!.y + nav!.height).toBeLessThanOrEqual(700);
     }
-    await expect.poll(() => top(heading)).toBeCloseTo(headingTop, 0);
     await expectContained(page);
   });
 

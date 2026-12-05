@@ -1,7 +1,7 @@
 "use client";
 
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 
 import {
@@ -102,7 +102,18 @@ export function useTranscriptCorrections(noteId: string, runId: string) {
   const [affectedTargets, setAffectedTargets] = useState<string[]>([]);
   const [receipt, setReceipt] = useState<CorrectionReceipt | null>(null);
   const [undoPreview, setUndoPreview] = useState<UndoPreview | undefined>();
-  const currentTurns = flattenTranscriptPages(transcript.data?.pages ?? []);
+  const pages = transcript.data?.pages;
+  const currentTurns = useMemo(() => flattenTranscriptPages(pages ?? []), [pages]);
+  const turns = useMemo(() => {
+    if (!pending || rejected) {
+      return currentTurns;
+    }
+
+    return optimisticCorrection(currentTurns, pending.command, {
+      ...(pending.personName ? { personName: pending.personName } : {}),
+      ...(pending.undo ? { undo: pending.undo } : {}),
+    });
+  }, [currentTurns, pending, rejected]);
   const { refetch, fetchNextPage } = transcript;
   const refresh = useCallback(
     async (after?: string) => {
@@ -359,13 +370,7 @@ export function useTranscriptCorrections(noteId: string, runId: string) {
   };
 
   return {
-    turns:
-      pending && !rejected
-        ? optimisticCorrection(currentTurns, pending.command, {
-            ...(pending.personName ? { personName: pending.personName } : {}),
-            ...(pending.undo ? { undo: pending.undo } : {}),
-          })
-        : currentTurns,
+    turns,
     cursor: transcript.data?.pages.at(-1)?.nextCursor ?? null,
     loading: transcript.isFetching,
     readError: transcript.error ? message(transcript.error) : null,

@@ -246,6 +246,7 @@ test("replacing My profile explicitly confirms and preserves both person identit
   expect(workspace.people.has(original.id)).toBe(true);
   expect(workspace.people.has(replacement.id)).toBe(true);
   await page.goto(`/profiles/${original.id}`);
+  await page.getByRole("button", { name: "Edit profile", exact: true }).click();
   await expect(page.getByRole("button", { name: "Delete profile", exact: true })).toBeVisible();
 });
 

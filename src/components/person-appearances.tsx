@@ -47,7 +47,7 @@ function ScopedAppearances({ personId, workspaceId }: { personId: string; worksp
     else await query.refetch();
   };
   return (
-    <section aria-label="Recording appearances" className="flex min-h-0 flex-col gap-4 py-5">
+    <section aria-label="Recording appearances" className="flex min-w-0 flex-col gap-4 py-5">
       <Separator />
       <div className="sticky top-0 z-[1] flex shrink-0 flex-wrap items-center justify-between gap-3 bg-vn-page py-2">
         <h3 className="text-sm font-medium">Recording appearances</h3>
@@ -58,8 +58,7 @@ function ScopedAppearances({ personId, workspaceId }: { personId: string; worksp
       <div
         role="region"
         aria-label="Appearance list"
-        tabIndex={0}
-        className="mr-2 flex max-h-[50dvh] min-h-0 flex-col gap-4 overflow-y-auto overscroll-contain pr-3 [&>*]:shrink-0"
+        className="flex flex-col gap-4 [&>*]:shrink-0"
       >
         {error && (
           <Alert variant="destructive">

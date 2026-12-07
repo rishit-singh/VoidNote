@@ -34,10 +34,12 @@ export const moduleBoundaries: readonly ModuleBoundary[] = [
   {
     root: "src/contracts/assistant",
     // Independent durable-admission, lineage, and streaming wire contracts.
-    publicFiles: ["index.ts", "admission.ts", "lineage.ts", "output.ts"],
+    publicFiles: ["index.ts", "admission.ts", "lineage.ts", "output.ts", "publication.ts"],
   },
   { root: "src/db/analysis", publicFiles: ["index.ts"] },
   { root: "src/db/assistant", publicFiles: ["index.ts"] },
+  { root: "src/server/summary", publicFiles: ["index.ts"] },
+  { root: "src/server/ask", publicFiles: ["index.ts"] },
 ];
 
 // Rows default to an ordinary runtime import. Paths are resolved repo-relative
@@ -94,7 +96,6 @@ export const legacyBoundaries: readonly LegacyGroup[] = [
       "Expose analysis source/claim operations through the public API and decouple validation.",
     edges: [
       ["src/db/summary-budget.ts", "src/db/analysis/repository.ts"],
-      ["src/db/research/summary-admission.ts", "src/db/analysis/repository.ts"],
       ["src/db/analysis/repository.ts", "src/ai/summary/draft.ts"],
       ["src/db/analysis/repository.ts", "src/ai/summary/preparation.ts"],
     ],

@@ -66,7 +66,8 @@ export function summaryJobQueryOptions(
   const options = runtime.trpc.summaries.job.queryOptions(
     { workspaceId, jobId },
     {
-      enabled: !!workspaceId && !!jobId,
+      enabled: (query) =>
+        !!workspaceId && !!jobId && (!query.state.data || isActive(query.state.data.status)),
       staleTime: queryPolicy.staleTimeMs,
       trpc: { abortOnUnmount: true },
       refetchInterval: (query) =>

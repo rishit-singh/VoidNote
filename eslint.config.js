@@ -11,7 +11,8 @@ import tseslint from "typescript-eslint";
 const qualityFiles = [
   "src/ai/**/*.ts",
   "src/{contracts,db}/analysis/**/*.ts",
-  "src/server/analysis.ts",
+  "src/server/{summary,ask}/**/*.ts",
+  "src/server/session.ts",
   "src/config/**/*.ts",
   "src/queries/**/*.{ts,tsx}",
   "src/{contracts,server,db,stores}/notes{.ts,/**/*.ts}",
@@ -24,6 +25,14 @@ const qualityFiles = [
   "src/app/api/[[]procedure]/route.ts",
   "src/lib/{query-runtime,workspace-api}.ts",
   "src/hooks/{use-note-autosave,use-workspace-queries,use-transcript-corrections}.ts",
+];
+
+const defaultDomainApiFiles = [
+  "src/db/analysis/index.ts",
+  "src/db/assistant/index.ts",
+  "src/server/summary/index.ts",
+  "src/server/ask/index.ts",
+  "src/server/session.ts",
 ];
 
 // The resolved checker owns its adopted modules; this still covers the earlier notes/people rule.
@@ -182,6 +191,23 @@ export default defineConfig(
     },
   },
   prettier,
+  {
+    files: defaultDomainApiFiles,
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "ExportAllDeclaration",
+          message: "Export the public domain API explicitly.",
+        },
+        {
+          selector:
+            "Program:not(:has(ExportDefaultDeclaration)):not(:has(ExportNamedDeclaration > ExportSpecifier[exported.name='default']))",
+          message: "Expose operations through the default domain API.",
+        },
+      ],
+    },
+  },
   {
     files: qualityFiles,
     plugins: { "@stylistic": stylistic, "simple-import-sort": simpleImportSort },

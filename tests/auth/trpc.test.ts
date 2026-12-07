@@ -75,6 +75,7 @@ let listResearchRuns: typeof import("../../src/server/research-runs.ts").listRes
 let summaryEnabled = true;
 let summaryNotifications: { workspaceId: string; jobId: string; cancel: boolean }[] = [];
 let evidenceReads = 0;
+let eventHints = 0;
 let assistantLeaseCalls: { principal: Principal; scope: AssistantOutputScope }[] = [];
 let mintAssistantOutputLease: (
   principal: Principal,
@@ -231,19 +232,34 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
         {
           name: "database-boundary",
           setup(build) {
-            build.onResolve({ filter: /^@\/db\// }, (args) => ({
-              path: args.path,
+            build.onResolve({ filter: /^(?:@\/db\/|(?:\.\.\/)+db\/)/ }, (args) => ({
+              path: args.path.replace(/^(?:\.\.\/)+db\//, "@/db/"),
               external: true,
             }));
+            build.onResolve({ filter: /^\.\.\/\.\.\/(?:ai|config|telemetry)\// }, (args) => {
+              if (!args.importer.includes("/server/summary/")) return;
+              const boundaries: Record<string, string> = {
+                "../../ai/context": "summary:snapshot",
+                "../../ai/summary/notification": "summary:notification",
+                "../../config/summary": "summary:policy",
+                "../../telemetry/summary": "summary:trace",
+              };
+              const path = boundaries[args.path];
+              return path ? { path, external: true } : undefined;
+            });
             build.onResolve({ filter: /^@\/server\/recording-api$/ }, (args) => ({
               path: args.path,
               external: true,
             }));
             // Keep real routers/auth contracts, replacing only runtime composition.
+            build.onResolve({ filter: /^\.\/runtime$/ }, (args) =>
+              args.importer.includes("/server/ask/")
+                ? { path: "ask:runtime", external: true }
+                : undefined,
+            );
             build.onResolve(
               {
-                filter:
-                  /^@\/server\/(?:analysis|assistant|research|research-runs|activity|connectors)$/,
+                filter: /^@\/server\/(?:research|research-runs|activity|connectors)$/,
               },
               (args) => ({
                 path: args.path,
@@ -264,6 +280,14 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     const require = createRequire(import.meta.url);
     const load = (name: string): unknown => {
       if (name === "server-only") return {};
+      if (name === "@opennextjs/cloudflare") {
+        return {
+          getCloudflareContext: () => ({
+            env: {},
+            ctx: { waitUntil: () => {} },
+          }),
+        };
+      }
       if (name === "@/db/client")
         return {
           withDatabase: async (work: (db: object) => Promise<unknown>) => {
@@ -302,7 +326,9 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
       }
       if (name === "@/server/activity") {
         return {
-          notifyApplicationEvents: () => {},
+          notifyApplicationEvents: () => {
+            eventHints++;
+          },
           createActivitySubscription: unexpectedRuntimeService,
         };
       }
@@ -329,14 +355,20 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
       if (name === "@/db/contacts") {
         return { createContactRepository: unexpectedRuntimeService };
       }
-      if (name === "@/server/assistant") {
+      if (name === "ask:runtime") {
         return {
           assistantPolicy: unexpectedRuntimeService,
           notifyAssistantTurn: unexpectedRuntimeService,
-          createAssistantOutputLease: (principal: Principal, scope: AssistantOutputScope) => {
-            assistantLeaseCalls.push({ principal, scope });
-            return mintAssistantOutputLease(principal, scope);
-          },
+          assistantAgent: () => ({
+            createOutputLease: ({
+              actorId,
+              ...scope
+            }: AssistantOutputScope & { actorId: string }) => {
+              const principal = { ...user, id: actorId };
+              assistantLeaseCalls.push({ principal, scope });
+              return mintAssistantOutputLease(principal, scope);
+            },
+          }),
         };
       }
       if (name === "@/server/research-runs") {
@@ -359,36 +391,64 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
         };
       }
       if (name === "@/db/analysis") {
+        const operations = Object.fromEntries(
+          ["request", "get", "result", "cancel", "evidence"].map((method) => [
+            method,
+            async (...args: unknown[]) => {
+              calls.push({ method: `analysis.${method}`, args });
+              return await Promise.resolve(repositoryResult(`analysis.${method}`, args));
+            },
+          ]),
+        );
+        const create = () => ({
+          ...operations,
+          read: {
+            evidence: (input: { principal: Principal; workspaceId: string; jobId: string }) =>
+              operations.evidence!(input.principal, input.workspaceId, input.jobId),
+          },
+        });
         return {
-          createAnalysisRepository: () =>
-            Object.fromEntries(
-              ["request", "get", "result", "cancel", "evidence"].map((method) => [
-                method,
-                async (...args: unknown[]) => {
-                  calls.push({ method: `analysis.${method}`, args });
-                  return await Promise.resolve(repositoryResult(`analysis.${method}`, args));
-                },
-              ]),
-            ),
+          __esModule: true,
+          default: { create },
+          create,
+          createAnalysisRepository: create,
         };
       }
-      if (name === "@/server/analysis") {
+      if (name === "summary:trace") {
         return {
-          traceSummaryAcceptance: (
-            _workspaceId: string,
-            _commandId: string,
+          summaryTrace: (
+            _env: unknown,
+            _scope: unknown,
+            _stage: string,
             work: () => Promise<unknown>,
           ) => work(),
-          analysisPolicy: () => {
+        };
+      }
+      if (name === "summary:policy") {
+        return {
+          readSummaryPolicy: () => {
             if (!summaryEnabled) {
               return null;
             }
             return backend.summaryPolicy("@cf/test/model");
           },
-          notifySummaryJob: (workspaceId: string, jobId: string, cancel = false) => {
+        };
+      }
+      if (name === "summary:notification") {
+        return {
+          notifySummaryRuntime: (
+            _binding: unknown,
+            { workspaceId, jobId }: { workspaceId: string; jobId: string },
+            cancel = false,
+          ) => {
             summaryNotifications.push({ workspaceId, jobId, cancel });
+            return Promise.resolve();
           },
-          summaryEvidence: (scope: string, id: string) => {
+        };
+      }
+      if (name === "summary:snapshot") {
+        return {
+          readSummarySnapshot: (_bucket: unknown, scope: string, id: string) => {
             assert.equal(scope, workspaceId);
             assert.equal(id, summaryJob.id);
             evidenceReads++;
@@ -433,6 +493,7 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     summaryEnabled = true;
     summaryNotifications = [];
     evidenceReads = 0;
+    eventHints = 0;
     assistantLeaseCalls = [];
     listResearchRuns = unexpectedRuntimeService;
     mintAssistantOutputLease = () => Promise.resolve(assistantOutputLease);
@@ -447,6 +508,7 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     repositoryResult = () => null;
     const get = await handle(request("selfProfile.get", { workspaceId }));
     assert.equal(get.status, 200);
+    assert.equal(eventHints, 0);
     assert.deepEqual(calls[0], { method: "getSelfProfile", args: [user, workspaceId] });
     const record = {
       workspaceId,
@@ -461,6 +523,7 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     repositoryResult = () => record;
     const create = { workspaceId, commandId: runId, displayName: "Me" };
     assert.equal((await handle(request("selfProfile.create", create, true))).status, 200);
+    assert.equal(eventHints, 1);
     assert.deepEqual(calls.at(-1), { method: "createSelfProfile", args: [user, create] });
     const link = {
       workspaceId,
@@ -470,6 +533,7 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
       expectedSelfId: null,
     };
     assert.equal((await handle(request("selfProfile.link", link, true))).status, 200);
+    assert.equal(eventHints, 2);
     assert.deepEqual(calls.at(-1), { method: "linkSelfProfile", args: [user, link] });
     const count = calls.length;
     assert.equal(
@@ -477,6 +541,7 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
       400,
     );
     assert.equal(calls.length, count);
+    assert.equal(eventHints, 2, "rejected mutations must not request dispatch");
     authenticate = () =>
       Promise.reject(new backend.AuthError("unauthorized", "Sign in to continue.", 401));
     assert.equal((await handle(request("selfProfile.get", { workspaceId }))).status, 401);
@@ -736,6 +801,7 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     };
     const command = { commandId: summaryJob.commandId, noteId };
     const response = await handle(request("summaries.request", { workspaceId, command }, true));
+    assert.equal(eventHints, 0, "Summary admission does not publish an application event");
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { result: { data: { job: summaryJob } } });
     assert.deepEqual(calls[0]?.args.slice(0, 3), [user, workspaceId, command]);

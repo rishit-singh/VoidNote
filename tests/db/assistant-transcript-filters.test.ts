@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { after, before, it } from "node:test";
 import { and, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 
 import { readAssistantTranscriptEvidence } from "../../src/db/assistant";
 import { createRecordingRepository } from "../../src/db/recording-repository";
 import { recordings as recordingRows } from "../../src/db/schema";
+import * as schema from "../../src/db/schema";
 import { createTranscriptCorrectionRepository } from "../../src/db/transcript-correction-repository";
 import {
   db,
@@ -12,6 +14,7 @@ import {
   person,
   repository,
   setupDatabase,
+  sql,
   teardownDatabase,
   workspace,
 } from "./fixture";
@@ -54,21 +57,44 @@ void it("applies transcript filters before pagination and binds cursors to scope
     endSeconds: 12,
     limit: 1,
   };
-  const first = await readAssistantTranscriptEvidence(
-    db,
-    owner.principal,
-    owner.workspaceId,
-    input,
+  let queries: string[] = [];
+  const measuredDb = drizzle(sql, { schema, logger: { logQuery: (query) => queries.push(query) } });
+  const [first, browserPage] = await Promise.all([
+    readAssistantTranscriptEvidence(measuredDb, owner.principal, owner.workspaceId, input),
+    createTranscriptCorrectionRepository(measuredDb).transcript(
+      owner.principal,
+      owner.workspaceId,
+      saved.id,
+      run.id,
+    ),
+  ]);
+  assert.equal(
+    queries.filter((query) => /insert into transcript_segments/i.test(query)).length,
+    1,
+    "browser and Ask cold reads share one initialization",
   );
+  assert.equal(first.passages[0]!.id, browserPage.items[0]!.id);
   assert.equal(first.passages.length, 1);
   assert.match(first.passages[0]!.text, /first matching/);
   assert.equal(first.coverage, "partial-page");
   assert.ok(first.nextCursor);
 
-  const second = await readAssistantTranscriptEvidence(db, owner.principal, owner.workspaceId, {
-    ...input,
-    cursor: first.nextCursor,
-  });
+  queries = [];
+  const second = await readAssistantTranscriptEvidence(
+    measuredDb,
+    owner.principal,
+    owner.workspaceId,
+    {
+      ...input,
+      cursor: first.nextCursor,
+    },
+  );
+  assert.ok(
+    queries.every((query) => !/\b(insert|update|delete)\b/i.test(query)),
+    "warm filtered evidence must be read-only and retain the shared generation fence",
+  );
+  assert.ok(queries.length <= 5, `warm filtered page made ${queries.length} queries`);
+  console.info(`Warm filtered transcript SQL statements: ${queries.length}`);
   assert.equal(second.passages.length, 1);
   assert.match(second.passages[0]!.text, /second matching/);
   assert.equal(second.coverage, "final-page");
@@ -182,6 +208,14 @@ void it("applies transcript filters before pagination and binds cursors to scope
   assert.equal(assigned.passages.length, 1);
   assert.equal(assigned.passages[0]?.id, latest.passages[0]?.id);
   assert.equal(assigned.passages[0]?.personId, speaker.id);
+  assert.ok(latest.nextCursor);
+  await assert.rejects(
+    readAssistantTranscriptEvidence(db, owner.principal, owner.workspaceId, {
+      ...input,
+      cursor: latest.nextCursor,
+    }),
+    (error: { code?: string }) => error.code === "conflict",
+  );
   const other = await workspace();
   await assert.rejects(
     readAssistantTranscriptEvidence(db, other.principal, owner.workspaceId, { noteId: saved.id }),

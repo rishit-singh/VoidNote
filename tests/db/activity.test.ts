@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 
 import { and, eq, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 
 import type { ApplicationEventInput } from "../../src/contracts/activity";
 import { appendApplicationEvent, createActivityRepository } from "../../src/db/activity";
@@ -12,7 +13,8 @@ import {
   eventDeliveries,
 } from "../../src/db/activity-schema";
 import { consumeEventDelivery } from "../../src/events/runtime";
-import { db, setupDatabase, teardownDatabase, workspace } from "./fixture";
+import * as schema from "../../src/db/schema";
+import { db, setupDatabase, sql as connection, teardownDatabase, workspace } from "./fixture";
 
 before(setupDatabase);
 after(teardownDatabase);
@@ -169,6 +171,52 @@ void test("feed is recipient/workspace scoped and pagination has no duplicate se
   await assert.rejects(repo.list(outsider.principal, workspaceId));
   await assert.rejects(repo.markRead(outsider.principal, workspaceId, event.id));
   assert.equal((await repo.list(outsider.principal, outsider.workspaceId)).items.length, 0);
+});
+
+void test("delta authorizes empty and multi-page recovery in one bounded statement per page", async () => {
+  const { event, principal, workspaceId } = await eventFixture("note.changed");
+  const statements: string[] = [];
+  const observed = createActivityRepository(
+    drizzle(connection, {
+      schema,
+      logger: {
+        logQuery(query) {
+          statements.push(query);
+        },
+      },
+    }),
+  );
+  assert.deepEqual(await observed.changes(principal, workspaceId, "0"), {
+    items: [],
+    cursor: "0",
+    hasMore: false,
+  });
+  assert.equal(statements.length, 1);
+  for (let index = 0; index < 52; index++) {
+    const next = { ...event, id: randomUUID() };
+    await db.transaction((tx) => appendApplicationEvent(tx, next));
+    await repo.notify(next);
+  }
+  const first = await observed.changes(principal, workspaceId, "0");
+  const second = await observed.changes(principal, workspaceId, first.cursor);
+  assert.equal(statements.length, 3);
+  assert.equal(first.items.length, 50);
+  assert.equal(first.hasMore, true);
+  assert.equal(second.items.length, 2);
+  assert.equal(second.hasMore, false);
+  const sequence = [...first.items, ...second.items].map((item) => BigInt(item.sequence));
+  assert.equal(new Set(sequence).size, 52);
+  assert.deepEqual(
+    sequence,
+    [...sequence].sort((a, b) => (a < b ? -1 : 1)),
+  );
+  assert.ok(first.items.every((item) => item.type === "note.changed"));
+  const outsider = await workspace();
+  await assert.rejects(observed.changes(outsider.principal, workspaceId, "0"), /access denied/);
+  await connection`update workspace_memberships set revoked_at = now()
+    where workspace_id = ${workspaceId} and user_id = ${principal.id}`;
+  await assert.rejects(observed.changes(principal, workspaceId, second.cursor), /access denied/);
+  assert.equal(statements.length, 5);
 });
 
 void test("retry backoff and terminal exhaustion are durable, healthy deliveries remain eligible", async () => {

@@ -73,6 +73,7 @@ export const researchItems = pgTable(
     dispatchCheckedAt: time("dispatch_checked_at"),
     cleanupAt: time("cleanup_at"),
     updatedAt: time("updated_at").notNull().defaultNow(),
+    settlementCheckedAt: time("settlement_checked_at"),
   },
   (t) => [
     primaryKey({ columns: [t.workspaceId, t.batchId, t.personId] }),

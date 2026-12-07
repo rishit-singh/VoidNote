@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import {
@@ -12,6 +12,7 @@ import {
   assistantTurnSchema,
 } from "../../contracts/assistant";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
+import analysis from "../analysis";
 import {
   assistantArtifacts,
   assistantMemories,
@@ -24,9 +25,7 @@ import type { Database } from "../repository";
 import { researchRunSources } from "../research-runs-schema";
 import { researchItems } from "../research-schema";
 import {
-  analysisJobs,
   notes,
-  noteSummaries,
   people,
   processingRuns,
   recordings,
@@ -36,15 +35,16 @@ import {
   workspaces,
 } from "../schema";
 import { type ResearchSourceCache, validatePublishedResearchSource } from "./research-sources";
+import type { TranscriptSourceSnapshot } from "./transcript-sources";
 
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 export type ThreadRow = typeof assistantThreads.$inferSelect;
 export type TurnRow = typeof assistantTurns.$inferSelect;
 export type AssistantWriteContext = { turnId: string };
 export const active = (turn: TurnRow) => turn.status === "queued" || turn.status === "running";
-const MAX_SOURCE_DEPENDENCIES = 256;
+export const MAX_SOURCE_DEPENDENCIES = 256;
 
-const MAX_SOURCE_DEPTH = 8;
+export const MAX_SOURCE_DEPTH = 8;
 
 export type MemorySupersession = {
   revisions: ReadonlySet<number>;
@@ -62,6 +62,7 @@ export type ProfileSupersession = {
 export type SourceValidationBudget = {
   remaining: number;
   research?: ResearchSourceCache;
+  transcripts?: TranscriptSourceSnapshot;
   memo?: Map<string, ValidatedSource>;
   visiting?: Set<string>;
   frames?: { depth: number; deepest: number }[];
@@ -127,7 +128,9 @@ export function publicThread(row: ThreadRow) {
   });
 }
 
-export function publicTurn(row: TurnRow) {
+export function publicTurn(
+  row: Pick<TurnRow, "id" | "threadId" | "status" | "error" | "createdAt" | "updatedAt">,
+) {
   return assistantTurnSchema.parse({
     ...row,
     createdAt: row.createdAt.toISOString(),
@@ -182,7 +185,7 @@ export async function authorize(tx: Transaction, principal: Principal, workspace
 export async function requireNote(tx: Transaction, workspaceId: string, noteId: string) {
   idSchema.parse(noteId);
   const [note] = await tx
-    .select()
+    .select({ id: notes.id, revision: notes.revision })
     .from(notes)
     .where(and(eq(notes.workspaceId, workspaceId), eq(notes.id, noteId), isNull(notes.deletedAt)))
     .for("share")
@@ -676,114 +679,12 @@ async function validateSourceBatch(
           throw new WorkspaceError("conflict", "Summary sources require their note scope.");
         }
 
-        const note = await requireNote(tx, workspaceId, source.noteId);
-
-        const [summary] = await tx
-          .select({
-            version: noteSummaries.version,
-            status: analysisJobs.status,
-            context: analysisJobs.context,
-          })
-          .from(noteSummaries)
-          .innerJoin(
-            analysisJobs,
-            and(
-              eq(analysisJobs.workspaceId, noteSummaries.workspaceId),
-              eq(analysisJobs.id, noteSummaries.jobId),
-            ),
-          )
-          .where(
-            and(
-              eq(noteSummaries.workspaceId, workspaceId),
-              eq(noteSummaries.jobId, source.id),
-              eq(noteSummaries.noteId, source.noteId),
-            ),
-          )
-          .for("share", { of: [noteSummaries, analysisJobs] })
-          .limit(1);
-
-        if (!summary || summary.status !== "succeeded" || !summary.context) {
-          throw new WorkspaceError("not_found", "Saved Summary source is unavailable.");
-        }
-
-        const context = z
-          .object({
-            source: z.object({
-              noteId: idSchema,
-              recordingId: idSchema,
-              runId: idSchema,
-              generation: z.number().int().positive(),
-            }),
-            noteRevision: z.number().int().positive(),
-            profiles: z.array(
-              z.object({ personId: idSchema, revision: z.number().int().positive() }),
-            ),
-          })
-          .passthrough()
-          .parse(summary.context);
-
-        if (context.source.noteId !== source.noteId || context.noteRevision !== note.revision) {
-          throw new WorkspaceError("conflict", "Saved Summary dependencies have changed.");
-        }
-
-        const [run] = await tx
-          .select({ generation: processingRuns.transcriptGeneration })
-          .from(processingRuns)
-          .innerJoin(
-            recordings,
-            and(
-              eq(recordings.workspaceId, workspaceId),
-              eq(recordings.id, processingRuns.recordingId),
-            ),
-          )
-          .where(
-            and(
-              eq(processingRuns.workspaceId, workspaceId),
-              eq(processingRuns.id, context.source.runId),
-              eq(processingRuns.noteId, source.noteId),
-              eq(processingRuns.recordingId, context.source.recordingId),
-              eq(processingRuns.status, "succeeded"),
-              eq(recordings.status, "ready"),
-              isNull(recordings.deletedAt),
-            ),
-          )
-          .for("share", { of: [processingRuns, recordings] })
-          .limit(1);
-
-        if (!run || run.generation !== context.source.generation) {
-          throw new WorkspaceError("conflict", "Saved Summary transcript has changed.");
-        }
-
-        if (context.profiles.length) {
-          const profileRows = await tx
-            .select({ id: people.id, revision: people.revision, deletedAt: people.deletedAt })
-            .from(people)
-            .where(
-              and(
-                eq(people.workspaceId, workspaceId),
-                inArray(
-                  people.id,
-                  context.profiles.map((profile) => profile.personId),
-                ),
-              ),
-            )
-            .for("share")
-            .limit(context.profiles.length);
-
-          if (
-            profileRows.length !== context.profiles.length ||
-            profileRows.some(
-              (row) =>
-                row.deletedAt !== null ||
-                context.profiles.find((profile) => profile.personId === row.id)?.revision !==
-                  row.revision,
-            )
-          ) {
-            throw new WorkspaceError("conflict", "Saved Summary profile sources have changed.");
-          }
-        }
-
-        revision = summary.version;
+        revision = await analysis.sources.validate({
+          tx,
+          workspaceId,
+          jobId: source.id,
+          noteId: source.noteId,
+        });
         break;
       }
 
@@ -794,58 +695,80 @@ async function validateSourceBatch(
           throw new WorkspaceError("conflict", "Transcript sources require their full scope");
         }
 
-        await requireNote(tx, workspaceId, source.noteId);
-        const [run] = await tx
-          .select({
-            generation: processingRuns.transcriptGeneration,
-            materializedAt: processingRuns.correctionsMaterializedAt,
-          })
-          .from(processingRuns)
-          .innerJoin(
-            recordings,
-            and(
-              eq(recordings.workspaceId, workspaceId),
-              eq(recordings.id, processingRuns.recordingId),
-            ),
-          )
-          .where(
-            and(
-              eq(processingRuns.workspaceId, workspaceId),
-              eq(processingRuns.id, source.runId),
-              eq(processingRuns.noteId, source.noteId),
-              eq(processingRuns.recordingId, source.recordingId),
-              eq(processingRuns.status, "succeeded"),
-              eq(recordings.status, "ready"),
-              isNull(recordings.deletedAt),
-            ),
-          )
-          .for("share", { of: [processingRuns, recordings] })
-          .limit(1);
+        if (budget.transcripts) {
+          if (!budget.transcripts.notes.has(source.noteId)) {
+            throw new WorkspaceError("not_found", "Note not found");
+          }
+        } else {
+          await requireNote(tx, workspaceId, source.noteId);
+        }
 
-        if (!run || run.generation < 1) {
+        const run = budget.transcripts
+          ? budget.transcripts.runs.get(source.runId)
+          : (
+              await tx
+                .select({
+                  noteId: processingRuns.noteId,
+                  recordingId: processingRuns.recordingId,
+                  generation: processingRuns.transcriptGeneration,
+                  materializedAt: processingRuns.correctionsMaterializedAt,
+                })
+                .from(processingRuns)
+                .innerJoin(
+                  recordings,
+                  and(
+                    eq(recordings.workspaceId, workspaceId),
+                    eq(recordings.id, processingRuns.recordingId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(processingRuns.workspaceId, workspaceId),
+                    eq(processingRuns.id, source.runId),
+                    eq(processingRuns.noteId, source.noteId),
+                    eq(processingRuns.recordingId, source.recordingId),
+                    eq(processingRuns.status, "succeeded"),
+                    eq(recordings.status, "ready"),
+                    isNull(recordings.deletedAt),
+                  ),
+                )
+                .for("share", { of: [processingRuns, recordings] })
+                .limit(1)
+            )[0];
+
+        if (
+          !run ||
+          run.generation < 1 ||
+          run.noteId !== source.noteId ||
+          run.recordingId !== source.recordingId
+        ) {
           throw new WorkspaceError("not_found", "Transcript source not found");
         }
 
-        const [segment] = await tx
-          .select({
-            start: transcriptSegments.startSeconds,
-            end: transcriptSegments.endSeconds,
-          })
-          .from(transcriptSegments)
-          .where(
-            and(
-              eq(transcriptSegments.workspaceId, workspaceId),
-              eq(transcriptSegments.runId, source.runId),
-              eq(transcriptSegments.id, source.id),
-              eq(transcriptSegments.active, true),
-            ),
-          )
-          .for("share")
-          .limit(1);
+        const segment = budget.transcripts
+          ? budget.transcripts.spans.get(JSON.stringify([source.runId, source.id]))
+          : (
+              await tx
+                .select({
+                  start: transcriptSegments.startSeconds,
+                  end: transcriptSegments.endSeconds,
+                })
+                .from(transcriptSegments)
+                .where(
+                  and(
+                    eq(transcriptSegments.workspaceId, workspaceId),
+                    eq(transcriptSegments.runId, source.runId),
+                    eq(transcriptSegments.id, source.id),
+                    eq(transcriptSegments.active, true),
+                  ),
+                )
+                .for("share")
+                .limit(1)
+            )[0];
 
         let span = segment;
 
-        if (!span && run.materializedAt === null) {
+        if (!span && run.materializedAt === null && !budget.transcripts) {
           [span] = await tx
             .select({
               start: transcriptUtterances.startSeconds,

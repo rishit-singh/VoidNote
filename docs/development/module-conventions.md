@@ -6,6 +6,34 @@ explicitly. Internal consumers import siblings directly; pure contracts and
 Node-compatible consumers stay off Worker-only entry points. Preserve the
 framework routes and Worker exports that act as external entry points.
 
+## Operational interfaces
+
+Newly migrated application and persistence modules expose a default domain API.
+The domain supplies context; operation names describe the responsibility:
+
+```ts
+import ask from "@/server/ask";
+import session from "@/server/session";
+
+await ask.read.history({ principal, workspaceId, threadId });
+await session.read({ principal });
+```
+
+Use named composition such as `const ask = { read, commands }; export default ask`. Cohesive
+single-operation files can default-export a named function. Keep named types,
+schemas, React hooks and framework/Worker exports. The default-export rule applies
+only to adopted operational entry points, not every TypeScript file.
+
+Routes adapt transport. Application operations own orchestration. Persistence
+modules accept the caller's scoped database/transaction and own SQL, source fences
+and atomic receipts. A cross-domain transaction must use the persistence public
+API, not an application module that opens a second connection.
+
+Preserve named compatibility exports for existing callers during migration;
+remove them when those callers and test mocks have migrated. Do not add forwarding
+functions, empty directory layers or interface types that only duplicate inferred
+types. A module-level API object must never capture a live database client.
+
 | Name                    | Responsibility                                                                                                                                                      |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Contract**            | Validated wire shape or persisted protocol, including its version. Model-facing schemas and public HTTP DTOs can differ.                                            |

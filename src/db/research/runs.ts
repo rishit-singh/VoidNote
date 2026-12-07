@@ -38,7 +38,9 @@ import {
   researchRunSources,
 } from "../research-runs-schema";
 import { notes, people, workspaceMemberships, workspaces } from "../schema";
+import { serviceBudgetOperations } from "../service-budget-schema";
 import { summaryResearchTargets } from "../summary-research-schema";
+import { serviceUsage } from "../usage-schema";
 import { lockResearchOriginTurn } from "./assistant-context";
 import { createResearchEvidenceRepository } from "./evidence";
 
@@ -1238,28 +1240,83 @@ export function createResearchRunsRepository(db: Database | Transaction) {
   }
 
   async function pendingDiscoverySettlement(limit: number) {
-    return db
-      .select({
-        workspaceId: researchRuns.workspaceId,
-        operationId: researchRunDiscoveries.operationId,
-        creditsUsed: researchRunDiscoveries.creditsUsed,
-      })
-      .from(researchRunDiscoveries)
-      .innerJoin(
-        researchRuns,
-        and(
-          eq(researchRuns.workspaceId, researchRunDiscoveries.workspaceId),
-          eq(researchRuns.id, researchRunDiscoveries.runId),
-        ),
-      )
-      .where(
-        and(
-          eq(researchRunDiscoveries.state, "completed"),
-          sql`${researchRunDiscoveries.creditsUsed} is not null`,
-        ),
-      )
-      .orderBy(asc(researchRuns.updatedAt))
-      .limit(Math.max(1, Math.min(limit, 50)));
+    return db.transaction(async (tx) => {
+      const rows = await tx
+        .select({
+          workspaceId: researchRunDiscoveries.workspaceId,
+          runId: researchRunDiscoveries.runId,
+          ordinal: researchRunDiscoveries.ordinal,
+          operationId: researchRunDiscoveries.operationId,
+          creditsUsed: researchRunDiscoveries.creditsUsed,
+        })
+        .from(researchRunDiscoveries)
+        .leftJoin(
+          serviceUsage,
+          and(
+            eq(serviceUsage.workspaceId, researchRunDiscoveries.workspaceId),
+            eq(serviceUsage.provider, "firecrawl"),
+            eq(serviceUsage.operationId, researchRunDiscoveries.operationId),
+          ),
+        )
+        .leftJoin(
+          serviceBudgetOperations,
+          and(
+            eq(serviceBudgetOperations.workspaceId, researchRunDiscoveries.workspaceId),
+            eq(serviceBudgetOperations.provider, "firecrawl"),
+            eq(serviceBudgetOperations.operationId, researchRunDiscoveries.operationId),
+          ),
+        )
+        .where(
+          and(
+            eq(researchRunDiscoveries.state, "completed"),
+            sql`${researchRunDiscoveries.creditsUsed} is not null`,
+            // Match recordService: a current receipt supersedes the historical
+            // budget operation even when the current receipt is still unsettled.
+            sql`case when ${serviceUsage.operationId} is not null
+            then ${serviceUsage.settledAt} is null
+              or ${serviceUsage.actualUnits} <> ${researchRunDiscoveries.creditsUsed}
+            else ${serviceBudgetOperations.settledAt} is null
+              or ${serviceBudgetOperations.actualUnits} <> ${researchRunDiscoveries.creditsUsed}
+            end`,
+          ),
+        )
+        .orderBy(
+          sql`${researchRunDiscoveries.settlementCheckedAt} asc nulls first`,
+          asc(researchRunDiscoveries.workspaceId),
+          asc(researchRunDiscoveries.runId),
+          asc(researchRunDiscoveries.ordinal),
+        )
+        .limit(Math.max(1, Math.min(limit, 50)))
+        .for("update", { of: researchRunDiscoveries, skipLocked: true });
+
+      if (rows.length) {
+        await tx
+          .update(researchRunDiscoveries)
+          .set({
+            // Strictly rotate even when several attempts share one clock tick.
+            settlementCheckedAt: sql`greatest(clock_timestamp(),
+              coalesce(${researchRunDiscoveries.settlementCheckedAt}, '-infinity'::timestamptz)
+                + interval '1 millisecond')`,
+          })
+          .where(
+            or(
+              ...rows.map((row) =>
+                and(
+                  eq(researchRunDiscoveries.workspaceId, row.workspaceId),
+                  eq(researchRunDiscoveries.runId, row.runId),
+                  eq(researchRunDiscoveries.ordinal, row.ordinal),
+                ),
+              ),
+            ),
+          );
+      }
+
+      return rows.map(({ workspaceId, operationId, creditsUsed }) => ({
+        workspaceId,
+        operationId,
+        creditsUsed,
+      }));
+    });
   }
 
   async function pendingInferenceSettlement(limit: number) {

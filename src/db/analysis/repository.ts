@@ -13,16 +13,12 @@ import { containsDisplayName } from "../../ai/summary/draft";
 import { StaleSummarySourceError, SummaryCapacityError } from "../../ai/summary/preparation";
 import {
   type AnalysisJob,
-  analysisJobSchema,
   type EvidencePassage,
   type RequestSummary,
   requestSummarySchema,
   type SavedSummary,
-  savedSummarySchema,
   type SummaryAnalysis,
   summaryAnalysisSchema,
-  type SummaryHistory,
-  type SummaryOverview,
   type TranscriptVersion,
 } from "../../contracts/analysis";
 import {
@@ -43,10 +39,11 @@ import {
   recordings,
   transcriptSegments,
   transcriptUtterances,
-  workspaceMemberships,
-  workspaces,
 } from "../schema";
 import { summaryCancellationCleanup } from "../summary-cleanup-schema";
+import { publicJob, publicSummary } from "./dto";
+import { membershipError } from "./lifecycle";
+import createRead from "./read";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -99,57 +96,6 @@ function sameReference(left: ContextReference, right: ContextReference) {
     sameSource(left.source, right.source) &&
     sameProfiles(left.profiles, right.profiles)
   );
-}
-
-function publicJob(row: AnalysisExecution, resultId: string | null): AnalysisJob {
-  return analysisJobSchema.parse({
-    id: row.id,
-    commandId: row.commandId,
-    noteId: row.noteId,
-    status: row.status,
-    source: row.source,
-    resultId,
-    error: row.error,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
-  });
-}
-
-function publicSummary(row: typeof noteSummaries.$inferSelect): SavedSummary {
-  return savedSummarySchema.parse({
-    id: row.id,
-    noteId: row.noteId,
-    jobId: row.jobId,
-    version: row.version,
-    snapshotId: row.snapshotId,
-    source: row.source,
-    analysis: row.analysis,
-    provenance: row.provenance,
-    createdAt: row.createdAt.toISOString(),
-  });
-}
-
-// Lifecycle locks are held even for an unavailable row. Background terminal
-// transitions can then record blocked without throwing away their transaction.
-async function membershipError(tx: Transaction, principal: Principal, workspaceId: string) {
-  idSchema.parse(principal.id);
-  idSchema.parse(workspaceId);
-  const [member] = await tx
-    .select({ revokedAt: workspaceMemberships.revokedAt, deletedAt: workspaces.deletedAt })
-    .from(workspaceMemberships)
-    .innerJoin(workspaces, eq(workspaces.id, workspaceMemberships.workspaceId))
-    .where(
-      and(
-        eq(workspaceMemberships.workspaceId, workspaceId),
-        eq(workspaceMemberships.userId, principal.id),
-      ),
-    )
-    .for("share", { of: [workspaceMemberships, workspaces] })
-    .limit(1);
-
-  return !member || member.revokedAt || member.deletedAt
-    ? new WorkspaceError("forbidden", "Workspace access denied.")
-    : null;
 }
 
 async function lockNote(tx: Transaction, workspaceId: string, noteId: string) {
@@ -309,7 +255,16 @@ async function saved(tx: Transaction, job: AnalysisExecution) {
 }
 
 async function jobDTO(tx: Transaction, job: AnalysisExecution) {
-  const summary = job.status === "succeeded" ? await saved(tx, job) : null;
+  const [summary] =
+    job.status === "succeeded"
+      ? await tx
+          .select({ id: noteSummaries.id })
+          .from(noteSummaries)
+          .where(
+            and(eq(noteSummaries.workspaceId, job.workspaceId), eq(noteSummaries.jobId, job.id)),
+          )
+          .limit(1)
+      : [];
 
   return publicJob(job, summary?.id ?? null);
 }
@@ -766,148 +721,25 @@ export async function isSummaryResearchSourceCurrent(
 }
 
 export function createAnalysisRepository(db: Database) {
+  const read = createRead(db);
+
   return {
-    async overview(
-      principal: Principal,
-      workspaceId: string,
-      noteId: string,
-      canGenerate: boolean,
-    ): Promise<SummaryOverview> {
-      return db.transaction(async (tx) => {
-        const denied = await membershipError(tx, principal, workspaceId);
-        if (denied) {
-          throw denied;
-        }
+    read,
 
-        const note = await lockNote(tx, workspaceId, noteId);
-        if (!note || note.deletedAt) {
-          throw new WorkspaceError("not_found", "Note is unavailable.");
-        }
-
-        const [job] = await tx
-          .select()
-          .from(analysisJobs)
-          .where(and(eq(analysisJobs.workspaceId, workspaceId), eq(analysisJobs.noteId, noteId)))
-          .orderBy(desc(analysisJobs.createdAt), desc(analysisJobs.id))
-          .limit(1);
-        const [summary] = await tx
-          .select({ jobId: noteSummaries.jobId })
-          .from(noteSummaries)
-          .where(and(eq(noteSummaries.workspaceId, workspaceId), eq(noteSummaries.noteId, noteId)))
-          .orderBy(desc(noteSummaries.version))
-          .limit(1);
-        const [run] = await tx
-          .select({ id: processingRuns.id })
-          .from(processingRuns)
-          .innerJoin(
-            recordings,
-            and(
-              eq(recordings.workspaceId, processingRuns.workspaceId),
-              eq(recordings.id, processingRuns.recordingId),
-              isNull(recordings.deletedAt),
-              eq(recordings.status, "ready"),
-            ),
-          )
-          .where(
-            and(
-              eq(processingRuns.workspaceId, workspaceId),
-              eq(processingRuns.noteId, noteId),
-              eq(processingRuns.status, "succeeded"),
-              sql`${processingRuns.transcriptGeneration} > 0`,
-            ),
-          )
-          .orderBy(desc(processingRuns.createdAt), asc(processingRuns.id))
-          .limit(1);
-        const available = !!run;
-        const unavailableReason = canGenerate
-          ? available
-            ? null
-            : "A finalized transcript is required."
-          : "Summary generation is disabled.";
-
-        return {
-          latestJob: job ? await jobDTO(tx, job) : null,
-          latestSummaryJobId: summary?.jobId ?? null,
-          canGenerate: canGenerate && available,
-          unavailableReason,
-        };
-      });
+    // Legacy positional consumers include workflow fixtures and Ask retrieval.
+    // Keep one implementation while those callers migrate to the public read API.
+    overview(principal: Principal, workspaceId: string, noteId: string, canGenerate: boolean) {
+      return read.overview({ principal, workspaceId, noteId, canGenerate });
     },
 
-    async history(
+    history(
       principal: Principal,
       workspaceId: string,
       noteId: string,
       cursor: string | undefined,
       limit: number,
-    ): Promise<SummaryHistory> {
-      return db.transaction(async (tx) => {
-        const denied = await membershipError(tx, principal, workspaceId);
-        if (denied) {
-          throw denied;
-        }
-
-        const note = await lockNote(tx, workspaceId, noteId);
-        if (!note || note.deletedAt) {
-          throw new WorkspaceError("not_found", "Note is unavailable.");
-        }
-
-        let beforeVersion: number | undefined;
-        if (cursor) {
-          const match = /^(\d+):([0-9a-f-]{36})$/i.exec(cursor);
-          if (!match) {
-            throw new WorkspaceError("invalid_cursor", "Invalid summary history cursor.");
-          }
-
-          beforeVersion = Number(match[1]);
-          const [cursorRow] = await tx
-            .select({ version: noteSummaries.version })
-            .from(noteSummaries)
-            .where(
-              and(
-                eq(noteSummaries.workspaceId, workspaceId),
-                eq(noteSummaries.noteId, noteId),
-                eq(noteSummaries.version, beforeVersion),
-                eq(noteSummaries.jobId, match[2]!),
-              ),
-            )
-            .limit(1);
-          if (!cursorRow) {
-            throw new WorkspaceError("invalid_cursor", "Summary history cursor is unavailable.");
-          }
-        }
-
-        const rows = await tx
-          .select({
-            jobId: noteSummaries.jobId,
-            version: noteSummaries.version,
-            createdAt: noteSummaries.createdAt,
-          })
-          .from(noteSummaries)
-          .where(
-            and(
-              eq(noteSummaries.workspaceId, workspaceId),
-              eq(noteSummaries.noteId, noteId),
-              beforeVersion === undefined
-                ? undefined
-                : sql`${noteSummaries.version} < ${beforeVersion}`,
-            ),
-          )
-          .orderBy(desc(noteSummaries.version), desc(noteSummaries.jobId))
-          .limit(limit + 1);
-        const hasMore = rows.length > limit;
-        const items = rows.slice(0, limit).map((row) => ({
-          jobId: row.jobId,
-          version: row.version,
-          createdAt: row.createdAt.toISOString(),
-        }));
-        const last = items.at(-1);
-
-        return {
-          items,
-          nextCursor: hasMore && last ? `${last.version}:${last.jobId}` : null,
-        };
-      });
+    ) {
+      return read.history({ principal, workspaceId, noteId, cursor, limit });
     },
 
     async request(
@@ -1065,13 +897,8 @@ export function createAnalysisRepository(db: Database) {
       });
     },
 
-    async get(principal: Principal, workspaceId: string, jobId: string): Promise<AnalysisJob> {
-      return db.transaction(async (tx) => {
-        const locked = await lockJob(tx, workspaceId, jobId, principal);
-        requireAvailable(locked);
-
-        return jobDTO(tx, locked.job);
-      });
+    get(principal: Principal, workspaceId: string, jobId: string): Promise<AnalysisJob> {
+      return read.status({ principal, workspaceId, jobId });
     },
 
     async cancel(principal: Principal, workspaceId: string, jobId: string): Promise<AnalysisJob> {
@@ -1093,57 +920,12 @@ export function createAnalysisRepository(db: Database) {
       });
     },
 
-    async result(
-      principal: Principal,
-      workspaceId: string,
-      jobId: string,
-    ): Promise<{ summary: SavedSummary; freshness: "current" | "stale" }> {
-      return db.transaction(async (tx) => {
-        const locked = await lockJob(tx, workspaceId, jobId, principal);
-        requireAvailable(locked);
-        const summary = await saved(tx, locked.job);
-        if (!summary || locked.job.status !== "succeeded") {
-          throw new WorkspaceError("not_found", "Summary is not available.");
-        }
-
-        const current =
-          !!locked.job.context && (await referenceCurrent(tx, locked, locked.job.context));
-
-        return { summary, freshness: current ? "current" : "stale" };
-      });
+    result(principal: Principal, workspaceId: string, jobId: string) {
+      return read.result({ principal, workspaceId, jobId });
     },
 
-    async evidence(
-      principal: Principal,
-      workspaceId: string,
-      jobId: string,
-    ): Promise<{ reference: ContextReference; maxContextBytes: number }> {
-      return db.transaction(async (tx) => {
-        // Readers authorize as themselves, independently of the original actor.
-        // Source generation drift is allowed: citations resolve against the
-        // immutable saved snapshot, not a fresh transcript projection.
-        const locked = await lockJob(tx, workspaceId, jobId, principal);
-        requireAvailable(locked);
-
-        if (locked.job.status !== "succeeded" || !locked.job.context) {
-          throw new WorkspaceError("not_found", "Saved summary evidence is not available.");
-        }
-
-        const [summary] = await tx
-          .select({ id: noteSummaries.id })
-          .from(noteSummaries)
-          .where(and(eq(noteSummaries.workspaceId, workspaceId), eq(noteSummaries.jobId, jobId)))
-          .limit(1);
-
-        if (!summary) {
-          throw new WorkspaceError("not_found", "Saved summary evidence is not available.");
-        }
-
-        return {
-          reference: contextReferenceSchema.parse(locked.job.context),
-          maxContextBytes: summaryPolicySchema.parse(locked.job.policy).maxContextBytes,
-        };
-      });
+    evidence(principal: Principal, workspaceId: string, jobId: string) {
+      return read.evidence({ principal, workspaceId, jobId });
     },
 
     async pendingCancellationCleanup(limit = 10) {

@@ -87,10 +87,10 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
     async isCancelled(workspaceId, turnId) {
       const current = await repository((repo) => repo.execution(workspaceId, turnId));
 
-      return !current || !["queued", "running"].includes(current.turn.status);
+      return !current || ["cancelled", "failed", "interrupted"].includes(current.turn.status);
     },
-    history: (workspaceId, threadId, limit) =>
-      repository((repo) => repo.contextHistory(workspaceId, threadId, limit)),
+    history: (workspaceId, threadId, limit, beforeSequence) =>
+      repository((repo) => repo.read.context(workspaceId, threadId, limit, beforeSequence)),
     researchCommandAcknowledgements: (principal, workspaceId, threadId, operationIds) =>
       withJobDatabase(
         env,

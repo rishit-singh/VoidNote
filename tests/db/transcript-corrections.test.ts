@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
 import { platformTables } from "./platform-tables";
@@ -27,11 +28,13 @@ if (!url || !/(^|[_-])test($|[_-])/.test(decodeURIComponent(new URL(url).pathnam
   throw new Error("A dedicated empty TEST_DATABASE_URL is required.");
 const sql = postgres(url, { max: 12, prepare: false, connect_timeout: 5, onnotice: () => {} });
 let queryCount = 0;
+let queries: string[] = [];
 const db = drizzle(sql, {
   schema,
   logger: {
-    logQuery: () => {
+    logQuery: (query) => {
       queryCount += 1;
+      queries.push(query);
     },
   },
 });
@@ -168,6 +171,17 @@ async function fixture(inputTurns = turns) {
     person,
     note,
   };
+}
+
+async function waitForDatabaseBlock(waiterPid: number, blocker: number | number[]) {
+  const expected = Array.isArray(blocker) ? blocker : [blocker];
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    const [row] = await sql<{ blockers: number[] }[]>`
+      select pg_blocking_pids(${waiterPid}) as blockers`;
+    if (row?.blockers.some((pid) => expected.includes(pid))) return;
+    await delay(10);
+  }
+  throw new Error(`Expected database lock dependency ${waiterPid} -> ${expected.join(",")}`);
 }
 function assign(items: CorrectedTurn[], personId?: string): CorrectionCommand {
   return {
@@ -474,7 +488,19 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
   void it("materializes once, preserves provider originals/overlap and distinguishes manual unknown", async () => {
     const s = await fixture();
     assert.equal(await generation(s), 1);
+    queries = [];
     const pages = await Promise.all(Array.from({ length: 4 }, () => s.page()));
+    assert.equal(
+      queries.filter((query) => /insert into transcript_segments/i.test(query)).length,
+      1,
+      "concurrent cold readers must share one committed initialization",
+    );
+    queries = [];
+    assert.deepEqual(await s.page(), pages[0]);
+    assert.ok(
+      queries.every((query) => !/\b(insert|update|delete)\b/i.test(query)),
+      "a warm page must not issue writes or take FOR UPDATE",
+    );
     assert.equal(await generation(s), 1);
     assert.deepEqual(pages[0], pages[1]);
     const initial = correctedTranscriptPageSchema.parse(pages[0]).items;
@@ -514,6 +540,117 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     assert.deepEqual(note, { revision: 1, transcript: "Manual note text" });
     assert.equal(saved.receipt.affectedCount, 1);
     assert.deepEqual(await counts(s.workspaceId), { batches: 1, outbox: 1, samples: 0 });
+  });
+
+  void it("warm readers overlap while their generation fence excludes correction through preflight and payload", async () => {
+    const s = await fixture();
+    const original = (await s.page()).items;
+    const readerClient = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    const otherClient = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    const writerClient = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    const reader = createTranscriptCorrectionRepository(drizzle(readerClient, { schema }));
+    const other = createTranscriptCorrectionRepository(drizzle(otherClient, { schema }));
+    const writer = createTranscriptCorrectionRepository(drizzle(writerClient, { schema }));
+    const [readerPid] = await readerClient<{ pid: number }[]>`select pg_backend_pid() as pid`;
+    const [otherPid] = await otherClient<{ pid: number }[]>`select pg_backend_pid() as pid`;
+    const [writerPid] = await writerClient<{ pid: number }[]>`select pg_backend_pid() as pid`;
+    const held = Promise.withResolvers<number>();
+    const release = Promise.withResolvers<void>();
+    // Only the payload joins people. Hold it after metadata preflight has run,
+    // without replacing or mocking either repository statement.
+    const blocker = sql.begin(async (tx) => {
+      await tx`lock table people in access exclusive mode`;
+      const [pid] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      held.resolve(pid!.pid);
+      await release.promise;
+    });
+    void blocker.catch(held.reject);
+    const blockerPid = await held.promise;
+    const firstRead = reader.transcript(s.principal, s.workspaceId, s.noteId, s.runId);
+    const secondRead = other.transcript(s.principal, s.workspaceId, s.noteId, s.runId);
+    let correction: ReturnType<typeof writer.command> | undefined;
+    try {
+      await waitForDatabaseBlock(readerPid!.pid, blockerPid);
+      await waitForDatabaseBlock(otherPid!.pid, blockerPid);
+      correction = writer.command(s.principal, s.workspaceId, s.noteId, s.runId, {
+        kind: "edit",
+        commandId: randomUUID(),
+        utteranceId: original[0]!.id,
+        expectedRevision: original[0]!.revision,
+        text: "Updated after the shared page generation.",
+        startSeconds: original[0]!.startSeconds,
+        endSeconds: original[0]!.endSeconds,
+      });
+      await waitForDatabaseBlock(writerPid!.pid, [readerPid!.pid, otherPid!.pid]);
+      release.resolve();
+      const [first, second] = await Promise.all([firstRead, secondRead]);
+      assert.deepEqual(first.items, original);
+      assert.deepEqual(second.items, original);
+      await correction;
+      assert.equal((await s.page()).items[0]!.text, "Updated after the shared page generation.");
+    } finally {
+      release.resolve();
+      await Promise.allSettled([
+        blocker,
+        firstRead,
+        secondRead,
+        ...(correction ? [correction] : []),
+      ]);
+      await Promise.all([
+        readerClient.end({ timeout: 5 }),
+        otherClient.end({ timeout: 5 }),
+        writerClient.end({ timeout: 5 }),
+      ]);
+    }
+  });
+
+  void it("reauthorizes membership and recording lifecycle after ending a cold read transaction", async () => {
+    for (const change of ["membership", "recording"] as const) {
+      const s = await fixture();
+      let crossedBoundary = false;
+      // Intercept only the completed transaction boundary. Both read attempts
+      // and the intervening lifecycle change execute against real PostgreSQL.
+      const boundaryDb = new Proxy(db, {
+        get(target, property, receiver): unknown {
+          if (property !== "transaction") return Reflect.get(target, property, receiver);
+          return async (
+            work: Parameters<typeof db.transaction>[0],
+            config?: Parameters<typeof db.transaction>[1],
+          ) => {
+            const result = await target.transaction(work, config);
+            if (result === null && !crossedBoundary) {
+              crossedBoundary = true;
+              if (change === "membership") {
+                await sql`update workspace_memberships set revoked_at=now()
+                  where workspace_id=${s.workspaceId} and user_id=${s.principal.id}`;
+              } else {
+                await sql`update recordings set deleted_at=now()
+                  where workspace_id=${s.workspaceId} and id=${s.recordingId}`;
+              }
+            }
+            return result;
+          };
+        },
+      });
+      await assert.rejects(
+        createTranscriptCorrectionRepository(boundaryDb).transcript(
+          s.principal,
+          s.workspaceId,
+          s.noteId,
+          s.runId,
+        ),
+        code(change === "membership" ? "forbidden" : "not_found"),
+      );
+      assert.equal(crossedBoundary, true);
+      const [run] = await sql`
+        select corrections_materialized_at from processing_runs
+        where workspace_id=${s.workspaceId} and id=${s.runId}`;
+      assert.equal(run!.corrections_materialized_at, null);
+      const [overlay] = await sql`
+        select count(*)::integer as count from transcript_segments
+        where workspace_id=${s.workspaceId} and run_id=${s.runId}`;
+      assert.equal(overlay!.count, 0);
+    }
   });
 
   void it("reuses one persisted identity across tracks/recordings and renames without reassigning", async () => {
@@ -1047,8 +1184,9 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
         text: `Speech ${i}`,
       })),
     );
-    // Two authorization reads, two scope/lock reads, and two batched page
-    // reads. The first read may also materialize the overlay in two statements.
+    // Warm reads: two authorization, two scope/fence, two bounded page reads.
+    // A cold miss ends its four-statement read transaction before the same
+    // authorization/fences plus two initialization writes and page reads.
     const pageReadBudget = 6;
     queryCount = 0;
     const page = await s.page();
@@ -1056,7 +1194,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     assert.equal(page.items.length, 100);
     assert.ok(page.nextCursor);
     assert.ok(
-      fullPageQueries > 0 && fullPageQueries <= pageReadBudget + 2,
+      fullPageQueries > 0 && fullPageQueries <= pageReadBudget + 6,
       `full transcript page made ${fullPageQueries} queries`,
     );
 

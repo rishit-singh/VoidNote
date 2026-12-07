@@ -2,8 +2,6 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "dri
 import { z } from "zod";
 
 import {
-  type AssistantHistory,
-  assistantHistoryInputSchema,
   type AssistantMessage,
   assistantMessageSchema,
   assistantOutputThreadSchema,
@@ -16,6 +14,7 @@ import {
   assistantMemoryMutationSchema,
   assistantProfileMutationSchema,
 } from "../../contracts/assistant/lineage";
+import { assistantPublicationReceiptSchema } from "../../contracts/assistant/publication";
 import { idSchema, type Principal, WorkspaceError } from "../../contracts/workspace";
 import type { TraceCarrier } from "../../telemetry/context";
 import {
@@ -46,14 +45,7 @@ import {
   turnScope,
   validateSources,
 } from "./shared";
-
-const cursorSchema = z.object({
-  v: z.literal(1),
-  workspaceId: idSchema,
-  actorId: idSchema,
-  threadId: idSchema,
-  before: z.number().int().positive(),
-});
+import { fencePublicationSources, SourceClosureChanged } from "./source-fences";
 
 const publicOutputSchema = assistantMessageSchema.pick({ text: true, tools: true, sources: true });
 
@@ -63,6 +55,59 @@ const outputSchema = publicOutputSchema.extend({
 });
 
 export type AssistantTurnOutput = z.infer<typeof outputSchema>;
+
+async function publicationReceipt(
+  tx: Transaction,
+  workspaceId: string,
+  actorId: string,
+  turn: AssistantTurn,
+) {
+  const messages = await tx
+    .select()
+    .from(assistantMessages)
+    .where(
+      and(
+        eq(assistantMessages.workspaceId, workspaceId),
+        eq(assistantMessages.threadId, turn.threadId),
+        eq(assistantMessages.turnId, turn.id),
+      ),
+    );
+
+  const user = messages.find((message) => message.role === "user");
+
+  const reply = messages.find((message) => message.role === "assistant");
+
+  if (!user || !reply) {
+    throw new Error("Succeeded assistant turn has incomplete committed messages");
+  }
+
+  const [predecessor] = await tx
+    .select({ id: assistantMessages.id, sequence: assistantMessages.sequence })
+    .from(assistantMessages)
+    .where(
+      and(
+        eq(assistantMessages.workspaceId, workspaceId),
+        eq(assistantMessages.threadId, turn.threadId),
+        lt(assistantMessages.sequence, user.sequence),
+      ),
+    )
+    .orderBy(desc(assistantMessages.sequence))
+    .limit(1);
+
+  return assistantPublicationReceiptSchema.parse({
+    ...turn,
+    publication: {
+      workspaceId,
+      actorId,
+      userMessage: publicMessage(user),
+      message: publicMessage(reply),
+      acceptanceSequence: user.sequence,
+      sequence: reply.sequence,
+      predecessorSequence: predecessor?.sequence ?? 0,
+      predecessorMessageId: predecessor?.id ?? null,
+    },
+  });
+}
 
 // Runtime methods never trust their previously captured Principal. Reconstruct
 // ownership from the persisted turn, then recheck membership and note lifecycle.
@@ -315,211 +360,6 @@ export function createTurnOperations(db: Database) {
       return row ? publicMessage(row.message) : null;
     },
 
-    async contextHistory(
-      workspaceId: string,
-      threadId: string,
-      limit = 30,
-    ): Promise<AssistantMessage[]> {
-      idSchema.parse(workspaceId);
-      idSchema.parse(threadId);
-      z.number().int().min(1).max(50).parse(limit);
-
-      return db.transaction(async (tx) => {
-        const [candidate] = await tx
-          .select({ actorId: assistantThreads.actorId })
-          .from(assistantThreads)
-          .where(
-            and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
-          )
-          .limit(1);
-
-        if (!candidate) {
-          throw new WorkspaceError("not_found", "Conversation not found");
-        }
-
-        const principal: Principal = { id: candidate.actorId, email: null };
-
-        await authorize(tx, principal, workspaceId);
-        await requireThread(tx, principal, workspaceId, threadId);
-        await tx
-          .select({ id: assistantThreads.id })
-          .from(assistantThreads)
-          .where(
-            and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
-          )
-          .for("share");
-
-        const rows = await tx
-          .select()
-          .from(assistantMessages)
-          .where(
-            and(
-              eq(assistantMessages.workspaceId, workspaceId),
-              eq(assistantMessages.threadId, threadId),
-            ),
-          )
-          .orderBy(desc(assistantMessages.sequence))
-          .limit(limit);
-
-        // Published replies are historical conversation, not newly retrieved
-        // evidence. Keep their original metadata for audit; current evidence is
-        // checked separately when retrieved and when a new reply is published.
-        return rows.map(publicMessage).reverse();
-      });
-    },
-
-    async history(
-      principal: Principal,
-      workspaceId: string,
-      threadId: string,
-      cursor?: string,
-      limit = 30,
-      rejectedAdmissionId?: string,
-    ): Promise<AssistantHistory> {
-      assistantHistoryInputSchema.parse({ workspaceId, threadId, cursor, limit });
-
-      if (rejectedAdmissionId !== undefined) {
-        idSchema.parse(rejectedAdmissionId);
-      }
-
-      let before: number | undefined;
-
-      if (cursor !== undefined) {
-        try {
-          const decoded = cursorSchema.parse(
-            JSON.parse(atob(cursor.replaceAll("-", "+").replaceAll("_", "/"))) as unknown,
-          );
-
-          if (
-            decoded.workspaceId !== workspaceId ||
-            decoded.actorId !== principal.id ||
-            decoded.threadId !== threadId
-          ) {
-            throw new Error("Cursor scope changed");
-          }
-
-          before = decoded.before;
-        } catch {
-          throw new WorkspaceError("invalid_cursor", "Invalid conversation cursor");
-        }
-      }
-
-      return db.transaction(async (tx) => {
-        await authorize(tx, principal, workspaceId);
-        // A shared thread lock makes messages and active turn one consistent
-        // snapshot, while commands serialize through its update lock.
-        await requireThread(tx, principal, workspaceId, threadId);
-        const [thread] = await tx
-          .select()
-          .from(assistantThreads)
-          .where(
-            and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, threadId)),
-          )
-          .for("share");
-
-        const rows = await tx
-          .select()
-          .from(assistantMessages)
-          .where(
-            and(
-              eq(assistantMessages.workspaceId, workspaceId),
-              eq(assistantMessages.threadId, threadId),
-              before === undefined ? undefined : lt(assistantMessages.sequence, before),
-            ),
-          )
-          .orderBy(desc(assistantMessages.sequence))
-          .limit(limit + 1);
-
-        const [turn] = await tx
-          .select()
-          .from(assistantTurns)
-          .where(
-            and(
-              eq(assistantTurns.workspaceId, workspaceId),
-              eq(assistantTurns.threadId, threadId),
-              inArray(assistantTurns.status, ["queued", "running"]),
-            ),
-          )
-          .limit(1);
-
-        // Acceptance sequence, rather than wall-clock ties or completion time,
-        // identifies the latest user turn deterministically.
-        const [latest] = await tx
-          .select({ turn: assistantTurns, sequence: assistantMessages.sequence })
-          .from(assistantTurns)
-          .innerJoin(
-            assistantMessages,
-            and(
-              eq(assistantMessages.workspaceId, workspaceId),
-              eq(assistantMessages.turnId, assistantTurns.id),
-              eq(assistantMessages.role, "user"),
-            ),
-          )
-          .where(
-            and(eq(assistantTurns.workspaceId, workspaceId), eq(assistantTurns.threadId, threadId)),
-          )
-          .orderBy(desc(assistantMessages.sequence))
-          .limit(1);
-
-        const page = rows.slice(0, limit);
-
-        const oldest = page.at(-1);
-
-        let latestRejectedAdmissionId: string | undefined;
-
-        if (
-          rejectedAdmissionId !== undefined &&
-          !rows.some((message) => message.turnId === rejectedAdmissionId && message.role === "user")
-        ) {
-          // A page miss is not proof of absence: a lost export acknowledgement
-          // can leave the original user message anywhere in the SQL thread.
-          const [persisted] =
-            rows.length > limit || before !== undefined
-              ? await tx
-                  .select({ id: assistantMessages.id })
-                  .from(assistantMessages)
-                  .where(
-                    and(
-                      eq(assistantMessages.workspaceId, workspaceId),
-                      eq(assistantMessages.threadId, threadId),
-                      eq(assistantMessages.turnId, rejectedAdmissionId),
-                      eq(assistantMessages.role, "user"),
-                    ),
-                  )
-                  .limit(1)
-              : [];
-
-          if (!persisted) {
-            latestRejectedAdmissionId = rejectedAdmissionId;
-          }
-        }
-
-        return {
-          thread: publicThread(thread!),
-          messages: page.reverse().map(publicMessage),
-          activeTurn: turn ? publicTurn(turn) : null,
-          latestTurn: latest ? publicTurn(latest.turn) : null,
-          latestAcceptanceSequence: latest?.sequence ?? 0,
-          ...(latestRejectedAdmissionId === undefined ? {} : { latestRejectedAdmissionId }),
-          nextCursor:
-            rows.length > limit && oldest
-              ? btoa(
-                  JSON.stringify({
-                    v: 1,
-                    workspaceId,
-                    actorId: principal.id,
-                    threadId,
-                    before: oldest.sequence,
-                  }),
-                )
-                  .replaceAll("+", "-")
-                  .replaceAll("/", "_")
-                  .replace(/=+$/, "")
-              : null,
-        };
-      });
-    },
-
     async requestTurn(
       principal: Principal,
       workspaceId: string,
@@ -639,91 +479,120 @@ export function createTurnOperations(db: Database) {
 
       const hash = fingerprint(output);
 
-      return db.transaction(async (tx) => {
-        const execution = await executionRows(tx, workspaceId, turnId, true);
+      const publish = () =>
+        db.transaction(async (tx) => {
+          const execution = await executionRows(tx, workspaceId, turnId, true);
 
-        if (!execution) {
-          return null;
-        }
-
-        const { principal, thread, turn } = execution;
-
-        if (turn.status === "succeeded") {
-          if (turn.outputFingerprint !== hash) {
-            throw new WorkspaceError("command_reused", "Turn already has a different output");
+          if (!execution) {
+            return null;
           }
 
-          return publicTurn(turn);
-        }
+          const { principal, thread, turn } = execution;
 
-        if (turn.status !== "running") {
-          return publicTurn(turn);
-        }
+          if (turn.status === "succeeded") {
+            if (turn.outputFingerprint !== hash) {
+              throw new WorkspaceError("command_reused", "Turn already has a different output");
+            }
 
-        // This cache lives only for this locked publication transaction. Its
-        // verified supersession maps remain fixed throughout source validation.
-        const budget = sourceValidationBudget(true);
+            return publicationReceipt(tx, workspaceId, principal.id, publicTurn(turn));
+          }
 
-        budget.memorySupersessions = await verifiedMemorySupersessions(
-          tx,
-          principal,
-          workspaceId,
-          turnId,
-          output.memoryMutations ?? [],
-          output.tools,
-        );
-        budget.profileSupersessions = await verifiedProfileSupersessions(
-          tx,
-          principal,
-          workspaceId,
-          turnId,
-          output.profileMutations ?? [],
-          output.tools,
-        );
-        const sources = await validateSources(tx, principal, workspaceId, output.sources, budget);
+          if (turn.status !== "running") {
+            return publicTurn(turn);
+          }
 
-        const tools = [];
+          // This cache lives only for this locked publication transaction. Its
+          // verified supersession maps remain fixed throughout source validation.
+          const budget = sourceValidationBudget(true);
 
-        for (const tool of output.tools) {
-          tools.push({
-            ...tool,
-            sources: await validateSources(tx, principal, workspaceId, tool.sources, budget),
-          });
-        }
-
-        const published = publicOutputSchema.safeParse({ text: output.text, tools, sources });
-
-        if (!published.success) {
-          throw new WorkspaceError("conflict", "Reconciled reply exceeds its source bounds");
-        }
-
-        const now = new Date();
-
-        await tx.insert(assistantMessages).values({
-          workspaceId,
-          id: deterministicId(workspaceId, turnId, "assistant-message"),
-          threadId: thread.id,
-          turnId,
-          role: "assistant",
-          ...published.data,
-          sequence: ((await latestMessage(tx, workspaceId, thread.id))?.sequence ?? 0) + 1,
-          createdAt: now,
-        });
-        const [completed] = await tx
-          .update(assistantTurns)
-          .set({ status: "succeeded", outputFingerprint: hash, error: null, updatedAt: now })
-          .where(turnScope(workspaceId, turnId))
-          .returning();
-
-        await tx
-          .update(assistantThreads)
-          .set({ updatedAt: now })
-          .where(
-            and(eq(assistantThreads.workspaceId, workspaceId), eq(assistantThreads.id, thread.id)),
+          budget.memorySupersessions = await verifiedMemorySupersessions(
+            tx,
+            principal,
+            workspaceId,
+            turnId,
+            output.memoryMutations ?? [],
+            output.tools,
           );
+          budget.profileSupersessions = await verifiedProfileSupersessions(
+            tx,
+            principal,
+            workspaceId,
+            turnId,
+            output.profileMutations ?? [],
+            output.tools,
+          );
+          await fencePublicationSources({
+            tx,
+            principal,
+            workspaceId,
+            sources: [...output.sources, ...output.tools.flatMap((tool) => tool.sources)],
+            budget,
+          });
+          const sources = await validateSources(tx, principal, workspaceId, output.sources, budget);
 
-        return publicTurn(completed!);
-      });
+          const tools = [];
+
+          for (const tool of output.tools) {
+            tools.push({
+              ...tool,
+              sources: await validateSources(tx, principal, workspaceId, tool.sources, budget),
+            });
+          }
+
+          const published = publicOutputSchema.safeParse({ text: output.text, tools, sources });
+
+          if (!published.success) {
+            throw new WorkspaceError("conflict", "Reconciled reply exceeds its source bounds");
+          }
+
+          const now = new Date();
+
+          await tx.insert(assistantMessages).values({
+            workspaceId,
+            id: deterministicId(workspaceId, turnId, "assistant-message"),
+            threadId: thread.id,
+            turnId,
+            role: "assistant",
+            ...published.data,
+            sequence: ((await latestMessage(tx, workspaceId, thread.id))?.sequence ?? 0) + 1,
+            createdAt: now,
+          });
+          const [completed] = await tx
+            .update(assistantTurns)
+            .set({ status: "succeeded", outputFingerprint: hash, error: null, updatedAt: now })
+            .where(turnScope(workspaceId, turnId))
+            .returning();
+
+          await tx
+            .update(assistantThreads)
+            .set({ updatedAt: now })
+            .where(
+              and(
+                eq(assistantThreads.workspaceId, workspaceId),
+                eq(assistantThreads.id, thread.id),
+              ),
+            );
+
+          return publicationReceipt(tx, workspaceId, principal.id, publicTurn(completed!));
+        });
+
+      // Discovery races retry only SQL, retaining the original publication identity
+      // and provider output. A changed pinned revision remains a semantic conflict.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return await publish();
+        } catch (error) {
+          if (!(error instanceof SourceClosureChanged)) {
+            throw error;
+          }
+
+          if (attempt >= 2) {
+            // Contention is recoverable, unlike stale pinned evidence. Preserve
+            // the runtime's pending output for its existing export retry.
+            throw error;
+          }
+        }
+      }
     },
 
     async failTurn(

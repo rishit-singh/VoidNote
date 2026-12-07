@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { it } from "node:test";
+import { QueryObserver } from "@tanstack/react-query";
 
 import type { AnalysisJob } from "../../src/contracts/analysis";
 import {
@@ -333,6 +334,40 @@ void it("terminal completion notifies once and invalidates the saved result, his
     });
     assert.equal(notifyCount, 1);
   } finally {
+    browser.restore();
+  }
+});
+
+void it("a terminal status observer stops fetching across invalidation and focus-style refetch", async () => {
+  const browser = installBrowser({ userId, workspaceId, epoch: 8 });
+  const { runtime } = browser;
+  let fetches = 0;
+  const completed = Promise.withResolvers<void>();
+  const observer = new QueryObserver(
+    runtime.queryClient,
+    summaryJobQueryOptions(workspaceId, jobId, {
+      getRuntime: () => runtime,
+      notifyChange: () => {},
+      fetchJob: () => {
+        fetches += 1;
+        return Promise.resolve(makeJob("succeeded"));
+      },
+    }),
+  );
+  const unsubscribe = observer.subscribe((result) => {
+    if (result.data?.status === "succeeded") {
+      completed.resolve();
+    }
+  });
+  try {
+    await completed.promise;
+    const filter = runtime.trpc.summaries.job.queryFilter({ workspaceId, jobId });
+    await runtime.queryClient.invalidateQueries(filter);
+    await runtime.queryClient.refetchQueries({ ...filter, type: "active" });
+    assert.equal(fetches, 1);
+  } finally {
+    unsubscribe();
+    observer.destroy();
     browser.restore();
   }
 });

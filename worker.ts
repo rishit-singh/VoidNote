@@ -86,8 +86,8 @@ export default instrumentWorker<CloudflareEnv>({
       ["assistant.artifacts.dispatch", dispatchAssistantArtifacts],
       ["conversation.summary.reconcile", reconcileConversationSummaries],
     ] as const;
-    await traceOperation("worker.scheduled", () =>
-      Promise.all(
+    await traceOperation("worker.scheduled", async () => {
+      const outcomes = await Promise.allSettled(
         dispatchers.map(async ([operation, dispatch]) => {
           try {
             await traceOperation(`worker.scheduled.${operation}`, async () => {
@@ -103,8 +103,16 @@ export default instrumentWorker<CloudflareEnv>({
             throw error;
           }
         }),
-      ),
-    );
+      );
+      // Keep the invocation alive for every started lane. A rejected dispatcher
+      // must not cut off independent exports, cleanup or usage settlement.
+      const failures = outcomes.flatMap((outcome) =>
+        outcome.status === "rejected" ? [outcome.reason as unknown] : [],
+      );
+      if (failures.length) {
+        throw new AggregateError(failures, "Scheduled dispatch failed");
+      }
+    });
   },
   async queue(batch, env, ctx) {
     for (const message of batch.messages) {

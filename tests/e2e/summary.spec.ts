@@ -10,6 +10,15 @@ import {
 } from "../../src/contracts/analysis";
 import { expect, test, timestamp, workspaceId, type WorkspaceFixture } from "./workspace-fixture";
 
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((release) => {
+    resolve = release;
+  });
+
+  return { promise, resolve };
+}
+
 async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
   const note = workspace.seedNote({ title: "Summary acceptance" });
   const source = { noteId: note.id, recordingId: randomUUID(), runId: randomUUID(), generation: 1 };
@@ -24,6 +33,13 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
     prematureResultReads: 0,
     resultGates: new Map<string, Promise<void>>(),
     resultReads: [] as string[],
+    jobReads: [] as string[],
+    evidenceReads: [] as string[],
+    completedReads: [] as string[],
+    evidenceGates: new Map<string, Promise<void>>(),
+    failEvidence: false,
+    failHistory: false,
+    evidenceSnapshotId: null as string | null,
   };
   const finish = (text = "The team agreed to ship on Friday.") => {
     const statement = {
@@ -102,6 +118,7 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
         });
       case "/api/summaries.history":
         summaryHistoryInputSchema.parse(raw);
+        if (state.failHistory) return unavailable();
         return ok({
           items: [...state.saved]
             .reverse()
@@ -133,6 +150,7 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
         return ok({ job });
       }
       case "/api/summaries.job":
+        state.jobReads.push(input.jobId!);
         return ok(state.jobs.find((item) => item.id === input.jobId));
       case "/api/summaries.cancel": {
         const job = state.jobs.find((item) => item.id === input.jobId)!;
@@ -147,15 +165,20 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
         }
         state.resultReads.push(summary.jobId);
         await state.resultGates.get(summary.jobId);
-        return ok({ summary, freshness: state.freshness });
+        await ok({ summary, freshness: state.freshness });
+        state.completedReads.push(`result:${summary.jobId}`);
+        return;
       }
       case "/api/summaries.evidence": {
+        state.evidenceReads.push(input.jobId!);
+        await state.evidenceGates.get(input.jobId!);
+        if (state.failEvidence) return unavailable();
         const summary = state.saved.find((item) => item.jobId === input.jobId)!;
         const citation = summary.analysis.quickSummary[0]!.citations[0]!;
         const evidenceId = citation.evidenceId;
         const startSeconds = (summary.version - 1) * 60 + 2;
-        return ok({
-          snapshotId: input.jobId,
+        await ok({
+          snapshotId: state.evidenceSnapshotId ?? input.jobId,
           source,
           passages: [
             {
@@ -174,6 +197,8 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
             },
           ],
         });
+        state.completedReads.push(`evidence:${input.jobId}`);
+        return;
       }
       default:
         return route.abort("failed");
@@ -183,8 +208,146 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
     await page.goto(`/notes/${note.id}`);
     await page.getByRole("tab", { name: "Summary", exact: true }).click();
   };
-  return { state, finish, open, owner };
+  const seedSaved = (text: string) => {
+    const id = randomUUID();
+    state.jobs.push({
+      id,
+      commandId: id,
+      noteId: note.id,
+      source,
+      status: "queued",
+      resultId: null,
+      error: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    finish(text);
+
+    return id;
+  };
+  return { state, finish, open, owner, seedSaved, note };
 }
+
+test("saved text and evidence start independently without a job-status request", async ({
+  page,
+  workspace,
+}) => {
+  const { state, open, seedSaved } = await summaryFixture(page, workspace);
+  const jobId = seedSaved("Saved summary opens independently.");
+  const result = gate();
+  const evidence = gate();
+  state.resultGates.set(jobId, result.promise);
+  state.evidenceGates.set(jobId, evidence.promise);
+  try {
+    await open();
+    await expect.poll(() => state.resultReads).toEqual([jobId]);
+    await expect.poll(() => state.evidenceReads).toEqual([jobId]);
+    expect(state.jobReads).toEqual([]);
+    result.resolve();
+    await expect(
+      page.getByText("Saved summary opens independently.", { exact: true }).first(),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Play source:/ })).toHaveCount(0);
+    expect(state.jobReads).toEqual([]);
+  } finally {
+    result.resolve();
+    evidence.resolve();
+  }
+  await expect(
+    page
+      .getByRole("button", { name: "Play source: Saved summary opens independently.", exact: true })
+      .first(),
+  ).toBeVisible();
+  expect(state.jobReads).toEqual([]);
+});
+
+test("failed evidence and history keep useful saved text visible without status polling", async ({
+  page,
+  workspace,
+}) => {
+  const { state, open, seedSaved } = await summaryFixture(page, workspace);
+  seedSaved("Useful saved summary survives ancillary failures.");
+  state.failEvidence = true;
+  state.failHistory = true;
+  await open();
+  await expect(
+    page.getByText("Useful saved summary survives ancillary failures.", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(page.getByText(/Source links are temporarily unavailable/)).toBeVisible();
+  await expect(page.getByText(/Could not load summary history/)).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Play source:/ })).toHaveCount(0);
+  expect(state.jobReads).toEqual([]);
+});
+
+test("evidence from a different snapshot never activates saved-summary citations", async ({
+  page,
+  workspace,
+}) => {
+  const { state, open, seedSaved } = await summaryFixture(page, workspace);
+  seedSaved("Saved text with mismatched evidence.");
+  state.evidenceSnapshotId = randomUUID();
+  await open();
+  await expect.poll(() => state.evidenceReads.length).toBe(1);
+  await expect(
+    page.getByText("Saved text with mismatched evidence.", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Play source:/ })).toHaveCount(0);
+  expect(state.jobReads).toEqual([]);
+});
+
+test("late saved reads cannot restore the outgoing account's summary after a scope switch", async ({
+  page,
+  workspace,
+}) => {
+  const { state, open, seedSaved, note } = await summaryFixture(page, workspace);
+  const jobId = seedSaved("Private outgoing summary.");
+  const nextSession = {
+    user: { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", email: "other@example.test" },
+    workspace: { id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", name: "Other workspace" },
+  };
+  const nextNote = workspace.seedNote({
+    workspaceId: nextSession.workspace.id,
+    title: "Other account note",
+  });
+  // The focus refresh keeps the current URL while reloading its note under the
+  // new scope. This expected absence is not an unhandled fixture API request.
+  await page.route(
+    (url) => url.pathname === `/api/workspaces/${nextSession.workspace.id}/notes/${note.id}`,
+    async (route) => {
+      expect(route.request().method()).toBe("GET");
+      await route.fulfill({
+        status: 404,
+        json: { error: "Record not found.", code: "not_found" },
+      });
+    },
+  );
+  const result = gate();
+  const evidence = gate();
+  state.resultGates.set(jobId, result.promise);
+  state.evidenceGates.set(jobId, evidence.promise);
+  try {
+    await open();
+    await expect.poll(() => state.resultReads).toEqual([jobId]);
+    await expect.poll(() => state.evidenceReads).toEqual([jobId]);
+    workspace.session = nextSession;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByText(nextSession.user.email, { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("complementary").getByRole("link", { name: nextNote.title, exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Note not found", { exact: true })).toBeVisible();
+    result.resolve();
+    evidence.resolve();
+    await expect
+      .poll(() => [...state.completedReads].sort())
+      .toEqual([`evidence:${jobId}`, `result:${jobId}`]);
+    await expect(page.getByText("Private outgoing summary.", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Play source:/ })).toHaveCount(0);
+  } finally {
+    result.resolve();
+    evidence.resolve();
+  }
+});
 
 test("summary owners link to profiles and uncertainties remain available", async ({
   page,
@@ -314,6 +477,7 @@ test("a failed newer attempt stays visible without replacing the latest useful s
   failedAttempt.status = "failed";
   failedAttempt.error = "The Summary provider failed before a valid answer was produced.";
   state.freshness = "stale";
+  state.jobReads.length = 0;
   await page.reload();
   await page.getByRole("tab", { name: "Summary", exact: true }).click();
 
@@ -330,6 +494,7 @@ test("a failed newer attempt stays visible without replacing the latest useful s
   await page.getByText(/Summary history/).click();
   await expect(page.getByRole("button", { name: /^Latest · / })).toBeVisible();
   expect(state.saved).toHaveLength(1);
+  expect(state.jobReads).toEqual([]);
 });
 
 test("lost acceptance is retried with the exact durable command after reload", async ({

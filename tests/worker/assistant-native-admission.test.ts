@@ -132,6 +132,9 @@ function fixture(
     holdHistory?: boolean;
     holdHistoryReads?: number[];
     historyFailure?: boolean;
+    publicationReceipt?: boolean;
+    loseCompletionAck?: boolean;
+    publicationGap?: boolean;
   } = {},
 ) {
   const calls: string[] = [];
@@ -162,6 +165,7 @@ function fixture(
   const savedAdmissions = new Map<string, AssistantSendReceipt>();
   const outputReaders: Array<ReadableStreamDefaultReader<Uint8Array>> = [];
   let exportOutage = options.exportOutage ?? false;
+  let loseCompletionAck = options.loseCompletionAck ?? false;
   let exportRejection = options.exportRejection;
   let beforeSubmitFailure = options.beforeSubmitFailure ?? false;
   let afterSubmitFailure = options.afterSubmitFailure ?? false;
@@ -228,7 +232,7 @@ function fixture(
         return Response.json({
           thread: { ...thread, id: input.threadId },
           existing: existing ? { ...existing, replayed: true } : null,
-          acceptanceSequence: savedAdmissions.size + 1,
+          acceptanceSequence: (historyByThread.get(input.threadId)?.length ?? 0) + 1,
           previousMessageId: historyByThread.get(input.threadId)?.at(-1)?.id ?? null,
           userMessageId: input.turnId,
         });
@@ -274,6 +278,9 @@ function fixture(
         const requestedThreadId = String(args[1]);
         const limit = Number(args[2]);
         const readNumber = historyReads.length + 1;
+        // Freeze the MVCC result before delaying delivery to exercise stale
+        // response fencing rather than merely delaying query execution.
+        const rows = [...(historyByThread.get(requestedThreadId) ?? [])];
         historyReads.push({ threadId: requestedThreadId, limit });
         historyReadSignals.get(readNumber)?.resolve();
         historyStarted.resolve();
@@ -286,10 +293,11 @@ function fixture(
           historyFinished.resolve();
           return new Response("History unavailable", { status: 503 });
         }
-        const rows = historyByThread.get(requestedThreadId) ?? [];
         historyFinishSignals.get(readNumber)?.resolve();
         historyFinished.resolve();
-        return Response.json(rows.slice(-limit));
+        const before =
+          args[3] === undefined || args[3] === null ? rows.length + 1 : Number(args[3]);
+        return Response.json(rows.slice(0, before - 1).slice(-limit));
       }
       case "/researchCommandAcknowledgements":
         return Response.json([]);
@@ -319,21 +327,46 @@ function fixture(
         const receipt = savedAdmissions.get(saved.id);
         assert.ok(receipt);
         const rows = historyByThread.get(receipt.threadId) ?? [];
-        rows.push(receipt.userMessage);
-        rows.push({
-          id: `10000000-0000-4000-8000-${String(rows.length + 1).padStart(12, "0")}`,
-          threadId: receipt.threadId,
-          turnId: saved.id,
-          role: "assistant",
-          text: completion.text,
-          tools: [],
-          sources: [],
-          createdAt: new Date(Date.parse(timestamp) + rows.length + 1).toISOString(),
-        });
+        if (!rows.some((row) => row.turnId === saved.id && row.role === "assistant")) {
+          rows.push(receipt.userMessage);
+          rows.push({
+            id: `10000000-0000-4000-8000-${String(rows.length + 1).padStart(12, "0")}`,
+            threadId: receipt.threadId,
+            turnId: saved.id,
+            role: "assistant",
+            text: completion.text,
+            tools: [],
+            sources: [],
+            createdAt: new Date(Date.parse(timestamp) + rows.length + 1).toISOString(),
+          });
+        }
         historyByThread.set(receipt.threadId, rows);
         // Simulate a committed SQL completion whose acknowledgement is delayed.
         completionStarted.resolve();
         await releaseCompletion.promise;
+        if (loseCompletionAck) {
+          loseCompletionAck = false;
+          return new Response("Lost committed publication acknowledgement", { status: 503 });
+        }
+        if (options.publicationReceipt) {
+          const replyIndex = rows.findIndex(
+            (row) => row.turnId === saved.id && row.role === "assistant",
+          );
+          return Response.json({
+            ...saved,
+            publication: {
+              workspaceId,
+              actorId,
+              userMessage: receipt.userMessage,
+              message: rows[replyIndex],
+              acceptanceSequence: receipt.acceptanceSequence,
+              sequence:
+                replyIndex + 1 + Number(options.publicationGap === true && saved.id === turnId),
+              predecessorSequence: receipt.acceptanceSequence - 1,
+              predecessorMessageId: receipt.previousMessageId,
+            },
+          });
+        }
         return Response.json(null);
       }
       case "/failTurn": {
@@ -517,7 +550,7 @@ function fixture(
       dispatch("/wait-context-snapshot").then((value) =>
         z
           .object({
-            version: z.literal(1),
+            version: z.literal(2),
             actorId: z.string(),
             threadId: z.string(),
             throughMessageId: z.string().nullable(),
@@ -711,12 +744,145 @@ void test(
   },
 );
 
+void test(
+  "a publication sequence gap refills SQL without blocking retirement and its late refill cannot overwrite a newer cache",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t, {
+      publicationReceipt: true,
+      publicationGap: true,
+      holdHistoryReads: [1],
+    });
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("First committed answer.");
+    worker.finish();
+    await bounded(worker.historyRead(1), "gap fallback");
+    assert.equal((await worker.inspect()).state.active, null);
+    await worker.dispatch("/accept", {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000008",
+      text: "Continue while old refill is held.",
+    });
+    await worker.until(() => worker.models.length === 2);
+    assert.equal(worker.historyReads.length, 2);
+    worker.send("Newer committed answer.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    const snapshot = await bounded(worker.waitContextSnapshot(), "newer contiguous append");
+    assert.equal(snapshot.messages.at(-1)?.text, "Newer committed answer.");
+    worker.releaseHistoryRead(1);
+    await bounded(worker.historyReadFinished(1), "late fallback result");
+    worker.failHistory();
+    await worker.dispatch("/accept", {
+      ...firstCommand,
+      turnId: "10000000-0000-4000-8000-000000000009",
+      text: "Use the newest cached history.",
+    });
+    await worker.until(() => worker.models.length === 3);
+    assert.match(JSON.stringify(worker.models[2]), /Newer committed answer\./);
+    assert.equal(worker.historyReads.length, 2);
+    worker.send("Done.");
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+  },
+);
+
+void test(
+  "a completed fallback refills continuity once, then later completions append without repeated SQL history",
+  { timeout: 15_000 },
+  async (t) => {
+    const worker = fixture(t, { publicationReceipt: true, publicationGap: true });
+    const firstCommand = { ...command, policy: nativeHistoryPolicy };
+    await worker.dispatch("/accept", firstCommand);
+    await bounded(worker.modelStarted, "first model");
+    worker.send("First canonical answer.");
+    await worker.armContextSnapshot();
+    worker.finish();
+    await worker.until((state) => state.state.active === null);
+    await bounded(worker.waitContextSnapshot(), "completed fallback snapshot");
+    assert.equal(worker.historyReads.length, 1);
+
+    for (const [index, nextTurnId] of [
+      "10000000-0000-4000-8000-000000000008",
+      "10000000-0000-4000-8000-000000000009",
+    ].entries()) {
+      await worker.dispatch("/accept", {
+        ...firstCommand,
+        turnId: nextTurnId,
+        text: `Continue ${index + 1}.`,
+      });
+      await worker.until(() => worker.models.length === index + 2);
+      assert.equal(
+        worker.historyReads.length,
+        2,
+        "Only the first post-fallback preparation reloads",
+      );
+      worker.send(`Contiguous answer ${index + 1}.`);
+      await worker.armContextSnapshot();
+      worker.finish();
+      await worker.until((state) => state.state.active === null);
+      const snapshot = await bounded(worker.waitContextSnapshot(), "contiguous cache append");
+      assert.equal(snapshot.messages.at(-1)?.text, `Contiguous answer ${index + 1}.`);
+      assert.equal(worker.historyReads.length, 2);
+    }
+  },
+);
+
+for (const loseCompletionAck of [false, true]) {
+  void test(
+    `canonical publication ${loseCompletionAck ? "replays a lost ACK" : "commits"} and appends warm history without SQL refresh`,
+    { timeout: 15_000 },
+    async (t) => {
+      const worker = fixture(t, { publicationReceipt: true, loseCompletionAck });
+      const firstCommand = { ...command, policy: nativeHistoryPolicy };
+      await worker.dispatch("/accept", firstCommand);
+      await bounded(worker.modelStarted, "first model");
+      worker.send("Canonical committed answer.");
+      await worker.armContextSnapshot();
+      worker.finish();
+      if (loseCompletionAck) {
+        await worker.until(() => worker.completions.length === 1);
+        await worker.dispatch("/reconcile");
+      }
+      await worker.until((state) => state.state.active === null);
+      const snapshot = await bounded(worker.waitContextSnapshot(), "canonical cache append");
+      assert.equal(
+        snapshot.messages.filter((message) => message.text === "Canonical committed answer.")
+          .length,
+        1,
+      );
+      assert.equal(worker.historyReads.length, 0);
+      assert.equal(worker.completions.length, loseCompletionAck ? 2 : 1);
+      assert.equal(worker.models.length, 1);
+      await worker.restart();
+      worker.failHistory();
+      await worker.dispatch("/accept", {
+        ...firstCommand,
+        turnId: "10000000-0000-4000-8000-000000000008",
+        text: "Continue after restart.",
+      });
+      await worker.until(() => worker.models.length === 2);
+      assert.match(JSON.stringify(worker.models[1]), /Canonical committed answer\./);
+      assert.equal(worker.historyReads.length, 0);
+      worker.send("Second canonical answer.");
+      await worker.armContextSnapshot();
+      worker.finish();
+      await worker.until((state) => state.state.active === null);
+      await bounded(worker.waitContextSnapshot(), "second contiguous append");
+      assert.equal(worker.historyReads.length, 0);
+    },
+  );
+}
+
 for (const skillVersion of ["assistant-skills-v7", "assistant-skills-v8"] as const) {
   void test(
     `${skillVersion} warm thread history carries the completed answer into the next model request without SQL history`,
     { timeout: 15_000 },
     async (t) => {
-      const worker = fixture(t);
+      const worker = fixture(t, { publicationReceipt: true });
       const firstCommand = { ...command, policy: { ...nativeHistoryPolicy, skillVersion } };
       await worker.dispatch("/accept", firstCommand);
       await bounded(worker.modelStarted, "first model");
@@ -727,7 +893,7 @@ for (const skillVersion of ["assistant-skills-v7", "assistant-skills-v8"] as con
       const snapshot = await bounded(worker.waitContextSnapshot(), "persisted warm snapshot");
       assert.equal(snapshot.messages.at(-1)?.text, "First exact answer.");
       worker.failHistory();
-      assert.equal(worker.historyReads.length, 1);
+      assert.equal(worker.historyReads.length, 0);
 
       const secondCommand = {
         ...firstCommand,
@@ -739,7 +905,7 @@ for (const skillVersion of ["assistant-skills-v7", "assistant-skills-v8"] as con
       const serialized = JSON.stringify(worker.models[1]);
       assert.match(serialized, /First exact answer\./);
       assert.equal(serialized.match(/First exact answer\./g)?.length, 1);
-      assert.equal(worker.historyReads.length, 1, "A warm cache must avoid SQL history.");
+      assert.equal(worker.historyReads.length, 0, "A warm cache must avoid SQL history.");
       worker.send("Second exact answer.");
       worker.finish();
       await worker.until((state) => state.state.active === null);
@@ -750,7 +916,7 @@ for (const skillVersion of ["assistant-skills-v7", "assistant-skills-v8"] as con
     `${skillVersion} cache survives object eviction and a changed history tail forces a SQL reload`,
     { timeout: 15_000 },
     async (t) => {
-      const worker = fixture(t);
+      const worker = fixture(t, { publicationReceipt: true });
       const firstCommand = { ...command, policy: { ...nativeHistoryPolicy, skillVersion } };
       await worker.dispatch("/accept", firstCommand);
       await bounded(worker.modelStarted, "first model");
@@ -783,7 +949,7 @@ for (const skillVersion of ["assistant-skills-v7", "assistant-skills-v8"] as con
       };
       await worker.dispatch("/accept", thirdCommand);
       await worker.until(() => worker.models.length === 3);
-      assert.ok(worker.historyReads.length >= 2, "A stale tail must reload authorized history.");
+      assert.equal(worker.historyReads.length, 1, "A stale tail must reload authorized history.");
       assert.match(JSON.stringify(worker.models[2]), /Changed by another writer\./);
       worker.send("Third answer.");
       worker.finish();

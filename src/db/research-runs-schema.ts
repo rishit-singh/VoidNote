@@ -173,6 +173,7 @@ export const researchRunDiscoveries = pgTable(
     query: text("query"),
     state: text("state").notNull().default("pending"),
     creditsUsed: integer("credits_used"),
+    settlementCheckedAt: time("settlement_checked_at"),
     candidates: jsonb("candidates").$type<unknown[]>().notNull().default([]),
   },
   (t) => [

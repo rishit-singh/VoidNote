@@ -8,6 +8,10 @@ import type {
 } from "../../ai/research";
 import { type ResearchPolicy, researchPolicySchema } from "../../config/research";
 import {
+  type LegacyResearchAdmissionPolicy,
+  legacyResearchAdmissionPolicy,
+} from "../../config/research-legacy";
+import {
   aggregateResearchStatus,
   type RequestResearch,
   requestResearchSchema,
@@ -83,7 +87,7 @@ function canRetry(row: ItemRow, policy: ResearchPolicy) {
   );
 }
 
-function itemDto(row: ItemRow, policy: ResearchPolicy): ResearchItem {
+function itemDto(row: ItemRow, policy: ResearchPolicy, acceptNewCommands: boolean): ResearchItem {
   return {
     personId: row.personId,
     profileRevision: row.profileRevision,
@@ -98,7 +102,7 @@ function itemDto(row: ItemRow, policy: ResearchPolicy): ResearchItem {
       ? { discoveryCreditsUsed: row.discovery.creditsUsed }
       : {}),
     error: row.error,
-    retryable: canRetry(row, policy),
+    retryable: acceptNewCommands && canRetry(row, policy),
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -107,6 +111,7 @@ async function readBatch(
   tx: Transaction,
   workspaceId: string,
   batchId: string,
+  acceptNewCommands: boolean,
 ): Promise<ResearchBatch> {
   const [batch] = await tx
     .select()
@@ -124,7 +129,7 @@ async function readBatch(
     .where(and(eq(researchItems.workspaceId, workspaceId), eq(researchItems.batchId, batchId)))
     .orderBy(asc(researchItems.personId));
 
-  const items = rows.map((row) => itemDto(row, batch.policy));
+  const items = rows.map((row) => itemDto(row, batch.policy, acceptNewCommands));
 
   return {
     id: batch.id,
@@ -222,12 +227,24 @@ function executionDto(batch: BatchRow, row: ItemRow): ResearchExecution {
   };
 }
 
-export function createResearchRepository(db: Database) {
+export function createResearchRepository(
+  db: Database,
+  admission: LegacyResearchAdmissionPolicy = legacyResearchAdmissionPolicy,
+) {
+  function assertAdmission() {
+    if (!admission.acceptNewCommands) {
+      throw new WorkspaceError(
+        "conflict",
+        "Legacy contact research no longer accepts new requests or retries. Existing requests remain available.",
+      );
+    }
+  }
+
   async function get(principal: Principal, workspaceId: string, batchId: string) {
     return db.transaction(async (tx) => {
       await authorize(tx, principal.id, workspaceId);
 
-      return readBatch(tx, workspaceId, batchId);
+      return readBatch(tx, workspaceId, batchId, admission.acceptNewCommands);
     });
   }
 
@@ -275,8 +292,10 @@ export function createResearchRepository(db: Database) {
           );
         }
 
-        return readBatch(tx, input.workspaceId, receipt.batchId);
+        return readBatch(tx, input.workspaceId, receipt.batchId, admission.acceptNewCommands);
       }
+
+      assertAdmission();
 
       // The assistant locks remain held through batch/items/receipt commit.
       // A terminal turn may replay an accepted operation, never accept new work.
@@ -373,7 +392,7 @@ export function createResearchRepository(db: Database) {
         payload,
       });
 
-      return readBatch(tx, input.workspaceId, input.requestId);
+      return readBatch(tx, input.workspaceId, input.requestId, admission.acceptNewCommands);
     });
   }
 
@@ -401,8 +420,10 @@ export function createResearchRepository(db: Database) {
           throw new WorkspaceError("conflict", "Research retry ID was used with another payload.");
         }
 
-        return readBatch(tx, input.workspaceId, input.batchId);
+        return readBatch(tx, input.workspaceId, input.batchId, admission.acceptNewCommands);
       }
+
+      assertAdmission();
 
       const batch = await lockBatch(tx, input.workspaceId, input.batchId);
 
@@ -458,7 +479,7 @@ export function createResearchRepository(db: Database) {
         payload: input,
       });
 
-      return readBatch(tx, input.workspaceId, input.batchId);
+      return readBatch(tx, input.workspaceId, input.batchId, admission.acceptNewCommands);
     });
   }
 
@@ -493,7 +514,7 @@ export function createResearchRepository(db: Database) {
           ),
         );
 
-      return readBatch(tx, workspaceId, batchId);
+      return readBatch(tx, workspaceId, batchId, admission.acceptNewCommands);
     });
   }
 
@@ -987,7 +1008,7 @@ export function createResearchRepository(db: Database) {
     });
   }
 
-  async function pendingUsage(limit = 20) {
+  async function pendingSettlement(limit = 20) {
     return db.transaction(async (tx) => {
       const rows = await tx
         .select({
@@ -996,6 +1017,7 @@ export function createResearchRepository(db: Database) {
           personId: researchItems.personId,
           generation: researchItems.generation,
           facts: researchItems.facts,
+          discovery: researchItems.discovery,
         })
         .from(researchItems)
         .where(
@@ -1004,23 +1026,67 @@ export function createResearchRepository(db: Database) {
           where fact->>'state' in ('completed', 'rejected')
             and fact->'usage' <> 'null'::jsonb
             and fact->>'settled' = 'false'
+        ) or (
+          ${researchItems.discovery}->>'state' = 'completed'
+          and ${researchItems.discovery}->'creditsUsed' <> 'null'::jsonb
+          and ${researchItems.discovery}->>'settled' = 'false'
         )`,
         )
-        .orderBy(asc(sql`coalesce(${researchItems.dispatchCheckedAt}, ${researchItems.updatedAt})`))
+        .orderBy(
+          sql`${researchItems.settlementCheckedAt} asc nulls first`,
+          asc(researchItems.workspaceId),
+          asc(researchItems.batchId),
+          asc(researchItems.personId),
+        )
         .limit(Math.max(1, Math.min(20, limit)))
         .for("update", { skipLocked: true });
 
-      for (const row of rows) {
-        await tx.update(researchItems).set({ dispatchCheckedAt: new Date() }).where(itemWhere(row));
+      // One reservation owns both accounting kinds. Dispatch attempts cannot
+      // reset this rotation, and a failed fact does not suppress known discovery.
+      if (rows.length) {
+        await tx
+          .update(researchItems)
+          .set({
+            settlementCheckedAt: sql`greatest(clock_timestamp(),
+              coalesce(${researchItems.settlementCheckedAt}, '-infinity'::timestamptz)
+                + interval '1 millisecond')`,
+          })
+          .where(or(...rows.map(itemWhere)));
       }
 
-      return rows.flatMap(({ facts, ...key }) =>
-        facts.flatMap((fact) =>
-          ["completed", "rejected"].includes(fact.state) && fact.usage && !fact.settled
-            ? [{ ...key, factKey: fact.key, operationId: fact.operationId, usage: fact.usage }]
+      return {
+        inference: rows.flatMap(({ facts, workspaceId, batchId, personId, generation }) =>
+          facts.flatMap((fact) =>
+            ["completed", "rejected"].includes(fact.state) && fact.usage && !fact.settled
+              ? [
+                  {
+                    workspaceId,
+                    batchId,
+                    personId,
+                    generation,
+                    factKey: fact.key,
+                    operationId: fact.operationId,
+                    usage: fact.usage,
+                  },
+                ]
+              : [],
+          ),
+        ),
+        discovery: rows.flatMap(({ discovery, workspaceId, batchId, personId, generation }) =>
+          discovery.state === "completed" && discovery.creditsUsed !== null && !discovery.settled
+            ? [
+                {
+                  workspaceId,
+                  batchId,
+                  personId,
+                  generation,
+                  operationId: discovery.operationId,
+                  creditsUsed: discovery.creditsUsed,
+                },
+              ]
             : [],
         ),
-      );
+      };
     });
   }
 
@@ -1062,7 +1128,7 @@ export function createResearchRepository(db: Database) {
     cancel,
     execution,
     pendingDispatch,
-    pendingUsage,
+    pendingSettlement,
     async list(principal: Principal, workspaceId: string, personId?: string) {
       return db.transaction(async (tx) => {
         await authorize(tx, principal.id, workspaceId);
@@ -1088,7 +1154,9 @@ export function createResearchRepository(db: Database) {
           .orderBy(desc(researchBatches.createdAt), asc(researchBatches.id))
           .limit(20);
 
-        return Promise.all(rows.map((row) => readBatch(tx, workspaceId, row.id)));
+        return Promise.all(
+          rows.map((row) => readBatch(tx, workspaceId, row.id, admission.acceptNewCommands)),
+        );
       });
     },
     async acknowledgeCleanup(key: ResearchExecutionKey) {

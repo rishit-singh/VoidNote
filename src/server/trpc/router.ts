@@ -12,15 +12,8 @@ import {
   summaryOverviewInputSchema,
   summaryOverviewSchema,
 } from "@/contracts/analysis";
-import { createAnalysisRepository } from "@/db/analysis";
 import { summaryResearchStatusSchema } from "@/contracts/analysis";
-import { readSummaryResearchStatus } from "@/db/research";
-import {
-  analysisPolicy,
-  notifySummaryJob,
-  summaryEvidence,
-  traceSummaryAcceptance,
-} from "@/server/analysis";
+import summary from "@/server/summary";
 import { workspaceOverviewSchema } from "@/contracts/workspace-overview";
 import {
   selfProfileGetSchema,
@@ -64,6 +57,7 @@ import { createWorkspaceRepository } from "@/db/repository";
 import { createRecordingRepository } from "@/db/recording-repository";
 import { createTranscriptCorrectionRepository } from "@/db/transcript-correction-repository";
 import { processingEnvironment } from "@/server/recording-api";
+import session from "@/server/session";
 import { authenticatedProcedure as procedure, router } from "./init";
 import { assistantRouter } from "./assistant";
 import { connectorsRouter } from "./connectors";
@@ -79,7 +73,6 @@ function repositoryScope<R>(factory: (db: Database) => R) {
 const workspace = repositoryScope(createWorkspaceRepository);
 const recording = repositoryScope(createRecordingRepository);
 const correction = repositoryScope(createTranscriptCorrectionRepository);
-const analysis = repositoryScope(createAnalysisRepository);
 const scope = z.object({ workspaceId: idSchema });
 const noteScope = scope.extend({ noteId: idSchema });
 const runScope = noteScope.extend({ runId: idSchema });
@@ -113,12 +106,14 @@ export const appRouter = router({
         workspace((repo) => repo.getSelfProfile(ctx.principal, input.workspaceId)),
       ),
     create: procedure
+      .meta({ publishesEvents: true })
       .input(selfProfileCreateSchema)
       .output(personSchema)
       .mutation(({ ctx, input }) =>
         workspace((repo) => repo.createSelfProfile(ctx.principal, input)),
       ),
     link: procedure
+      .meta({ publishesEvents: true })
       .input(selfProfileLinkSchema)
       .output(personSchema)
       .mutation(({ ctx, input }) =>
@@ -136,73 +131,40 @@ export const appRouter = router({
       .input(scope.extend({ summaryId: idSchema }).strict())
       .output(summaryResearchStatusSchema)
       .query(({ ctx, input }) =>
-        withDatabase((db) =>
-          readSummaryResearchStatus(db, ctx.principal, input.workspaceId, input.summaryId),
-        ),
+        summary.read.researchStatus({ ...input, principal: ctx.principal }),
       ),
     overview: procedure
       .input(summaryOverviewInputSchema)
       .output(summaryOverviewSchema)
-      .query(({ ctx, input }) =>
-        analysis((repo) =>
-          repo.overview(ctx.principal, input.workspaceId, input.noteId, analysisPolicy() !== null),
-        ),
-      ),
+      .query(({ ctx, input }) => summary.read.overview({ ...input, principal: ctx.principal })),
     history: procedure
       .input(summaryHistoryInputSchema)
       .output(summaryHistorySchema)
-      .query(({ ctx, input }) =>
-        analysis((repo) =>
-          repo.history(ctx.principal, input.workspaceId, input.noteId, input.cursor, input.limit),
-        ),
-      ),
+      .query(({ ctx, input }) => summary.read.history({ ...input, principal: ctx.principal })),
     evidence: procedure
       .input(scope.extend({ jobId: idSchema }))
       .output(summaryEvidenceSchema)
-      .query(async ({ ctx, input }) => {
-        const snapshot = await analysis((repo) =>
-          repo.evidence(ctx.principal, input.workspaceId, input.jobId),
-        );
-
-        return summaryEvidence(input.workspaceId, input.jobId, snapshot);
-      }),
+      .query(({ ctx, input }) => summary.read.evidence({ ...input, principal: ctx.principal })),
     request: procedure
       .input(scope.extend({ command: requestSummarySchema }))
       .output(summaryAcceptedSchema)
-      .mutation(async ({ ctx, input }) => {
-        const policy = analysisPolicy();
-        const job = await traceSummaryAcceptance(input.workspaceId, input.command.commandId, () =>
-          analysis((repo) => repo.request(ctx.principal, input.workspaceId, input.command, policy)),
-        );
-        if (policy !== null && job.status === "queued") {
-          notifySummaryJob(input.workspaceId, job.id);
-        }
-        return { job };
-      }),
+      .mutation(({ ctx, input }) =>
+        summary.commands.request({ ...input, principal: ctx.principal }),
+      ),
     job: procedure
       .input(scope.extend({ jobId: idSchema }))
       .output(analysisJobSchema)
-      .query(({ ctx, input }) =>
-        analysis((repo) => repo.get(ctx.principal, input.workspaceId, input.jobId)),
-      ),
+      .query(({ ctx, input }) => summary.read.status({ ...input, principal: ctx.principal })),
     result: procedure
       .input(scope.extend({ jobId: idSchema }))
       .output(z.object({ summary: savedSummarySchema, freshness: z.enum(["current", "stale"]) }))
-      .query(({ ctx, input }) =>
-        analysis((repo) => repo.result(ctx.principal, input.workspaceId, input.jobId)),
-      ),
+      .query(({ ctx, input }) => summary.read.result({ ...input, principal: ctx.principal })),
     cancel: procedure
       .input(scope.extend({ jobId: idSchema }))
       .output(analysisJobSchema)
-      .mutation(async ({ ctx, input }) => {
-        const job = await analysis((repo) =>
-          repo.cancel(ctx.principal, input.workspaceId, input.jobId),
-        );
-        if (job.status === "cancelled") {
-          notifySummaryJob(input.workspaceId, job.id, true);
-        }
-        return job;
-      }),
+      .mutation(({ ctx, input }) =>
+        summary.commands.cancel({ ...input, principal: ctx.principal }),
+      ),
   }),
   workspace: router({
     overview: procedure
@@ -211,12 +173,9 @@ export const appRouter = router({
       .query(({ ctx, input }) =>
         workspace((repo) => repo.overview(ctx.principal, input.workspaceId)),
       ),
-    session: procedure.output(sessionSchema).query(({ ctx }) =>
-      workspace(async (repo) => ({
-        user: ctx.principal,
-        workspace: await repo.ensureWorkspace(ctx.principal),
-      })),
-    ),
+    session: procedure
+      .output(sessionSchema)
+      .query(({ ctx }) => session.read({ principal: ctx.principal })),
     history: procedure
       .input(
         listQuerySchema.extend({
@@ -249,12 +208,14 @@ export const appRouter = router({
         ),
       ),
     save: procedure
+      .meta({ publishesEvents: true })
       .input(scope.extend({ command: saveNoteSchema }))
       .output(noteSchema)
       .mutation(({ ctx, input }) =>
         workspace((repo) => repo.saveNote(ctx.principal, input.workspaceId, input.command)),
       ),
     delete: procedure
+      .meta({ publishesEvents: true })
       .input(deleteInput)
       .output(noteSchema)
       .mutation(({ ctx, input }) =>
@@ -277,12 +238,14 @@ export const appRouter = router({
         ),
       ),
     save: procedure
+      .meta({ publishesEvents: true })
       .input(scope.extend({ command: savePersonSchema }))
       .output(personSchema)
       .mutation(({ ctx, input }) =>
         workspace((repo) => repo.savePerson(ctx.principal, input.workspaceId, input.command)),
       ),
     delete: procedure
+      .meta({ publishesEvents: true })
       .input(deleteInput)
       .output(personSchema)
       .mutation(({ ctx, input }) =>
@@ -379,6 +342,7 @@ export const appRouter = router({
         ),
       ),
     command: procedure
+      .meta({ publishesEvents: true })
       .input(runScope.extend({ command: correctionCommandSchema }))
       .output(correctionResultSchema)
       .mutation(({ ctx, input }) =>

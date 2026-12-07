@@ -2,7 +2,7 @@ import { AssistantAgent } from "../../src/ai/assistant-runtime";
 import { assistantAgentName } from "../../src/ai/assistant";
 import { instrumentWorker } from "../../src/telemetry/worker";
 import { assistantPolicySchema } from "../../src/config/assistant";
-import { createAssistantThreadOutputLease } from "../../src/server/assistant";
+import ask from "../../src/server/ask";
 import { assistantOutputResponse } from "../../src/ai/assistant-output";
 
 export { AssistantAgent };
@@ -48,10 +48,11 @@ export default instrumentWorker<Cloudflare.Env>({
         });
       }
       return Response.json(
-        await createAssistantThreadOutputLease(
-          { id: scope.actorId, email: null },
-          { workspaceId: scope.workspaceId, threadId: scope.threadId },
-        ),
+        await ask.commands.threadOutputLease({
+          principal: { id: scope.actorId, email: null },
+          workspaceId: scope.workspaceId,
+          threadId: scope.threadId,
+        }),
       );
     } catch (error) {
       return Response.json(

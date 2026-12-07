@@ -285,6 +285,147 @@ async function waitForDatabaseBlock(waiterPid: number, blockerPid: number) {
 }
 
 void describe("summary job repository", () => {
+  void it("reads coherent saved projections while the actual publication transaction remains open", async () => {
+    const f = await fixture();
+    const previous = await prepared(f);
+    const saved = await repo.publish(
+      f.workspaceId,
+      previous.job.id,
+      previous.reference,
+      previous.analysis,
+    );
+    assert.ok(saved);
+    const next = await prepared(f);
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const writer = db.transaction(async (tx) => {
+      await createAnalysisRepository(tx).publish(
+        f.workspaceId,
+        next.job.id,
+        next.reference,
+        next.analysis,
+      );
+      held.resolve();
+      await release.promise;
+    });
+    // Writer failures must reject the barrier rather than hang the test.
+    void writer.catch(held.reject);
+    await held.promise;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        (async () => {
+          const input = { principal: f.principal, workspaceId: f.workspaceId };
+          const overview = await repo.read.overview({
+            ...input,
+            noteId: f.noteId,
+            canGenerate: true,
+          });
+          assert.equal(overview.latestJob?.id, next.job.id);
+          assert.equal(overview.latestJob?.status, "running");
+          assert.equal(overview.latestJob?.resultId, null);
+          assert.equal(overview.latestSummaryJobId, previous.job.id);
+          const status = await repo.read.status({ ...input, jobId: next.job.id });
+          assert.equal(status.status, "running");
+          assert.equal(status.resultId, null);
+          const history = await repo.read.history({ ...input, noteId: f.noteId, limit: 30 });
+          assert.deepEqual(
+            history.items.map((item) => item.jobId),
+            [previous.job.id],
+          );
+          const result = await repo.read.result({ ...input, jobId: previous.job.id });
+          assert.equal(result.summary.id, saved.id);
+          assert.equal(result.freshness, "current");
+          const evidence = await repo.read.evidence({ ...input, jobId: previous.job.id });
+          assert.deepEqual(evidence.reference, previous.reference);
+          await assert.rejects(
+            repo.read.result({ ...input, jobId: next.job.id }),
+            code("not_found"),
+          );
+        })(),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error("Display read waited for the held Summary publication.")),
+            5_000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+      release.resolve();
+      await writer;
+    }
+    const overview = await repo.read.overview({
+      principal: f.principal,
+      workspaceId: f.workspaceId,
+      noteId: f.noteId,
+      canGenerate: true,
+    });
+    assert.equal(overview.latestJob?.status, "succeeded");
+    assert.ok(overview.latestJob?.resultId);
+    assert.equal(overview.latestSummaryJobId, next.job.id);
+  });
+
+  void it("bounds display round trips independently of saved history size", async () => {
+    const f = await fixture();
+    const input = { principal: f.principal, workspaceId: f.workspaceId, noteId: f.noteId };
+    const counts: number[] = [];
+    const jobs: string[] = [];
+    for (let version = 1; version <= 31; version += 1) {
+      const p = await prepared(f);
+      await repo.publish(f.workspaceId, p.job.id, p.reference, p.analysis);
+      jobs.unshift(p.job.id);
+      if (version !== 1 && version !== 31) {
+        continue;
+      }
+
+      queryCount = 0;
+      const history = await repo.read.history({ ...input, limit: 30 });
+      counts.push(queryCount);
+      assert.deepEqual(
+        history.items.map((item) => item.jobId),
+        jobs.slice(0, 30),
+      );
+      assert.equal(!!history.nextCursor, version > 30);
+      if (history.nextCursor) {
+        const tail = await repo.read.history({ ...input, limit: 30, cursor: history.nextCursor });
+        assert.deepEqual(
+          tail.items.map((item) => item.jobId),
+          jobs.slice(30),
+        );
+        assert.equal(tail.nextCursor, null);
+      }
+    }
+    assert.equal(counts[0], counts[1], "history must not dispatch a query per saved item");
+    assert.ok(
+      counts.every((count) => count <= 5),
+      `history query counts: ${counts.join(", ")}`,
+    );
+    queryCount = 0;
+    await repo.read.overview({ ...input, canGenerate: true });
+    const overviewQueries = queryCount;
+    queryCount = 0;
+    await repo.read.status({ ...input, jobId: jobs[0]! });
+    const statusQueries = queryCount;
+    queryCount = 0;
+    await repo.read.result({ ...input, jobId: jobs[0]! });
+    const resultQueries = queryCount;
+    queryCount = 0;
+    await repo.read.evidence({ ...input, jobId: jobs[0]! });
+    const evidenceQueries = queryCount;
+    assert.ok(overviewQueries <= 5);
+    assert.ok(statusQueries <= 7);
+    assert.ok(resultQueries <= 7);
+    assert.ok(evidenceQueries <= 7);
+    console.info("Summary display SQL counts", {
+      history: counts,
+      overview: overviewQueries,
+      status: statusQueries,
+      result: resultQueries,
+      evidence: evidenceQueries,
+    });
+  });
+
   void it("publishes a manifest atomically, replays automatic admission and fences stale research", async () => {
     const f = await fixture();
     const { job, context, reference, analysis } = await prepared(f);

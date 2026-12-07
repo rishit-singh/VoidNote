@@ -12,7 +12,7 @@ import {
   RESEARCH_MAIN_QUESTION_MAX_CHARACTERS,
 } from "../../contracts/research/runs";
 import { type Principal, WorkspaceError } from "../../contracts/workspace";
-import { loadSummaryResearchSource } from "../analysis/repository";
+import analysis, { loadSummaryResearchSource } from "../analysis";
 import { contactDetails } from "../contact-schema";
 import type { Database } from "../repository";
 import { noteSummaries } from "../schema";
@@ -31,7 +31,11 @@ export async function readSummaryResearchStatus(
   summaryId: string,
 ) {
   return db.transaction(async (tx) => {
-    const source = await loadSummaryResearchSource(tx, principal, workspaceId, summaryId, false);
+    const manifest = await analysis.read.researchManifest(tx, {
+      principal,
+      workspaceId,
+      summaryId,
+    });
 
     const targets = await tx
       .select({
@@ -54,7 +58,7 @@ export async function readSummaryResearchStatus(
 
     return summaryResearchStatusSchema.parse({
       summaryId,
-      manifest: source.researchTargets,
+      manifest,
       targets,
     });
   });

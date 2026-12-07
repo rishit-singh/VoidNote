@@ -1,4 +1,5 @@
 import type { Database } from "../repository";
+import createHistoryOperations from "./history";
 import { createKnowledgeOperations } from "./knowledge";
 import { createAssistantProfileRepository } from "./profiles";
 import { createPublicationOperations } from "./publications";
@@ -6,7 +7,12 @@ import { createRetrievalOperations } from "./retrieval";
 import { createTurnOperations } from "./turns";
 
 export function createAssistantRepository(db: Database) {
+  const read = createHistoryOperations(db);
+
   return {
+    read,
+    history: read.history,
+    contextHistory: read.context,
     ...createTurnOperations(db),
     ...createKnowledgeOperations(db),
     ...createPublicationOperations(db),
@@ -29,3 +35,7 @@ export type { AssistantWriteContext } from "./shared";
 export { readAssistantTranscriptEvidence } from "./transcript-evidence";
 export type { AssistantTurnOutput } from "./turns";
 export type AssistantRepository = ReturnType<typeof createAssistantRepository>;
+
+const assistant = { create: createAssistantRepository };
+
+export default assistant;

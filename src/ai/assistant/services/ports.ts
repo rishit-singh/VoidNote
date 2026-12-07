@@ -108,7 +108,12 @@ export interface AssistantServices {
   /** Chronological authorized conversation context. Prior replies are historical
    * observations; their metadata does not establish current source evidence.
    */
-  history(workspaceId: string, threadId: string, limit: number): Promise<AssistantMessage[]>;
+  history(
+    workspaceId: string,
+    threadId: string,
+    limit: number,
+    beforeSequence?: number,
+  ): Promise<AssistantMessage[]>;
   researchCommandAcknowledgements(
     principal: Principal,
     workspaceId: string,

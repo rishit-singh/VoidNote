@@ -365,6 +365,48 @@ export function createWorkspaceRepository(db: Database) {
   return {
     async ensureWorkspace(principal: Principal): Promise<Session["workspace"]> {
       idSchema.parse(principal.id);
+      const existing = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .select({
+            id: workspaces.id,
+            name: workspaces.name,
+            deletedAt: workspaces.deletedAt,
+            revokedAt: workspaceMemberships.revokedAt,
+            email: userProfiles.email,
+            hasPeople: sql<boolean>`exists (
+              select 1 from ${people}
+              where ${people.workspaceId} = ${workspaces.id}
+                and ${people.deletedAt} is null
+            )`,
+          })
+          .from(workspaces)
+          .innerJoin(userProfiles, eq(userProfiles.id, workspaces.ownerId))
+          .innerJoin(
+            workspaceMemberships,
+            and(
+              eq(workspaceMemberships.workspaceId, workspaces.id),
+              eq(workspaceMemberships.userId, principal.id),
+            ),
+          )
+          .where(eq(workspaces.ownerId, principal.id))
+          .for("share", { of: [workspaces, workspaceMemberships] })
+          .limit(1);
+
+        if (row?.deletedAt || row?.revokedAt) {
+          throw new WorkspaceError("forbidden", "Workspace access denied");
+        }
+        if (row?.hasPeople && row.email === principal.email) {
+          return { id: row.id, name: row.name };
+        }
+
+        return null;
+      });
+      if (existing) {
+        return existing;
+      }
+
+      // Release the read's lifecycle locks before entering the provisioning
+      // transaction. Its existing unique constraints serialize concurrent repair.
       return db.transaction(async (tx) => {
         // The profile upsert serializes concurrent first sign-ins for this owner.
         await tx

@@ -145,13 +145,10 @@ void describe("processing configuration boundary", { concurrency: false }, () =>
               external: true,
             }));
             // The real routers stay bundled; provider/runtime composition does not.
-            build.onResolve(
-              { filter: /^@\/server\/(?:analysis|assistant|research|research-runs)$/ },
-              (args) => ({
-                path: args.path,
-                external: true,
-              }),
-            );
+            build.onResolve({ filter: /^@\/server\/(?:research|research-runs)$/ }, (args) => ({
+              path: args.path,
+              external: true,
+            }));
           },
         },
       ],
@@ -161,14 +158,7 @@ void describe("processing configuration boundary", { concurrency: false }, () =>
     const bundledModule: { exports: unknown } = { exports: {} };
     const require = createRequire(import.meta.url);
     const load = (name: string): unknown => {
-      if (name === "server-only" || name === "@/server/analysis") return {};
-      if (name === "@/server/assistant") {
-        return {
-          assistantPolicy: unexpectedRuntimeService,
-          notifyAssistantTurn: unexpectedRuntimeService,
-          createAssistantOutputLease: unexpectedRuntimeService,
-        };
-      }
+      if (name === "server-only") return {};
       if (name === "@/server/research-runs") {
         return {
           requestResearchRun: unexpectedRuntimeService,

@@ -122,10 +122,8 @@ export function createActivityRepository(db: Database) {
     tx: Transaction,
     workspaceId: string,
     recipientId: string,
-    boundary: { before?: bigint; after?: bigint },
+    before: bigint | undefined,
     limit: number,
-    ascending: boolean,
-    visibleOnly = false,
   ) {
     const n = activityNotifications;
     const rows = await tx
@@ -139,12 +137,11 @@ export function createActivityRepository(db: Database) {
         and(
           eq(n.workspaceId, workspaceId),
           eq(n.recipientId, recipientId),
-          visibleOnly ? eq(n.visible, true) : undefined,
-          boundary.before === undefined ? undefined : lt(n.sequence, boundary.before),
-          boundary.after === undefined ? undefined : gt(n.sequence, boundary.after),
+          eq(n.visible, true),
+          before === undefined ? undefined : lt(n.sequence, before),
         ),
       )
-      .orderBy(ascending ? asc(n.sequence) : desc(n.sequence))
+      .orderBy(desc(n.sequence))
       .limit(limit);
     return rows.map(({ notification: row, event }) =>
       activityItemSchema.parse({
@@ -175,10 +172,8 @@ export function createActivityRepository(db: Database) {
           tx,
           workspaceId,
           principal.id,
-          { ...(before ? { before: BigInt(before) } : {}) },
+          before ? BigInt(before) : undefined,
           size + 1,
-          false,
-          true,
         );
         const [count] = await tx
           .select({ count: sql<number>`count(*)::int` })
@@ -199,23 +194,86 @@ export function createActivityRepository(db: Database) {
       });
     },
     async changes(principal: Principal, workspaceId: string, after: string) {
-      return db.transaction(async (tx) => {
-        await authorize(tx, principal, workspaceId);
-        const rows = await readItems(
-          tx,
-          workspaceId,
-          principal.id,
-          { after: BigInt(after) },
-          eventPolicy.changePageSize + 1,
-          true,
-        );
-        const items = rows.slice(0, eventPolicy.changePageSize);
-        return {
-          items,
-          cursor: items.at(-1)?.sequence ?? after,
-          hasMore: rows.length > items.length,
-        };
-      });
+      const authorized = db
+        .select({
+          workspaceId: workspaceMemberships.workspaceId,
+          recipientId: workspaceMemberships.userId,
+        })
+        .from(workspaceMemberships)
+        .innerJoin(workspaces, eq(workspaces.id, workspaceMemberships.workspaceId))
+        .where(
+          and(
+            eq(workspaceMemberships.workspaceId, workspaceId),
+            eq(workspaceMemberships.userId, principal.id),
+            isNull(workspaceMemberships.revokedAt),
+            isNull(workspaces.deletedAt),
+          ),
+        )
+        .as("authorized");
+      const n = activityNotifications;
+      const delta = db
+        .select({
+          id: n.eventId,
+          sequence: n.sequence,
+          title: n.title,
+          href: n.href,
+          createdAt: n.createdAt,
+          readAt: n.readAt,
+          event: applicationEvents.payload,
+        })
+        .from(n)
+        .innerJoin(
+          applicationEvents,
+          and(
+            eq(applicationEvents.workspaceId, n.workspaceId),
+            eq(applicationEvents.id, n.eventId),
+          ),
+        )
+        .where(
+          and(
+            eq(n.workspaceId, authorized.workspaceId),
+            eq(n.recipientId, authorized.recipientId),
+            gt(n.sequence, BigInt(after)),
+          ),
+        )
+        .orderBy(asc(n.sequence))
+        .limit(eventPolicy.changePageSize + 1)
+        .as("delta");
+      // A left lateral join retains the authorized-empty row; no membership
+      // produces no rows, so absence cannot be mistaken for successful recovery.
+      const rows = await db
+        .select()
+        .from(authorized)
+        .leftJoinLateral(delta, sql`true`)
+        .orderBy(asc(delta.sequence));
+      if (!rows.length) {
+        throw new WorkspaceError("forbidden", "Workspace access denied.");
+      }
+      const changes = rows.flatMap(({ delta: row }) =>
+        row
+          ? [
+              activityItemSchema.parse({
+                id: row.id,
+                sequence: row.sequence.toString(),
+                type: row.event.type,
+                title: row.title,
+                href: row.href,
+                executor: row.event.executor,
+                createdAt: row.createdAt.toISOString(),
+                readAt: row.readAt?.toISOString() ?? null,
+                noteId: row.event.noteId ?? null,
+                personId: row.event.personId ?? null,
+                runId: row.event.runId ?? null,
+              }),
+            ]
+          : [],
+      );
+      const items = changes.slice(0, eventPolicy.changePageSize);
+      return {
+        items,
+        cursor: items.at(-1)?.sequence ?? after,
+        hasMore: changes.length > items.length,
+      };
     },
     async markRead(principal: Principal, workspaceId: string, eventId: string) {
       return db.transaction(async (tx) => {

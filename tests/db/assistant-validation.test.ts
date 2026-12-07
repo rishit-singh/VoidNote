@@ -6,6 +6,8 @@ import { and, eq } from "drizzle-orm";
 
 import type { AssistantSource } from "../../src/contracts/assistant";
 import { WorkspaceError } from "../../src/contracts/workspace";
+import { assistantPublicationReceiptSchema } from "../../src/contracts/assistant/publication";
+import { createAssistantServices } from "../../src/ai/assistant-services";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { validateSources } from "../../src/db/assistant/shared";
 import { assistantMemories } from "../../src/db/assistant-schema";
@@ -81,14 +83,18 @@ void test("48 top-level dependencies sharing evidence publish atomically and rep
       },
     ],
   };
-  assert.equal(
-    (await assistant.completeTurn(f.workspaceId, f.turnId, output))?.status,
-    "succeeded",
+  const committed = assistantPublicationReceiptSchema.parse(
+    await assistant.completeTurn(f.workspaceId, f.turnId, output),
   );
-  assert.equal(
-    (await assistant.completeTurn(f.workspaceId, f.turnId, output))?.status,
-    "succeeded",
-  );
+  const services = createAssistantServices({
+    HYPERDRIVE: { connectionString: process.env.TEST_DATABASE_URL! },
+  } as Cloudflare.Env);
+  assert.equal(await services.isCancelled(f.workspaceId, f.turnId), false);
+  assert.deepEqual(await assistant.completeTurn(f.workspaceId, f.turnId, output), committed);
+  assert.equal(committed.publication.sequence, 2);
+  assert.equal(committed.publication.acceptanceSequence, 1);
+  assert.equal(committed.publication.predecessorSequence, 0);
+  assert.equal(committed.publication.predecessorMessageId, null);
   await assert.rejects(
     assistant.completeTurn(f.workspaceId, f.turnId, { ...output, text: "Different answer" }),
     (error: unknown) => error instanceof WorkspaceError && error.code === "command_reused",
@@ -143,7 +149,19 @@ void test("published replies remain historical context after evidence changes or
   });
   assert.deepEqual(await assistant.contextHistory(f.workspaceId, f.thread.id), original);
   const nextTurnId = randomUUID();
-  await assistant.requestTurn(f.principal, f.workspaceId, f.thread.id, nextTurnId, "Next", {});
+  const accepted = await assistant.requestTurnReceipt(
+    f.principal,
+    f.workspaceId,
+    f.thread.id,
+    nextTurnId,
+    "Next",
+    {},
+  );
+  assert.deepEqual(
+    await assistant.contextHistory(f.workspaceId, f.thread.id, 2, accepted.acceptanceSequence),
+    original,
+    "The current user message must not consume a cold history slot",
+  );
   await assistant.beginTurn(f.workspaceId, nextTurnId);
   await assert.rejects(
     assistant.completeTurn(f.workspaceId, nextTurnId, {

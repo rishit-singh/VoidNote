@@ -138,6 +138,45 @@ void describe("workspace repository / real PostgreSQL", { concurrency: false }, 
     assert.equal(memberships[0]?.role, "owner");
   });
 
+  void it("returns an existing session without rewriting its profile and repairs actual changes", async () => {
+    const { principal, workspaceId } = await workspace();
+    const [before] =
+      await sql`select xmin::text as version from user_profiles where id = ${principal.id}`;
+
+    const current = await repo.ensureWorkspace(principal);
+    const [after] =
+      await sql`select xmin::text as version from user_profiles where id = ${principal.id}`;
+    assert.equal(current.id, workspaceId);
+    assert.equal(
+      after?.version,
+      before?.version,
+      "returning bootstrap must not rewrite the profile",
+    );
+
+    const changed = { ...principal, email: "updated@example.invalid" };
+    assert.equal((await repo.ensureWorkspace(changed)).id, workspaceId);
+    const [profile] = await sql`select email from user_profiles where id = ${principal.id}`;
+    assert.equal(profile?.email, changed.email);
+
+    await sql`update people set deleted_at = now() where workspace_id = ${workspaceId}`;
+    await Promise.all([repo.ensureWorkspace(changed), repo.ensureWorkspace(changed)]);
+    const live = await sql`select account_id from people
+      where workspace_id = ${workspaceId} and deleted_at is null`;
+    assert.equal(live.length, 1);
+    assert.equal(live[0]?.account_id, principal.id);
+  });
+
+  void it("returning bootstrap does not repair revoked membership or deleted workspaces", async () => {
+    const revoked = await workspace();
+    const deleted = await workspace();
+    await sql`update workspace_memberships set revoked_at = now()
+      where workspace_id = ${revoked.workspaceId} and user_id = ${revoked.principal.id}`;
+    await sql`update workspaces set deleted_at = now() where id = ${deleted.workspaceId}`;
+
+    await assert.rejects(repo.ensureWorkspace(revoked.principal), code("forbidden"));
+    await assert.rejects(repo.ensureWorkspace(deleted.principal), code("forbidden"));
+  });
+
   void it("persists typed notes and people with events, receipts, and outbox entries", async () => {
     const { principal, workspaceId } = await workspace();
     const n = await repo.saveNote(principal, workspaceId, note());

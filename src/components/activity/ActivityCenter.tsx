@@ -29,6 +29,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   activityChangesQueryOptions,
   activityPageQueryOptions,
+  ACTIVITY_WAKE_COALESCE_MS,
   createActivityNotificationTracker,
   safeActivityHref,
 } from "@/queries/activity";
@@ -65,7 +66,6 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
   const [markReadError, setMarkReadError] = useState<string | null>(null);
   const [markingId, setMarkingId] = useState<string | null>(null);
   const latestAfter = useRef<string | null>(null);
-  const processedCursors = useRef(new Set<string>());
   const notificationTracker = useRef(createActivityNotificationTracker());
 
   const pageQueries = useQueries({
@@ -153,19 +153,11 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
       after === null ||
       changesQuery.data.cursor === after ||
       !isCursorAfter(changesQuery.data.cursor, after) ||
-      !isCursorAfter(changesQuery.data.cursor, latestAfter.current ?? after) ||
-      processedCursors.current.has(changesQuery.data.cursor)
+      !isCursorAfter(changesQuery.data.cursor, latestAfter.current ?? after)
     ) {
       return;
     }
 
-    processedCursors.current.add(changesQuery.data.cursor);
-    if (processedCursors.current.size > 128) {
-      const oldestCursor = processedCursors.current.values().next().value;
-      if (oldestCursor) {
-        processedCursors.current.delete(oldestCursor);
-      }
-    }
     void applyActivityChanges(workspaceId, changesQuery.data.items, runtime).catch(() => {});
     // Replay advances the inbox head. Historical pages are explicit pagination,
     // not additional polling subscriptions to every new background event.
@@ -210,9 +202,18 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
     }
 
     // Advance the transport cursor in response to the server's bounded change page.
+    // A complete page proves this cursor caught up at that snapshot. Seed the
+    // next query so observing the cursor does not issue one extra empty request.
+    // A partial page remains unseeded and fetches the next page immediately.
+    if (!changesQuery.data.hasMore) {
+      runtime.queryClient.setQueryData(
+        activityChangesQueryOptions(workspaceId, changesQuery.data.cursor, socketHealthy).queryKey,
+        { items: [], cursor: changesQuery.data.cursor, hasMore: false },
+      );
+    }
     latestAfter.current = changesQuery.data.cursor;
     setAfter(changesQuery.data.cursor);
-  }, [after, changesQuery.data, router, runtime, userId, workspaceId]);
+  }, [after, changesQuery.data, router, runtime, socketHealthy, userId, workspaceId]);
 
   useEffect(() => {
     if (after === null) {
@@ -221,11 +222,14 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
 
     let disposed = false;
     let socket: WebSocket | null = null;
+    let pendingSocket: WebSocket | null = null;
+    let connecting = false;
+    let healthyUntil = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let leaseTimer: ReturnType<typeof setTimeout> | null = null;
     let connectionTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempt = 0;
-    let renewing = false;
+    let wakeTimer: ReturnType<typeof setTimeout> | null = null;
     let catchingUp = false;
     let catchUpAgain = false;
 
@@ -235,7 +239,7 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
       runtime.identity?.workspaceId === workspaceId &&
       runtime.identity?.userId === userId;
 
-    const refreshActivity = () => {
+    const catchUp = () => {
       if (!currentScope()) {
         return;
       }
@@ -271,6 +275,18 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
         });
     };
 
+    // Collapse a burst (including overlap delivery) before starting the read.
+    // A later wake during I/O still requests another pass, closing that race.
+    const refreshActivity = () => {
+      if (!currentScope() || wakeTimer !== null) {
+        return;
+      }
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        catchUp();
+      }, ACTIVITY_WAKE_COALESCE_MS);
+    };
+
     const clearTimer = (timer: ReturnType<typeof setTimeout> | null) => {
       if (timer !== null) {
         clearTimeout(timer);
@@ -295,9 +311,10 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
     };
 
     async function connect() {
-      if (!currentScope()) {
+      if (!currentScope() || connecting) {
         return;
       }
+      connecting = true;
 
       try {
         const lease = activitySubscriptionSchema.parse(
@@ -309,6 +326,7 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
           lease.userId !== userId ||
           lease.expiresAt <= Date.now()
         ) {
+          connecting = false;
           scheduleReconnect(reconnectDelay());
           return;
         }
@@ -318,9 +336,10 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
         url.searchParams.set("workspaceId", lease.workspaceId);
         url.searchParams.set("userId", lease.userId);
 
+        // Start before the handshake: the server lease cannot start earlier.
+        const connectionStartedAt = Date.now();
         const nextSocket = new WebSocket(url, [ACTIVITY_PROTOCOL, lease.ticket]);
-        socket = nextSocket;
-        renewing = false;
+        pendingSocket = nextSocket;
 
         connectionTimer = setTimeout(() => {
           if (nextSocket.readyState === WebSocket.CONNECTING) {
@@ -331,18 +350,40 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
         nextSocket.onopen = () => {
           clearTimer(connectionTimer);
           connectionTimer = null;
+          connecting = false;
+          if (!currentScope()) {
+            nextSocket.close(1000, "Activity scope changed");
+            return;
+          }
+          const previous = socket;
+          const continuous = previous?.readyState === WebSocket.OPEN && Date.now() < healthyUntil;
+          socket = nextSocket;
+          pendingSocket = null;
+          healthyUntil = connectionStartedAt + ACTIVITY_LEASE_MS;
+          clearTimer(reconnectTimer);
+          reconnectTimer = null;
           reconnectAttempt = 0;
           setSocketHealthy(true);
-          refreshActivity();
-          leaseTimer = setTimeout(() => {
-            if (nextSocket.readyState === WebSocket.OPEN) {
-              renewing = true;
-              nextSocket.close(1000, "Renew activity subscription");
-            }
-          }, ACTIVITY_LEASE_MS - 5_000);
+          if (!continuous) {
+            refreshActivity();
+          }
+          previous?.close(1000, "Activity subscription replaced");
+          clearTimer(leaseTimer);
+          leaseTimer = setTimeout(
+            () => {
+              if (currentScope() && socket === nextSocket) {
+                // Reauthorize and open the successor while this lease is healthy.
+                void connect();
+              }
+            },
+            Math.max(0, healthyUntil - Date.now() - 5_000),
+          );
         };
 
         nextSocket.onmessage = (event) => {
+          if (!currentScope()) {
+            return;
+          }
           if (typeof event.data !== "string") {
             nextSocket.close(1002, "Invalid activity frame");
             return;
@@ -368,25 +409,46 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
         };
 
         nextSocket.onerror = () => {
-          setSocketHealthy(false);
-          if (nextSocket.readyState === WebSocket.OPEN) {
+          if (!currentScope()) {
+            return;
+          }
+          if (socket === nextSocket) {
+            healthyUntil = 0;
+            setSocketHealthy(false);
+          }
+          if (nextSocket.readyState !== WebSocket.CLOSED) {
             nextSocket.close();
           }
         };
 
         nextSocket.onclose = () => {
-          clearTimer(connectionTimer);
-          clearTimer(leaseTimer);
-          connectionTimer = null;
-          leaseTimer = null;
-          if (socket === nextSocket) {
-            socket = null;
+          if (!currentScope()) {
+            return;
           }
-          setSocketHealthy(false);
-          scheduleReconnect(renewing ? 250 : reconnectDelay());
+          // A replaced socket closing must not disturb its healthy successor.
+          if (socket !== nextSocket && pendingSocket !== nextSocket) {
+            return;
+          }
+          if (pendingSocket === nextSocket) {
+            clearTimer(connectionTimer);
+            connectionTimer = null;
+            pendingSocket = null;
+            connecting = false;
+          }
+          if (socket === nextSocket) {
+            clearTimer(leaseTimer);
+            leaseTimer = null;
+            socket = null;
+            healthyUntil = 0;
+            setSocketHealthy(false);
+          }
+          scheduleReconnect(reconnectDelay());
         };
       } catch {
-        setSocketHealthy(false);
+        connecting = false;
+        if (currentScope() && (!socket || socket.readyState !== WebSocket.OPEN)) {
+          setSocketHealthy(false);
+        }
         scheduleReconnect(reconnectDelay());
       }
     }
@@ -398,6 +460,8 @@ export function ActivityCenter({ userId, workspaceId }: ActivityCenterProps) {
       clearTimer(reconnectTimer);
       clearTimer(connectionTimer);
       clearTimer(leaseTimer);
+      clearTimer(wakeTimer);
+      pendingSocket?.close(1000, "Activity scope changed");
       socket?.close(1000, "Activity scope changed");
     };
     // The cursor advances frequently during catch-up; the socket is scoped to the

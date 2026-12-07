@@ -85,8 +85,14 @@ jobs:
       - name: Validate staging Worker packaging without deploying
         run: bunx --no-install wrangler deploy --config wrangler.jsonc --env staging --dry-run
 
-      # playwright.config.ts starts --env production. Do not use it as staging
-      # acceptance until a staging-specific local preview is supported.
+      - name: Install Chromium, WebKit and system dependencies
+        run: bunx --no-install playwright install --with-deps chromium webkit
+
+      - name: Test the isolated local staging Worker preview
+        env:
+          PLAYWRIGHT_WORKER_ENV: staging
+        run: bun run test:e2e
+
       - name: Migrate the staging database
         env:
           DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
@@ -144,7 +150,7 @@ jobs:
             echo "- Deployment: $DEPLOY_OUTCOME"
             echo "- Health smoke test: $SMOKE_OUTCOME"
             echo "- URL: $STAGING_APP_URL"
-            echo '- Browser suite omitted: its local preview currently targets production.'
+            echo '- Browser regression ran against the isolated local staging Worker preview.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload staging delivery evidence

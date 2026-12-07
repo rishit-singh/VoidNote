@@ -45,6 +45,7 @@ import type {
   AssistantOutputScope,
   AssistantOutputThreadScope,
 } from "../../contracts/assistant/output";
+import { assistantPublicationReceiptSchema } from "../../contracts/assistant/publication";
 import { conversationSummarySchema } from "../../contracts/conversation-summaries";
 import { WorkspaceError } from "../../contracts/workspace";
 import { createAgentTelemetry } from "../../telemetry/agent";
@@ -128,15 +129,9 @@ const writeTools: ReadonlySet<string> = new Set([
   "research_cancel",
 ]);
 
-function definitiveToolRejection(
-  name: AssistantToolName,
-  error: unknown,
-  v6ResearchAdmission = false,
-): error is WorkspaceError {
+function definitiveToolRejection(name: AssistantToolName, error: unknown): error is WorkspaceError {
   return (
-    (readTools.has(name) ||
-      transactionalWriteTools.has(name) ||
-      (name === "research_dispatch" && v6ResearchAdmission)) &&
+    (readTools.has(name) || transactionalWriteTools.has(name) || name === "research_dispatch") &&
     error instanceof WorkspaceError &&
     ["forbidden", "not_found", "conflict", "invalid_cursor"].includes(error.code)
   );
@@ -1196,7 +1191,13 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
     const { workspaceId, principal, thread, policy } = execution;
 
-    const readHistory = () => services.history(workspaceId, thread.id, policy.maxHistoryMessages);
+    const readHistory = () =>
+      services.history(
+        workspaceId,
+        thread.id,
+        policy.maxHistoryMessages,
+        active.admission?.receipt.acceptanceSequence,
+      );
 
     if (!active.admission || !this.#contract().sourceReferences) {
       return readHistory();
@@ -1216,13 +1217,17 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
       scope,
       policy.maxHistoryMessages,
       previousMessageId,
+      active.admission.receipt.acceptanceSequence - 1,
     );
 
     if (cached !== null) {
       return cached;
     }
 
-    return this.#contextCache().load(scope, policy.maxHistoryMessages, readHistory, active.turnId);
+    return this.#contextCache().load(scope, policy.maxHistoryMessages, readHistory, active.turnId, {
+      messageId: previousMessageId,
+      sequence: active.admission.receipt.acceptanceSequence - 1,
+    });
   }
 
   async #prepareTurn(context: TurnContext): Promise<TurnConfig> {
@@ -1892,11 +1897,9 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     } catch (error) {
       // Once the service returned, a malformed/oversized acknowledgement or local
       // persistence failure cannot establish that a committed mutation rolled back.
-      // V6 research admission is transactional; its post-acceptance callback errors
-      // are settled before returning and cannot reach this catch.
-      const v6ResearchAdmission = name === "research_dispatch" && contract.modernTools;
-
-      if (!serviceReturned && definitiveToolRejection(name, error, v6ResearchAdmission)) {
+      // Both research admission paths are transactional; post-acceptance dispatch
+      // errors are settled/reported by the service and cannot reach this catch.
+      if (!serviceReturned && definitiveToolRejection(name, error)) {
         const guidance =
           error.code === "forbidden"
             ? "Access denied; do not bypass authorization."
@@ -2148,6 +2151,8 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     try {
       const services = this.createServices();
 
+      let publicationResult: unknown;
+
       if (active.admission) {
         await this.#projectAdmission();
 
@@ -2167,7 +2172,11 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
             interruptedMessage,
           );
         } else {
-          await services.completeTurn(params.workspaceId, params.turnId, pending.completion);
+          publicationResult = await services.completeTurn(
+            params.workspaceId,
+            params.turnId,
+            pending.completion,
+          );
         }
       } else {
         await services.failTurn(params.workspaceId, params.turnId, pending.status, pending.error);
@@ -2186,23 +2195,34 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       if (active.admission && contract.sourceReferences) {
         const execution = active.admission.execution;
 
+        const scope = {
+          workspaceId: params.workspaceId,
+          actorId: execution.principal.id,
+          threadId: execution.thread.id,
+        };
+
+        const receipt = assistantPublicationReceiptSchema.safeParse(publicationResult);
+
+        const readHistory = () =>
+          services.history(
+            params.workspaceId,
+            execution.thread.id,
+            active.policy.maxHistoryMessages,
+          );
+
         // Publication owns acknowledgement. Refresh is independent: a slow or
         // failed read cannot hold the active slot or undo a committed answer.
         this.ctx.waitUntil(
-          this.#contextCache().refresh(
-            {
-              workspaceId: params.workspaceId,
-              actorId: execution.principal.id,
-              threadId: execution.thread.id,
-            },
-            active.policy.maxHistoryMessages,
-            () =>
-              services.history(
-                params.workspaceId,
-                execution.thread.id,
+          receipt.success &&
+            receipt.data.id === params.turnId &&
+            receipt.data.threadId === execution.thread.id
+            ? this.#contextCache().commit(
+                scope,
                 active.policy.maxHistoryMessages,
-              ),
-          ),
+                receipt.data.publication,
+                readHistory,
+              )
+            : this.#contextCache().refresh(scope, active.policy.maxHistoryMessages, readHistory),
         );
       }
 

@@ -77,7 +77,7 @@ void it("persists eight keyed fact questions atomically and replays the original
     ),
     /summary source is no longer current/i,
   );
-  const historical = await createResearchRepository(db).request(
+  const historical = await createResearchRepository(db, { acceptNewCommands: true }).request(
     scope.principal,
     {
       workspaceId: scope.workspaceId,

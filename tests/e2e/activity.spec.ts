@@ -3,6 +3,7 @@ import type { WebSocketRoute } from "@playwright/test";
 
 import {
   ACTIVITY_PROTOCOL,
+  ACTIVITY_LEASE_MS,
   activityChangesInputSchema,
   activityChangesSchema,
   activityItemSchema,
@@ -62,6 +63,7 @@ test("activity inbox catches up on live wakeups without replaying history and pe
   const sockets: WebSocketRoute[] = [];
   const closedSockets = new Set<WebSocketRoute>();
   let readCalls = 0;
+  await page.clock.install();
 
   await page.route("**/api/activity.*", async (route) => {
     const request = route.request();
@@ -74,6 +76,7 @@ test("activity inbox catches up on live wakeups without replaying history and pe
       const parsed = activityPageInputSchema.parse(input);
       expect(parsed.workspaceId).toBe(workspaceId);
       const ordered = events
+        .filter((item) => item.type !== "note.changed")
         .filter(
           (item) => parsed.before === undefined || BigInt(item.sequence) < BigInt(parsed.before),
         )
@@ -81,7 +84,8 @@ test("activity inbox catches up on live wakeups without replaying history and pe
       const result = activityPageSchema.parse({
         items: ordered.slice(0, parsed.limit),
         nextCursor: null,
-        unreadCount: events.filter((item) => item.readAt === null).length,
+        unreadCount: events.filter((item) => item.type !== "note.changed" && item.readAt === null)
+          .length,
       });
       await route.fulfill({ json: { result: { data: result } } });
       return;
@@ -112,7 +116,7 @@ test("activity inbox catches up on live wakeups without replaying history and pe
         workspaceId,
         userId,
         ticket,
-        expiresAt: Date.now() + 20_000,
+        expiresAt: (await page.evaluate(() => Date.now())) + 20_000,
       });
       await route.fulfill({ json: { result: { data: result } } });
       return;
@@ -143,6 +147,7 @@ test("activity inbox catches up on live wakeups without replaying history and pe
   const activityButton = page.getByRole("button", { name: /Activity/ });
   await expect(activityButton).toBeVisible();
   await expect.poll(() => sockets.length).toBe(1);
+  const initialConnectionTime = await page.evaluate(() => Date.now());
   await expect
     .poll(() =>
       calls.some((call) => call.procedure === "activity.changes" && call.input.after === "2"),
@@ -157,6 +162,10 @@ test("activity inbox catches up on live wakeups without replaying history and pe
   sockets[0]!.send('{"type":"changed"}');
   await expect(page.getByText("Summary ready", { exact: true })).toBeVisible();
   await expect(page.getByText("Summary ready", { exact: true })).toHaveCount(1);
+  await page.clock.runFor(100);
+  expect(
+    calls.filter((call) => call.procedure === "activity.changes" && call.input.after === "3"),
+  ).toHaveLength(0);
 
   await page.getByRole("button", { name: "Dismiss notification", exact: true }).click();
   await activityButton.click();
@@ -174,11 +183,61 @@ test("activity inbox catches up on live wakeups without replaying history and pe
   );
   expect(calls.filter((call) => call.procedure === "activity.subscribe")).toHaveLength(1);
 
-  await sockets[0]!.close({ code: 1000 });
+  const readsBeforeRenewal = calls.filter((call) => call.procedure === "activity.changes").length;
+  const clockNow = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(new Date(clockNow + 100));
+  await page.clock.runFor(
+    Math.max(0, initialConnectionTime + ACTIVITY_LEASE_MS - 5_000 - clockNow - 100),
+  );
   await expect.poll(() => sockets.length).toBe(2);
   expect(tickets[1]).not.toBe(tickets[0]);
-  await expect(dialog.getByRole("link", { name: "Summary ready", exact: true })).toHaveCount(2);
   await expect.poll(() => closedSockets.has(sockets[0]!)).toBe(true);
+  await page.clock.runFor(100);
+  expect(calls.filter((call) => call.procedure === "activity.changes")).toHaveLength(
+    readsBeforeRenewal,
+  );
+  // Network responses can arrive after runFor returns. Let Query's deferred
+  // observer notifications run between responses while exercising catch-up;
+  // otherwise a paused clock strands the first successful hasMore page.
+  await page.clock.resume();
+
+  // The successor now really disconnects. More than one page, including quiet
+  // changes, must recover without a wake and show one completion notification.
+  for (let sequence = 4; sequence < 58; sequence++) {
+    events.push(activityItem(String(sequence), "note.changed"));
+  }
+  events.push(activityItem("58", "research.completed"));
+  await sockets[1]!.close({ code: 1000 });
+  await page.clock.runFor(1_100);
+  await expect.poll(() => sockets.length).toBe(3);
+  await page.clock.runFor(100);
+  await expect(dialog.getByRole("link", { name: "Research ready", exact: true })).toHaveCount(2);
+  await expect(
+    page.locator("[data-sonner-toast]").filter({ hasText: "Research ready" }),
+  ).toHaveCount(1);
+  await page.clock.runFor(100);
+  expect(
+    calls.filter((call) => call.procedure === "activity.changes" && call.input.after === "53"),
+  ).toHaveLength(1);
+  expect(
+    calls.filter((call) => call.procedure === "activity.changes" && call.input.after === "58"),
+  ).toHaveLength(0);
+
+  // Miss a wake while maintaining healthy overlapping leases for the full
+  // safety-poll interval. Renewal itself must not substitute for that recovery.
+  events.push(activityItem("59", "summary.published"));
+  for (let renewal = 0; renewal < 12; renewal++) {
+    await page.clock.runFor(ACTIVITY_LEASE_MS - 5_000);
+    await expect.poll(() => sockets.length).toBe(4 + renewal);
+    await page.clock.runFor(100);
+  }
+  await expect(dialog.getByRole("link", { name: "Summary ready", exact: true })).toHaveCount(3);
+  expect(
+    calls.filter((call) => call.procedure === "activity.changes" && call.input.after === "58"),
+  ).toHaveLength(1);
+  expect(
+    calls.filter((call) => call.procedure === "activity.changes" && call.input.after === "59"),
+  ).toHaveLength(0);
 });
 
 test("activity reconnect obtains a fresh lease after the authenticated scope changes", async ({

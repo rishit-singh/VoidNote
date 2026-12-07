@@ -13,7 +13,7 @@ retrieval, agenda, long-input synthesis, memory and Ask remain later slices.
 - `src/ai/runtime` owns the versioned policy pinned on acceptance.
 - `src/ai/summary` owns the isolated Think agent, ThinkWorkflow, dispatch and
   snapshot/publication services.
-- `src/server/analysis.ts` and the `summaries` tRPC router adapt authenticated
+- `src/server/summary/` and the `summaries` tRPC router adapt authenticated
   requests to these operations.
 
 Postgres owns jobs and published results. The job's undispatched row is its outbox.

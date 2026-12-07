@@ -52,9 +52,12 @@ void test("module checker resolves visibility and ratchets exact runtime edges",
       },
     }),
   );
-  await write("src/domain/index.ts", 'export { value } from "./private";');
+  await write("src/domain/index.ts", 'export { value, default } from "./private";');
   await write("src/domain/wire.ts", 'export type { Shape } from "./private";');
-  await write("src/domain/private.ts", "export const value = 1; export type Shape = number;");
+  await write(
+    "src/domain/private.ts",
+    "export const value = 1; export type Shape = number; export default { value };",
+  );
   await write("src/domain/nested/index.ts", "export const other = 2;");
   await write("src/cycle-a.ts", 'export { backing } from "./cycle-b"; export type Model = number;');
   await write(
@@ -63,6 +66,7 @@ void test("module checker resolves visibility and ratchets exact runtime edges",
   );
   await write("src/alias.ts", 'import { value } from "@/domain";');
   await write("src/relative.ts", 'export { value } from "./domain/index.js";');
+  await write("src/default.ts", 'import domain from "@/domain"; export default domain;');
   await write("src/wire.ts", 'export const loadWire = () => import("@/domain/wire");');
   check(0);
 

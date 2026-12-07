@@ -91,7 +91,17 @@ export async function reconcileResearch(env: ResearchDispatchEnvironment, limit 
   );
 
   const results = await Promise.allSettled(
-    pending.map((key) => dispatchResearchItem(env, key, key.status === "cancelled")),
+    pending.map((item) => {
+      // Scan metadata is not part of the strict, persisted Workflow input.
+      const key: ResearchExecutionKey = {
+        workspaceId: item.workspaceId,
+        batchId: item.batchId,
+        personId: item.personId,
+        generation: item.generation,
+      };
+
+      return dispatchResearchItem(env, key, item.status === "cancelled");
+    }),
   );
 
   results.forEach((result, index) => {
@@ -112,7 +122,9 @@ export async function reconcileResearch(env: ResearchDispatchEnvironment, limit 
     }
   });
 
-  const usage = await withJobDatabase(env, (db) => createResearchRepository(db).pendingUsage(5));
+  const { inference: usage, discovery: discoveries } = await withJobDatabase(env, (db) =>
+    createResearchRepository(db).pendingSettlement(5),
+  );
 
   // A terminal/cancelled item can still own known usage awaiting settlement.
   // This path never invokes a model or releases an uncertain hold.
@@ -128,6 +140,34 @@ export async function reconcileResearch(env: ResearchDispatchEnvironment, limit 
       });
     }),
   );
+
+  const discoverySettlements = await Promise.allSettled(
+    discoveries.map((receipt) =>
+      withJobDatabase(env, async (db) => {
+        await createUsageRepository(db).recordService({
+          workspaceId: receipt.workspaceId,
+          provider: "firecrawl",
+          operationId: receipt.operationId,
+          actualUnits: receipt.creditsUsed,
+        });
+        await createResearchRepository(db).execution.markDiscoverySettled(receipt);
+      }),
+    ),
+  );
+
+  discoverySettlements.forEach((result, index) => {
+    const receipt = discoveries[index];
+
+    if (result.status === "rejected" && receipt) {
+      reportDiagnostic({
+        operation: "research.discovery_settlement",
+        outcome: "deferred",
+        error: result.reason,
+        scope: { workspaceId: receipt.workspaceId, operationId: receipt.operationId },
+        details: { stage: "persist_usage" },
+      });
+    }
+  });
 
   settlements.forEach((result, index) => {
     if (result.status === "rejected") {
@@ -152,5 +192,7 @@ export async function reconcileResearch(env: ResearchDispatchEnvironment, limit 
     deferred: results.filter((result) => result.status === "rejected").length,
     usageAttempted: usage.length,
     usageDeferred: settlements.filter((result) => result.status === "rejected").length,
+    discoveryAttempted: discoveries.length,
+    discoveryDeferred: discoverySettlements.filter((result) => result.status === "rejected").length,
   };
 }

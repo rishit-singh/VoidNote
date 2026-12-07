@@ -3,34 +3,10 @@ import "server-only";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 
 import { readAssistantPolicy, usesNativeAssistantAdmission } from "@/config/assistant";
-import type { AssistantOutputScope, AssistantOutputThreadScope } from "@/contracts/assistant";
 import { type Principal, WorkspaceError } from "@/contracts/workspace";
 import { captureTraceContext } from "@/telemetry/context";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
 import { enrichOperation } from "@/telemetry/operations";
-
-export function createAssistantOutputLease(principal: Principal, scope: AssistantOutputScope) {
-  const { env } = getCloudflareContext();
-
-  const agent = env.ASSISTANT_AGENT.get(
-    env.ASSISTANT_AGENT.idFromName(`assistant-${scope.workspaceId}-${scope.threadId}`),
-  );
-
-  return agent.createOutputLease({ ...scope, actorId: principal.id });
-}
-
-export function createAssistantThreadOutputLease(
-  principal: Principal,
-  scope: AssistantOutputThreadScope,
-) {
-  const { env } = getCloudflareContext();
-
-  const agent = env.ASSISTANT_AGENT.get(
-    env.ASSISTANT_AGENT.idFromName(`assistant-${scope.workspaceId}-${scope.threadId}`),
-  );
-
-  return agent.createThreadOutputLease({ ...scope, actorId: principal.id });
-}
 
 export function assistantPolicy() {
   return readAssistantPolicy(getCloudflareContext().env);

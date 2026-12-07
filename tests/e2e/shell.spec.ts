@@ -136,6 +136,9 @@ test("direct links restore server notes without incidental generation", async ({
   });
   await page.goto(`/notes/${note.id}`);
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue(note.title);
+  // Drain production Link prefetches before reload: WebKit can report their
+  // cancellation as an access-control page error under fixture interception.
+  await page.waitForLoadState("networkidle", { timeout: 10_000 });
   await page.reload();
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue(note.title);
   expect(workspace.mutations).toEqual([]);

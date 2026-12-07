@@ -1748,7 +1748,48 @@ void test("V6 unknown research dispatch outcomes remain uncertain", async (t) =>
   assert.equal(calls.length, 2);
 });
 
-void test("legacy composite research conflicts remain uncertain", async (t) => {
+void test("pinned legacy research retirement is failed and preserves an independent valid write", async (t) => {
+  const worker = fixture(t, {
+    skillVersion: "assistant-skills-v1",
+    tools: [
+      {
+        name: "research_dispatch",
+        input: {
+          people: [
+            {
+              personId,
+              expectedProfileRevision: 1,
+              requestedFacts: [{ key: "employer", question: "Current employer?" }],
+              sourceUrls: ["https://example.com/profile"],
+            },
+          ],
+        },
+      },
+      {
+        name: "memory_invalidate",
+        input: { memoryId, expectedRevision: 1, reason: "Forget this." },
+      },
+    ],
+    toolErrors: [
+      {
+        code: "conflict",
+        message:
+          "Legacy contact research no longer accepts new requests or retries. Existing requests remain available.",
+      },
+    ],
+  });
+  await worker.dispatch("/start");
+  await worker.settled();
+  const completion = completionSchema.parse(worker.completions[0]);
+  assert.deepEqual(
+    completion.tools.map((tool) => tool.status),
+    ["failed", "succeeded"],
+  );
+  assert.match(completion.tools[0]!.summary, /no longer accepts new requests/);
+  assert.equal(worker.toolCalls.length, 2);
+});
+
+void test("legacy research postcommit oversized acknowledgement remains uncertain", async (t) => {
   const worker = fixture(t, {
     skillVersion: "assistant-skills-v1",
     tool: {
@@ -1764,7 +1805,13 @@ void test("legacy composite research conflicts remain uncertain", async (t) => {
         ],
       },
     },
-    toolErrors: [{ code: "conflict", message: "Post-acceptance failure" }],
+    toolOutputs: [
+      {
+        summary: "Accepted legacy receipt replay",
+        sources: [],
+        data: "x".repeat(100_000),
+      },
+    ],
   });
   await worker.dispatch("/start");
   await worker.settled();

@@ -217,33 +217,46 @@ export function SummaryPanel({ noteId, workspaceId }: { noteId: string; workspac
   );
   const liveActiveLatestJob = activeLatestJobQuery.data ?? activeLatestJob;
   const latestSavedJobId =
+    (activeLatestJobQuery.data?.status === "succeeded" ? activeLatestJobQuery.data.id : null) ??
     overview.data?.latestSummaryJobId ??
     history.data?.pages.flatMap((page) => page.items)[0]?.jobId ??
     null;
-  const jobId = selectedJobId ?? latestSavedJobId ?? liveActiveLatestJob?.id ?? null;
-  const selectedJob = useQuery(summaryJobQueryOptions(workspaceId, jobId ?? ""));
+  const savedJobId = selectedJobId ?? latestSavedJobId;
+  const jobId = savedJobId ?? liveActiveLatestJob?.id ?? null;
   const job: AnalysisJob | undefined =
-    selectedJob.data ??
-    (selectedJobJobId(activeLatestJob, jobId) ? (activeLatestJob ?? undefined) : undefined);
+    liveActiveLatestJob?.id === jobId ? liveActiveLatestJob : undefined;
   const result = useQuery({
-    ...summaryResultQueryOptions(workspaceId, job?.id ?? ""),
-    enabled: job?.status === "succeeded",
+    ...summaryResultQueryOptions(workspaceId, savedJobId ?? ""),
     placeholderData: (previous) => (previous?.summary.noteId === noteId ? previous : undefined),
   });
-  const evidence = useQuery({
-    ...summaryEvidenceQueryOptions(workspaceId, result.data?.summary.jobId ?? ""),
-    enabled: !!result.data,
-  });
-  const sourceMap = useMemo(
-    () =>
-      new Map(
-        (evidence.data?.passages ?? []).map((passage) => [
-          passage.evidenceId,
-          { startSeconds: passage.startSeconds, recordingId: evidence.data!.source.recordingId },
-        ]),
-      ),
-    [evidence.data],
+  // Start both reads from the saved identity; evidence never gates saved text.
+  const evidence = useQuery(summaryEvidenceQueryOptions(workspaceId, savedJobId ?? ""));
+  const displayedJobId = result.data?.summary.jobId ?? savedJobId;
+  // While showing placeholder text, retain its own cached evidence observer.
+  // Matching keys share the same query/request on an ordinary saved-summary open.
+  const displayedEvidence = useQuery(
+    summaryEvidenceQueryOptions(workspaceId, displayedJobId ?? ""),
   );
+  const sourceMap = useMemo(() => {
+    const summary = result.data?.summary;
+    const snapshot = displayedEvidence.data;
+    const matches =
+      !!summary &&
+      !!snapshot &&
+      summary.jobId === displayedJobId &&
+      snapshot.snapshotId === summary.snapshotId &&
+      snapshot.source.noteId === summary.source.noteId &&
+      snapshot.source.recordingId === summary.source.recordingId &&
+      snapshot.source.runId === summary.source.runId &&
+      snapshot.source.generation === summary.source.generation;
+
+    return new Map(
+      (matches ? snapshot.passages : []).map((passage) => [
+        passage.evidenceId,
+        { startSeconds: passage.startSeconds, recordingId: snapshot!.source.recordingId },
+      ]),
+    );
+  }, [displayedEvidence.data, displayedJobId, result.data]);
   const canUsePending =
     typeof window !== "undefined" && !!session && session.workspace.id === workspaceId;
   const recoveryStore = useMemo(
@@ -507,7 +520,7 @@ export function SummaryPanel({ noteId, workspaceId }: { noteId: string; workspac
               <span>Saved {new Date(result.data.summary.createdAt).toLocaleString()}</span>
             </div>
           )}
-          {evidence.isError && (
+          {(evidence.isError || displayedEvidence.isError) && (
             <Alert>
               <AlertDescription>
                 Source links are temporarily unavailable. The saved summary is still shown.
@@ -566,8 +579,4 @@ export function SummaryPanel({ noteId, workspaceId }: { noteId: string; workspac
       ) : null}
     </div>
   );
-}
-
-function selectedJobJobId(latestJob: AnalysisJob | null, jobId: string | null) {
-  return !!latestJob && latestJob.id === jobId;
 }

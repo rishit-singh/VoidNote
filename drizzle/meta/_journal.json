@@ -197,6 +197,20 @@
       "when": 1795994996248,
       "tag": "0027_connected_trace_context",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1796625924937,
+      "tag": "0028_discovery_settlement_rotation",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796629647253,
+      "tag": "0029_legacy_settlement_rotation",
+      "breakpoints": true
     }
   ]
 }

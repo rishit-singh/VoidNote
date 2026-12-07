@@ -4,11 +4,14 @@ import { after, before, describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { researchPolicySchema } from "../../src/config/research";
+import { reconcileResearch } from "../../src/ai/research/dispatch";
+import { researchExecutionKeySchema } from "../../src/ai/research/identity";
 import type { RequestResearch, ResearchBatch, ResearchFinding } from "../../src/contracts/research";
 import { WorkspaceError } from "../../src/contracts/workspace";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { createContactRepository } from "../../src/db/contacts";
 import { createResearchRepository } from "../../src/db/research";
+import { createUsageRepository } from "../../src/db/usage";
 import { workspaceMemberships } from "../../src/db/schema";
 import {
   db,
@@ -21,7 +24,8 @@ import {
   workspace,
 } from "./fixture";
 
-const repo = createResearchRepository(db);
+// Historical writer fixture: production admission is fenced independently.
+const repo = createResearchRepository(db, { acceptNewCommands: true });
 const contacts = createContactRepository(db);
 const assistant = createAssistantRepository(db);
 const policy = researchPolicySchema.parse({
@@ -115,6 +119,153 @@ const finding: ResearchFinding = {
 void describe("research repository recovery and authorization", () => {
   before(setupDatabase);
   after(teardownDatabase);
+
+  void it("cron-only recovery projects strict keys and settles terminal discovery fairly without provider calls", async () => {
+    const ledger = createUsageRepository(db);
+    const discoveryPolicy = researchPolicySchema.parse({ ...policy, sourceProvider: "firecrawl" });
+    const receipts: Array<{ workspaceId: string; operationId: string }> = [];
+    for (let i = 0; i < 7; i++) {
+      const fixture = await requestFixture();
+      await repo.request(fixture.principal, fixture.input, discoveryPolicy);
+      const execution = await repo.execution.load(fixture.key);
+      assert.ok(execution);
+      const operationId = execution.discovery.operationId;
+      receipts.push({ workspaceId: fixture.workspaceId, operationId });
+      // Missing oldest claim is deliberately unrecoverable by this scan.
+      if (i !== 0) {
+        await ledger.claimService({
+          workspaceId: fixture.workspaceId,
+          provider: "firecrawl",
+          operationId,
+        });
+        await ledger.claimInference({
+          workspaceId: fixture.workspaceId,
+          requestId: execution.facts[0]!.operationId,
+          model: policy.model,
+          inputTokenBound: 100,
+          maxOutputTokens: 20,
+        });
+      }
+      await repo.execution.claimFact(fixture.key, "role");
+      await repo.execution.saveFinding(fixture.key, "role", finding, {
+        inputTokens: 42,
+        outputTokens: 17,
+      });
+      await repo.execution.claimDiscovery(fixture.key);
+      await repo.execution.markDiscoveryReserved(fixture.key);
+      await repo.execution.claimDiscoverySubmission(fixture.key);
+      await repo.execution.saveDiscoveredSources(fixture.key, [], i);
+      if (i % 2 === 0) {
+        await repo.execution.finish(fixture.key, "failed", "Saved receipt awaiting settlement.");
+      }
+      await sql`update research_items set settlement_checked_at = ${new Date(i * 1000).toISOString()}
+        where workspace_id = ${fixture.workspaceId} and batch_id = ${fixture.key.batchId}`;
+    }
+    const queued = await requestFixture();
+    const cancelled = await requestFixture();
+    await repo.request(queued.principal, queued.input, policy);
+    await repo.request(cancelled.principal, cancelled.input, policy);
+    await repo.cancel(cancelled.principal, cancelled.workspaceId, cancelled.key.batchId);
+    const created: unknown[] = [];
+    const env = {
+      HYPERDRIVE: { connectionString: process.env.TEST_DATABASE_URL! },
+      RESEARCH_WORKFLOW: {
+        create: ({ params }: { params: unknown }) => {
+          created.push(researchExecutionKeySchema.parse(params));
+          return Promise.resolve();
+        },
+        get: () =>
+          Promise.resolve({
+            status: () => Promise.resolve({ status: "running" }),
+            terminate: () => Promise.resolve(),
+          }),
+      },
+    } as unknown as Parameters<typeof reconcileResearch>[0];
+
+    const first = await reconcileResearch(env, 100);
+    const second = await reconcileResearch(env, 100);
+    assert.equal(first.deferred + second.deferred, 0);
+    assert.ok(created.some((key) => JSON.stringify(key) === JSON.stringify(queued.key)));
+    assert.ok(created.some((key) => JSON.stringify(key) === JSON.stringify(cancelled.key)));
+    for (const receipt of receipts.slice(1)) {
+      const rows = await sql`select actual_units, settled_at from service_usage
+        where workspace_id = ${receipt.workspaceId} and operation_id = ${receipt.operationId}`;
+      assert.equal(rows.length, 1);
+      assert.ok(rows[0]!.settled_at);
+    }
+    const remaining = (await repo.pendingSettlement(20)).discovery;
+    assert.deepEqual(
+      remaining.map((row) => row.operationId),
+      [receipts[0]!.operationId],
+    );
+    assert.equal((await repo.pendingSettlement(20)).inference.length, 1);
+    await repo.cancel(queued.principal, queued.workspaceId, queued.key.batchId);
+  });
+
+  void it("fences fresh legacy commands after exact receipt lookup, retaining retry receipts and actor scope", async () => {
+    const current = createResearchRepository(db);
+    const fixture = await requestFixture();
+    await assert.rejects(
+      current.request(fixture.principal, fixture.input, policy),
+      /Legacy contact research/,
+    );
+    await repo.request(fixture.principal, fixture.input, policy);
+    await repo.execution.finish(fixture.key, "failed", "Historical failure");
+    const command = {
+      workspaceId: fixture.workspaceId,
+      batchId: fixture.key.batchId,
+      personId: fixture.key.personId,
+      requestId: randomUUID(),
+      expectedGeneration: 1,
+    };
+    await assert.rejects(current.retry(fixture.principal, command), /Legacy contact research/);
+    await repo.retry(fixture.principal, command);
+    const replay = await current.retry(fixture.principal, command);
+    assert.equal(replay.items[0]!.generation, 2);
+    assert.equal(replay.items[0]!.retryable, false);
+    assert.equal(
+      (await current.request(fixture.principal, fixture.input, null)).id,
+      fixture.key.batchId,
+    );
+    await assert.rejects(
+      current.request(
+        fixture.principal,
+        {
+          ...fixture.input,
+          people: fixture.input.people.map((item) => ({ ...item, sourceUrls: [] })),
+        },
+        null,
+      ),
+      /different payload/,
+    );
+    const peer = await workspace();
+    await db
+      .insert(workspaceMemberships)
+      .values({ workspaceId: fixture.workspaceId, userId: peer.principal.id });
+    await assert.rejects(current.retry(peer.principal, command), /another payload/);
+    await sql`update workspace_memberships set revoked_at = now()
+      where workspace_id = ${fixture.workspaceId} and user_id = ${fixture.principal.id}`;
+    await assert.rejects(current.request(fixture.principal, fixture.input, null), /access denied/);
+  });
+
+  void it("old pinned Ask commands replay their original receipt through the legacy fence", async () => {
+    const fixture = await assistantRequestFixture();
+    const current = createResearchRepository(db);
+    await assert.rejects(
+      current.request(fixture.principal, fixture.input, policy, fixture.context),
+      /Legacy contact research/,
+    );
+    const accepted = await repo.request(fixture.principal, fixture.input, policy, fixture.context);
+    await assistant.cancelTurn(fixture.principal, fixture.workspaceId, fixture.context.turnId);
+    assert.deepEqual(
+      await current.request(fixture.principal, fixture.input, null, fixture.context),
+      accepted,
+    );
+    await assert.rejects(
+      current.request(fixture.principal, fixture.input, null),
+      /different payload/,
+    );
+  });
 
   void it("rejects direct-only discovery before acceptance but preserves prior exact receipts", async () => {
     const fixture = await requestFixture();
@@ -288,7 +439,8 @@ void describe("research repository recovery and authorization", () => {
       true,
     );
     assert.equal(
-      (await repo.pendingUsage()).find((item) => item.batchId === key.batchId)?.factKey,
+      (await repo.pendingSettlement()).inference.find((item) => item.batchId === key.batchId)
+        ?.factKey,
       "role",
     );
     const after = await repo.get(principal, key.workspaceId, key.batchId);
@@ -303,11 +455,15 @@ void describe("research repository recovery and authorization", () => {
     const usage = { inputTokens: 42, outputTokens: 17 };
     await repo.execution.saveFinding(key, "role", finding, usage);
     await repo.cancel(principal, key.workspaceId, key.batchId);
-    const receipt = (await repo.pendingUsage()).find((item) => item.batchId === key.batchId);
+    const receipt = (await repo.pendingSettlement()).inference.find(
+      (item) => item.batchId === key.batchId,
+    );
     assert.ok(receipt);
     assert.deepEqual(receipt.usage, usage);
     await repo.execution.markSettled(key, "role");
-    assert.ok(!(await repo.pendingUsage()).some((item) => item.batchId === key.batchId));
+    assert.ok(
+      !(await repo.pendingSettlement()).inference.some((item) => item.batchId === key.batchId),
+    );
     const batch = await repo.get(principal, key.workspaceId, key.batchId);
     assert.equal(batch.status, "cancelled");
     assert.deepEqual(batch.items[0]!.findings, [finding]);
@@ -349,11 +505,15 @@ void describe("research repository recovery and authorization", () => {
     assert.equal(checkpoint.finding, null);
     assert.equal(checkpoint.settled, false);
 
-    const pending = (await repo.pendingUsage()).find((item) => item.batchId === key.batchId);
+    const pending = (await repo.pendingSettlement()).inference.find(
+      (item) => item.batchId === key.batchId,
+    );
     assert.ok(pending);
     assert.deepEqual(pending.usage, usage);
     await repo.execution.markSettled(key, "role");
-    assert.ok(!(await repo.pendingUsage()).some((item) => item.batchId === key.batchId));
+    assert.ok(
+      !(await repo.pendingSettlement()).inference.some((item) => item.batchId === key.batchId),
+    );
 
     const batch = await repo.get(principal, key.workspaceId, key.batchId);
     assert.equal(batch.status, "cancelled");

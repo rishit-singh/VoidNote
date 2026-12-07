@@ -13,6 +13,9 @@ import { createResearchRunsRepository } from "../../src/db/research/runs";
 import { createAssistantRepository } from "../../src/db/assistant";
 import { applicationEvents, eventDeliveries } from "../../src/db/activity-schema";
 import { researchRunCommands } from "../../src/db/research-runs-schema";
+import { serviceBudgetOperations, serviceBudgets } from "../../src/db/service-budget-schema";
+import { createUsageRepository } from "../../src/db/usage";
+import { serviceUsage } from "../../src/db/usage-schema";
 import { workspaceMemberships } from "../../src/db/schema";
 import * as schema from "../../src/db/schema";
 import {
@@ -96,6 +99,132 @@ before(setupDatabase);
 after(teardownDatabase);
 
 void describe("research-run repository persistence", () => {
+  void it("rotates a failing oldest discovery past multiple pages and excludes settled ledger receipts", async () => {
+    const ledger = createUsageRepository(db);
+    const receipts = [];
+    for (let i = 0; i < 7; i++) {
+      const fixture = await acceptedRun({ discoverSources: true }, discoveryPolicy);
+      await runs.claim(fixture.key);
+      const discovery = (await runs.loadWork(fixture.key))!.discoveries[0]!;
+      await runs.claimDiscovery(fixture.key, discovery.ordinal, "fixture query");
+      await runs.markDiscoveryCompleted(fixture.key, discovery.ordinal, i, []);
+      await runs.cancel(fixture.principal, fixture.workspaceId, fixture.accepted.id);
+      // Pin all attempts ahead of wall time: progress must come from monotonic
+      // per-row advancement, not clock resolution or time elapsed in the test.
+      await sql`update research_run_discoveries set settlement_checked_at = '2100-01-01T00:00:00Z'
+        where workspace_id = ${fixture.workspaceId} and run_id = ${fixture.accepted.id}`;
+      const identity = {
+        workspaceId: fixture.workspaceId,
+        provider: "firecrawl" as const,
+        operationId: discovery.operationId,
+      };
+      receipts.push(identity);
+    }
+    receipts.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
+    for (const identity of receipts.slice(1)) {
+      await ledger.claimService(identity);
+    }
+    const statements: string[] = [];
+    const measured = createResearchRunsRepository(
+      drizzle(sql, {
+        schema,
+        logger: { logQuery: (query) => statements.push(query) },
+      }),
+    );
+    assert.equal((await measured.pendingDiscoverySettlement(50)).length, 7);
+    assert.equal(statements.filter((query) => /^(select|update) /i.test(query)).length, 2);
+    const attempted = new Set<string>();
+    for (let page = 0; page < 4; page++) {
+      statements.length = 0;
+      const pending = await measured.pendingDiscoverySettlement(2);
+      assert.equal(statements.filter((query) => /^(select|update) /i.test(query)).length, 2);
+      for (const item of pending) {
+        attempted.add(item.operationId);
+        const settlement = ledger.recordService({
+          workspaceId: item.workspaceId,
+          provider: "firecrawl",
+          operationId: item.operationId,
+          actualUnits: item.creditsUsed!,
+        });
+        if (item.operationId === receipts[0]!.operationId) {
+          await assert.rejects(settlement, /no matching claim/);
+        } else {
+          await settlement;
+        }
+      }
+    }
+    assert.equal(attempted.size, 7);
+    assert.deepEqual(
+      (await runs.pendingDiscoverySettlement(50)).map((row) => row.operationId),
+      [receipts[0]!.operationId],
+    );
+    for (const identity of receipts.slice(1)) {
+      const rows = await sql`select actual_units, settled_at from service_usage
+        where workspace_id = ${identity.workspaceId} and operation_id = ${identity.operationId}`;
+      assert.equal(rows.length, 1);
+      assert.ok(rows[0]!.settled_at);
+    }
+  });
+
+  void it("uses current service receipt precedence over historical budget settlement and retains unknown totals", async () => {
+    for (const [current, historicalSettled, expectedPending] of [
+      ["absent", true, false],
+      ["settled", false, false],
+      ["pending", true, true],
+      ["conflicting", true, true],
+      ["absent", false, true],
+    ] as const) {
+      const fixture = await acceptedRun({ discoverSources: true }, discoveryPolicy);
+      await runs.claim(fixture.key);
+      const discovery = (await runs.loadWork(fixture.key))!.discoveries[0]!;
+      await runs.claimDiscovery(fixture.key, discovery.ordinal, "fixture query");
+      await runs.markDiscoveryCompleted(fixture.key, discovery.ordinal, 3, []);
+      const identity = {
+        workspaceId: fixture.workspaceId,
+        provider: "firecrawl" as const,
+        operationId: discovery.operationId,
+      };
+      const budgetId = randomUUID();
+      await db.insert(serviceBudgets).values({
+        workspaceId: fixture.workspaceId,
+        provider: "firecrawl",
+        id: budgetId,
+        limitUnits: 10,
+        approvedAt: new Date(),
+      });
+      await db.insert(serviceBudgetOperations).values({
+        ...identity,
+        budgetId,
+        maximumUnits: 10,
+        actualUnits: historicalSettled ? 3 : null,
+        settledAt: historicalSettled ? new Date() : null,
+      });
+      if (current !== "absent") {
+        await db.insert(serviceUsage).values({
+          ...identity,
+          maximumUnits: 10,
+          actualUnits: current === "conflicting" ? 2 : current === "settled" ? 3 : null,
+          settledAt: current === "settled" || current === "conflicting" ? new Date() : null,
+        });
+      }
+      assert.equal(
+        (await runs.pendingDiscoverySettlement(50)).some(
+          (row) => row.operationId === identity.operationId,
+        ),
+        expectedPending,
+      );
+      const unknown = (await runs.loadWork(fixture.key))!.discoveries[1]!;
+      await runs.claimDiscovery(fixture.key, unknown.ordinal, "unknown total");
+      await runs.markDiscoveryCompleted(fixture.key, unknown.ordinal, null, []);
+      assert.equal(
+        (await runs.pendingDiscoverySettlement(50)).some(
+          (row) => row.operationId === unknown.operationId,
+        ),
+        false,
+      );
+    }
+  });
+
   void it("projects browser lists/status without report evidence in two scoped selects", async () => {
     const fixture = await acceptedRun();
     await runs.claim(fixture.key);

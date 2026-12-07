@@ -143,9 +143,15 @@ async function authorize(
   }
 }
 
-// Uses the same row lock as provider publication. No late publication can replace
-// an overlay, and lazy initialization can never race a command or another reader.
-async function lockRun(tx: Transaction, workspaceId: string, noteId: string, runId: string) {
+// Readers pin a materialized generation with SHARE; commands and cold
+// initialization use the provider publication's UPDATE fence.
+async function lockRun(
+  tx: Transaction,
+  workspaceId: string,
+  noteId: string,
+  runId: string,
+  mode: "share" | "update" = "update",
+) {
   const [run] = await tx
     .select()
     .from(processingRuns)
@@ -157,7 +163,7 @@ async function lockRun(tx: Transaction, workspaceId: string, noteId: string, run
         eq(processingRuns.status, "succeeded"),
       ),
     )
-    .for("update")
+    .for(mode)
     .limit(1);
   if (!run) throw new WorkspaceError("not_found", "Finalized transcript is unavailable.");
   const [recording] = await tx
@@ -177,7 +183,12 @@ async function lockRun(tx: Transaction, workspaceId: string, noteId: string, run
   if (!recording) throw new WorkspaceError("not_found", "Recording is unavailable.");
   return { run, recording };
 }
-async function materialize(tx: Transaction, run: typeof processingRuns.$inferSelect) {
+/** Transaction-owned projection initialization. The caller must authorize the
+ * current reader and hold the run's UPDATE and note/recording lifecycle fences. */
+export async function materializeTranscript(
+  tx: Transaction,
+  run: Pick<typeof processingRuns.$inferSelect, "workspaceId" | "id" | "correctionsMaterializedAt">,
+) {
   if (run.correctionsMaterializedAt) return;
   await tx.execute(sql`
     insert into transcript_segments (workspace_id, run_id, id, source_utterance_id, sequence, start_seconds, end_seconds, text)
@@ -439,71 +450,81 @@ export function createTranscriptCorrectionRepository(db: Database) {
     ) {
       const pageSize = z.number().int().min(1).max(100).parse(limit);
 
-      return db.transaction(async (tx) => {
-        await authorize(tx, principal, workspaceId, noteId);
-        const { run } = await lockRun(tx, workspaceId, noteId, runId);
-        const cursorScope = `transcript:${workspaceId}:${noteId}:${runId}`;
-        const after = decodeCursor(cursor, cursorScope);
-        await materialize(tx, run);
-        const rows = await segmentMetadata(
-          tx,
-          workspaceId,
-          runId,
-          and(
-            eq(segments.active, true),
-            after
-              ? sql`(${segments.sequence}, ${segments.orderKey}, ${segments.id}) > (${after.sequence}, ${after.orderKey}, ${after.id}::uuid)`
-              : undefined,
-          ),
-          pageSize + 1,
-        );
-        let bytes = 0;
-        const page: typeof rows = [];
-        for (const row of rows.slice(0, pageSize)) {
-          const size = row.textBytes + 4096;
-          if (page.length && bytes + size > MAX_PAGE_BYTES) break;
-          bytes += size;
-          page.push(row);
-        }
-        const last = page.at(-1);
-        const snapshots = page.length
-          ? await readSegments(
-              tx,
-              workspaceId,
-              runId,
-              run.recordingId,
-              inArray(
-                segments.id,
-                page.map((s) => s.id),
-              ),
-              100,
-            )
-          : [];
-        const items = snapshots.map(publicTurn);
-        const passages = groupTranscriptPassages(items).map((passage) => ({
-          id: passage.id,
-          turnIds: passage.turnIds,
-          startSeconds: passage.startSeconds,
-          endSeconds: passage.endSeconds,
-          text: passage.text,
-        }));
-        return {
-          items,
-          // Group only this page and keep the existing response byte budget.
-          ...(bytes + Buffer.byteLength(JSON.stringify(passages)) <= MAX_PAGE_BYTES
-            ? { passages }
-            : {}),
-          nextCursor:
-            last && rows.length > page.length
-              ? encodeCursor({
-                  scope: cursorScope,
-                  id: last.id,
-                  sequence: last.sequence,
-                  orderKey: last.orderKey,
-                })
-              : null,
-        };
-      });
+      const read = (mode: "share" | "update") =>
+        db.transaction(async (tx) => {
+          await authorize(tx, principal, workspaceId, noteId);
+          const { run } = await lockRun(tx, workspaceId, noteId, runId, mode);
+          const cursorScope = `transcript:${workspaceId}:${noteId}:${runId}`;
+          const after = decodeCursor(cursor, cursorScope);
+          if (!run.correctionsMaterializedAt) {
+            if (mode === "share") {
+              return null;
+            }
+
+            await materializeTranscript(tx, run);
+          }
+          const rows = await segmentMetadata(
+            tx,
+            workspaceId,
+            runId,
+            and(
+              eq(segments.active, true),
+              after
+                ? sql`(${segments.sequence}, ${segments.orderKey}, ${segments.id}) > (${after.sequence}, ${after.orderKey}, ${after.id}::uuid)`
+                : undefined,
+            ),
+            pageSize + 1,
+          );
+          let bytes = 0;
+          const page: typeof rows = [];
+          for (const row of rows.slice(0, pageSize)) {
+            const size = row.textBytes + 4096;
+            if (page.length && bytes + size > MAX_PAGE_BYTES) break;
+            bytes += size;
+            page.push(row);
+          }
+          const last = page.at(-1);
+          const snapshots = page.length
+            ? await readSegments(
+                tx,
+                workspaceId,
+                runId,
+                run.recordingId,
+                inArray(
+                  segments.id,
+                  page.map((s) => s.id),
+                ),
+                100,
+              )
+            : [];
+          const items = snapshots.map(publicTurn);
+          const passages = groupTranscriptPassages(items).map((passage) => ({
+            id: passage.id,
+            turnIds: passage.turnIds,
+            startSeconds: passage.startSeconds,
+            endSeconds: passage.endSeconds,
+            text: passage.text,
+          }));
+          return {
+            items,
+            // Group only this page and keep the existing response byte budget.
+            ...(bytes + Buffer.byteLength(JSON.stringify(passages)) <= MAX_PAGE_BYTES
+              ? { passages }
+              : {}),
+            nextCursor:
+              last && rows.length > page.length
+                ? encodeCursor({
+                    scope: cursorScope,
+                    id: last.id,
+                    sequence: last.sequence,
+                    orderKey: last.orderKey,
+                  })
+                : null,
+          };
+        });
+      // Release every read fence before starting the exclusive fallback. Its
+      // fresh authorization/run read rechecks deletion and another initializer.
+      return (await read("share")) ?? (await read("update"))!;
     },
 
     async targets(
@@ -517,7 +538,7 @@ export function createTranscriptCorrectionRepository(db: Database) {
       return db.transaction(async (tx) => {
         await authorize(tx, principal, workspaceId, noteId);
         const { run } = await lockRun(tx, workspaceId, noteId, runId);
-        await materialize(tx, run);
+        await materializeTranscript(tx, run);
         const filter = and(
           scope(workspaceId, runId),
           eq(segments.active, true),
@@ -610,7 +631,7 @@ export function createTranscriptCorrectionRepository(db: Database) {
             );
           return correctionResult(tx, workspaceId, runId, recording.id, existing);
         }
-        await materialize(tx, run);
+        await materializeTranscript(tx, run);
         let before: Snapshot[];
         let after: Snapshot[];
         let undoOf: string | null = null;

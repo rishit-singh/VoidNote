@@ -9,7 +9,7 @@ import { createResearchEvidenceRepository } from "../../src/db/research/evidence
 import { db, person, repository, setupDatabase, teardownDatabase, workspace } from "./fixture";
 
 const evidence = createResearchEvidenceRepository(db);
-const research = createResearchRepository(db);
+const research = createResearchRepository(db, { acceptNewCommands: true });
 const policy = researchPolicySchema.parse({
   version: "research-v1",
   promptVersion: "research-extract-v2",

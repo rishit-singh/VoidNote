@@ -1,0 +1,1 @@
+ALTER TABLE "research_run_discoveries" ADD COLUMN "settlement_checked_at" timestamp (3) with time zone;

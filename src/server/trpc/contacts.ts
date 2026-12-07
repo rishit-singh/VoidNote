@@ -25,6 +25,7 @@ export const contactsRouter = router({
       return contactDetailsSchema.parse(contact);
     }),
   save: procedure
+    .meta({ publishesEvents: true })
     .input(saveContactDetailsSchema)
     .output(contactDetailsSchema)
     .mutation(({ ctx, input }) =>

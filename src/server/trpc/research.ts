@@ -2,6 +2,7 @@ import "server-only";
 
 import { z } from "zod";
 
+import { legacyResearchAdmissionPolicy } from "@/config/research-legacy";
 import {
   requestResearchSchema,
   researchBatchSchema,
@@ -32,6 +33,13 @@ export const researchRouter = router({
     .input(z.object({ workspaceId: z.uuid() }).strict())
     .output(z.object({ enabled: z.boolean(), reason: z.string().nullable() }))
     .query(() => {
+      if (!legacyResearchAdmissionPolicy.acceptNewCommands) {
+        return {
+          enabled: false,
+          reason: "Legacy contact research is retired. Start new work through Research.",
+        };
+      }
+
       const enabled = researchPolicy() !== null;
 
       return {

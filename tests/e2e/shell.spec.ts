@@ -5,6 +5,7 @@ for (const viewport of [
   { width: 390, height: 844 },
   { width: 320, height: 640 },
   { width: 820, height: 900 },
+  { width: 1024, height: 768 },
 ]) {
   test(`workspace navigation and new note at ${viewport.width}px`, async ({ page, workspace }) => {
     workspace.seedNote({
@@ -21,6 +22,20 @@ for (const viewport of [
     expect(response?.status()).toBe(200);
     await expect(page).toHaveTitle("VoidNote");
     await expect(page.getByRole("list", { name: "Notes", exact: true })).toBeVisible();
+    for (const control of [
+      page.getByRole("button", { name: /^Activity/ }),
+      page.getByRole("button", { name: "New note", exact: true }),
+    ]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+      expect(
+        await control.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          return element.contains(
+            document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2),
+          );
+        }),
+      ).toBe(true);
+    }
     if (viewport.width <= 760) {
       const activity = page.getByRole("button", { name: /^Activity/ });
       await expect(activity).toBeInViewport({ ratio: 1 });

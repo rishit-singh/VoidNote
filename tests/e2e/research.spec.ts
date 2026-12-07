@@ -496,8 +496,11 @@ test("explicit contact research uses saved links and questions, then shows saved
   await f.panel.getByText("Sources (1)", { exact: true }).click();
   await expect(f.panel.getByText(`“${excerpt}”`, { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await f.openDraft();
   await expect(f.editor).toBeInViewport({ ratio: 1 });
+  await expect(f.editor).toHaveCSS("animation-name", "none");
+  expect((await f.editor.boundingBox())!.width).toBe(390);
   await test.info().attach("new research mobile", {
     body: await page.screenshot({ animations: "disabled" }),
     contentType: "image/png",
@@ -687,6 +690,10 @@ test("latest saved findings remain the default while a newer attempt fails", asy
     f.panel.getByText("Source retrieval failed before inference. You can retry.", { exact: true }),
   ).toBeVisible();
   await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
+  const resultOrder = await f.panel
+    .locator('[aria-label="Research result"], [aria-label="Latest research attempt"]')
+    .evaluateAll((sections) => sections.map((section) => section.getAttribute("aria-label")));
+  expect(resultOrder).toEqual(["Research result", "Latest research attempt"]);
   await expect(
     f.panel.getByRole("button", { name: "Start a new attempt", exact: true }),
   ).toBeEnabled();
@@ -694,6 +701,51 @@ test("latest saved findings remain the default while a newer attempt fails", asy
   await expect(
     f.panel.getByText("Source retrieval failed before inference. You can retry.", { exact: true }),
   ).toBeVisible();
+});
+
+test("legacy saved findings lead newer failed V3 research without hiding the attempt", async ({
+  page,
+  workspace,
+}) => {
+  const f = await researchFixture(page, workspace);
+  f.seedLegacy();
+  f.finish();
+  await f.open();
+  await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
+
+  await f.openDraft();
+  await f.editor
+    .getByRole("textbox", { name: "Questions to check" })
+    .fill("What is Alex working on?");
+  await f.editor.getByRole("button", { name: "Use saved links" }).click();
+  await f.editor.getByRole("button", { name: "Start research", exact: true }).click();
+  await expect(f.panel.getByText("Queued", { exact: true })).toBeVisible();
+  f.setRunStatus(f.latestRun(), "failed");
+
+  await expect(f.panel.getByText(answer, { exact: true })).toBeVisible();
+  await expect(f.panel.getByRole("region", { name: "Latest research attempt" })).toContainText(
+    "Failed",
+  );
+  const renderedOrder = await f.panel
+    .locator('h3, [aria-label="Latest research attempt"]')
+    .evaluateAll((elements) =>
+      elements
+        .map((element) =>
+          element.matches('[aria-label="Latest research attempt"]')
+            ? "latest-attempt"
+            : element.textContent?.trim(),
+        )
+        .filter((entry) => entry === "Saved research" || entry === "latest-attempt"),
+    );
+  expect(renderedOrder).toEqual(["Saved research", "latest-attempt"]);
+  await f.panel.getByText("Sources (1)", { exact: true }).click();
+  await expect(f.panel.locator("blockquote")).toHaveText(excerpt);
+  await expect(f.panel.locator("blockquote")).toBeVisible();
+  const inputs = f.panel.getByText("Original questions and sources", { exact: true });
+  await expect(inputs).toHaveCount(2);
+  for (const disclosure of await inputs.all()) {
+    await expect(disclosure).toBeVisible();
+  }
 });
 
 test("eight requested facts use a run while historical batch findings remain visible", async ({

@@ -69,7 +69,13 @@ test("desktop totals stay independent of note pagination and search", async ({
   await expect(metric(overview, "Notes")).toHaveText("157");
   const notesBox = await page.getByRole("region", { name: "Notes", exact: true }).boundingBox();
   const recentBox = await page.getByRole("region", { name: "Recently recorded" }).boundingBox();
-  expect(recentBox!.x).toBeGreaterThan(notesBox!.x + notesBox!.width);
+  expect(recentBox!.y).toBeGreaterThan(notesBox!.y + notesBox!.height);
+  expect(notesBox!.width).toBe(800);
+  expect(recentBox!.x).toBe(notesBox!.x);
+  const search = page.getByRole("searchbox", { name: "Search notes" }).locator("..");
+  expect((await search.boundingBox())!.width).toBe(800);
+  await expect(search.getByRole("searchbox")).toHaveCSS("font-size", "13px");
+  await expect(search.getByRole("searchbox")).toHaveCSS("line-height", "16px");
   await expectNoOverflow(page);
   await page.screenshot({ path: test.info().outputPath("home-desktop.png"), fullPage: true });
 });

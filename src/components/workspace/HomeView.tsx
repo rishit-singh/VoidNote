@@ -45,7 +45,7 @@ export function HomeView() {
 
   return (
     <section
-      className="mx-auto flex min-h-0 w-full min-w-0 max-w-[1100px] flex-1 flex-col gap-8 overflow-hidden px-6 pb-6 pt-10 sm:px-10 [@media(max-height:600px)]:!gap-3 [@media(max-height:600px)]:!py-3 [@media(max-width:760px)]:gap-6 [@media(max-width:760px)]:px-6 [@media(max-width:760px)]:pt-[30px]"
+      className="mx-auto flex min-h-0 w-[calc(100%-48px)] min-w-0 max-w-note flex-1 flex-col gap-7 overflow-hidden pb-10 pt-16 mobile:gap-6 mobile:py-5 [@media(max-height:600px)]:gap-3 [@media(max-height:600px)]:py-3"
       aria-labelledby="home-title"
     >
       <div className="flex min-h-11 shrink-0 items-center justify-between gap-4">
@@ -72,21 +72,17 @@ export function HomeView() {
         role="region"
         aria-label="Home content"
         tabIndex={0}
-        className="mr-2 flex min-h-0 flex-1 flex-col gap-8 overflow-y-auto overscroll-contain pr-3 min-[1100px]:mr-0 min-[1100px]:overflow-hidden min-[1100px]:pr-0 [@media(max-height:600px)]:!mr-2 [@media(max-height:600px)]:!overflow-y-auto [@media(max-height:600px)]:!pr-3"
+        className="flex min-h-0 flex-1 flex-col gap-8 overflow-y-auto overscroll-contain"
       >
-        <HomeMetrics overview={overview} />
-        <div className="grid min-h-0 min-w-0 shrink-0 grid-cols-1 gap-8 min-[1100px]:flex-1 min-[1100px]:grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)] min-[1100px]:grid-rows-[minmax(0,1fr)] min-[1100px]:gap-10 [@media(min-width:1100px)_and_(max-height:600px)]:min-h-[280px]">
+        <div className="flex min-w-0 shrink-0 flex-col gap-8">
           <section
             aria-labelledby="notes-title"
-            className="flex max-h-[60dvh] min-h-0 min-w-0 flex-col gap-4 min-[1100px]:max-h-none"
+            className="flex min-w-0 flex-col gap-7 mobile:gap-6"
           >
-            <h2
-              id="notes-title"
-              className="sticky top-0 z-[1] m-0 flex min-h-9 shrink-0 items-center bg-vn-page text-[16px] font-medium leading-6 text-vn-text"
-            >
+            <h2 id="notes-title" className="sr-only">
               Notes
             </h2>
-            <div className="flex h-[46px] flex-none items-center gap-3 rounded-[4px] border border-vn-stroke px-3.5">
+            <div className="sticky top-0 z-[1] flex h-[46px] flex-none items-center gap-3 rounded-[4px] border border-vn-stroke bg-vn-page px-3.5">
               <MagnifyingGlassIcon
                 className="size-4 flex-none fill-none stroke-vn-muted stroke-[1.2]"
                 aria-hidden="true"
@@ -104,12 +100,7 @@ export function HomeView() {
                 onChange={(event) => setSearch(event.target.value)}
               />
             </div>
-            <div
-              role="region"
-              aria-label="Notes list"
-              tabIndex={0}
-              className="mr-2 min-h-0 flex-1 overflow-y-auto overscroll-contain pr-3"
-            >
+            <div role="region" aria-label="Notes list" className="min-w-0">
               {notesLoading && visibleNotes.length === 0 && (
                 <div className="flex flex-col" role="status" aria-label="Loading notes">
                   <Skeleton variant="row" className="h-[92px]" />
@@ -158,7 +149,7 @@ export function HomeView() {
                     <li key={note.id}>
                       <Link
                         href={`/notes/${encodeURIComponent(note.id)}`}
-                        className="group/note flex min-h-[92px] items-center gap-3 border-b border-vn-stroke py-[18px] [@media(max-width:760px)]:min-h-[86px]"
+                        className="group/note flex min-h-[93px] items-center gap-3 border-b border-vn-stroke py-[18px]"
                       >
                         <span className="flex min-w-0 flex-1 flex-col gap-[7px]">
                           <span className="truncate text-[14px] leading-5 text-vn-text group-hover/note:underline group-hover/note:underline-offset-4">
@@ -191,6 +182,7 @@ export function HomeView() {
               )}
             </div>
           </section>
+          <HomeMetrics overview={overview} />
           <RecentRecordings overview={overview} />
         </div>
       </div>

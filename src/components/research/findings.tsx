@@ -24,7 +24,9 @@ export function ResearchFindings({ findings }: { findings: ResearchFinding[] }) 
     <div className="flex flex-col gap-[22px]">
       {findings.map((finding) => (
         <article key={finding.key} className="flex min-w-0 flex-col gap-2">
-          <h3 className="text-sm font-medium leading-5 text-vn-muted">{finding.question}</h3>
+          <h3 className="text-[12px] font-medium leading-[19px] text-vn-muted">
+            {finding.question}
+          </h3>
           {finding.answer && (
             <p className="whitespace-pre-wrap break-words text-[21px] font-medium leading-[30px] tracking-[-0.02em] [@media(max-width:760px)]:text-[17px] [@media(max-width:760px)]:leading-[26px]">
               {finding.answer}
@@ -40,7 +42,7 @@ export function ResearchFindings({ findings }: { findings: ResearchFinding[] }) 
           </div>
           {finding.citations.length > 0 && (
             <details className="text-sm">
-              <summary className="cursor-pointer text-muted-foreground">
+              <summary className="cursor-pointer text-[12px] leading-4 text-muted-foreground">
                 Sources ({finding.citations.length})
               </summary>
               <ol className="mt-2 flex list-decimal flex-col gap-2 pl-4">
@@ -53,12 +55,12 @@ export function ResearchFindings({ findings }: { findings: ResearchFinding[] }) 
                           href={href}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="break-all underline underline-offset-4"
+                          className="break-all text-[12px] leading-4 underline underline-offset-4"
                         >
                           {citation.url}
                         </a>
                       ) : (
-                        <span className="break-all">{citation.url}</span>
+                        <span className="break-all text-[12px] leading-4">{citation.url}</span>
                       )}
                       <blockquote className="my-2 whitespace-pre-wrap break-words border-l-2 border-vn-stroke-strong pl-4">
                         {citation.excerpt}

@@ -33,7 +33,7 @@ const TabsTrigger = React.forwardRef<
     className={cn(
       "inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1 text-sm font-medium ring-offset-background transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow",
       variant === "line" &&
-        "relative h-[46px] cursor-pointer rounded-none border-0 bg-transparent p-0 text-vn-muted shadow-none [font:inherit] data-[state=active]:bg-transparent data-[state=active]:text-vn-text data-[state=active]:shadow-none data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:-bottom-px data-[state=active]:after:h-px data-[state=active]:after:bg-vn-active data-[state=active]:after:content-['']",
+        "relative h-[46px] cursor-pointer rounded-none border-0 bg-transparent p-0 text-control text-vn-muted shadow-none data-[state=active]:bg-transparent data-[state=active]:text-vn-text data-[state=active]:shadow-none data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:-bottom-px data-[state=active]:after:h-px data-[state=active]:after:bg-vn-active data-[state=active]:after:content-['']",
       className,
     )}
     {...props}

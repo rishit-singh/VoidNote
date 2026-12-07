@@ -149,7 +149,7 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
         await state.resultGates.get(summary.jobId);
         return ok({ summary, freshness: state.freshness });
       }
-      case "/api/summaries.evidence": {
+      case "/api/summaries.citationIndex": {
         const summary = state.saved.find((item) => item.jobId === input.jobId)!;
         const citation = summary.analysis.quickSummary[0]!.citations[0]!;
         const evidenceId = citation.evidenceId;
@@ -157,22 +157,7 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
         return ok({
           snapshotId: input.jobId,
           source,
-          passages: [
-            {
-              evidenceId,
-              segmentId: evidenceId,
-              segmentRevision: 0,
-              attributionRevision: 0,
-              sourceUtteranceId: evidenceId,
-              sequence: 0,
-              orderKey: "",
-              providerTrackId: "SPEAKER_00",
-              assignment: { kind: "unassigned" },
-              text: citation.quote,
-              startSeconds,
-              endSeconds: startSeconds + 4,
-            },
-          ],
+          citations: [{ evidenceId, startSeconds }],
         });
       }
       default:

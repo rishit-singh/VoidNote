@@ -40,6 +40,10 @@ description: Compare a running application with its Paper design component by co
 - Reuse existing layout tokens, query owners and UI primitives. Translate the
   measured values to project conventions; don't paste a static artboard or
   introduce a second implementation of an existing interaction.
+- When adding named typography or breakpoint utilities, check the installed
+  CSS compiler and class merger together. Verify computed styles and existing
+  breakpoint behavior: a valid-looking class can be discarded as a conflicting
+  color, or a screen configuration can disable other responsive variants.
 - Preserve draft, acknowledgement, playback and scroll ownership across tabs,
   disclosures and overlays. Keep focus restoration and a reduced-motion path.
   Animate meaningful transitions once; keep updates such as playback ticks or

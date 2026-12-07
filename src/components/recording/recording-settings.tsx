@@ -88,53 +88,64 @@ export function RecordingSettings() {
                 ? "Recording preferences saved on this device."
                 : "Using browser defaults; changes are saved on this device."}
       </p>
-      <Field className="gap-2" data-disabled={busy}>
-        <FieldLabel htmlFor="recording-microphone">Microphone</FieldLabel>
-        <Select
-          value={settings.deviceId}
-          onValueChange={(deviceId) => {
-            update({ deviceId });
-          }}
-          disabled={busy}
-        >
-          <SelectTrigger id="recording-microphone">
-            <SelectValue placeholder="Default microphone" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectGroup>
-              <SelectItem value="default">Default microphone</SelectItem>
-              {settings.deviceId !== "default" &&
-                !devices.some((device) => device.deviceId === settings.deviceId) && (
-                  <SelectItem value={settings.deviceId} disabled>
-                    Saved microphone unavailable
+      <Field
+        className="min-h-[68px] gap-3 border-b border-vn-stroke py-3 sm:flex-row sm:items-center sm:justify-between"
+        data-disabled={busy}
+      >
+        <FieldContent>
+          <FieldLabel htmlFor="recording-microphone">Microphone</FieldLabel>
+          <FieldDescription className="max-w-[64ch]">
+            {deviceError ||
+              "Microphone names become available after permission is granted. Selection applies to the next recording."}
+          </FieldDescription>
+        </FieldContent>
+        <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+          <Select
+            value={settings.deviceId}
+            onValueChange={(deviceId) => {
+              update({ deviceId });
+            }}
+            disabled={busy}
+          >
+            <SelectTrigger id="recording-microphone" className="sm:w-[220px]">
+              <SelectValue placeholder="Default microphone" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="default">Default microphone</SelectItem>
+                {settings.deviceId !== "default" &&
+                  !devices.some((device) => device.deviceId === settings.deviceId) && (
+                    <SelectItem value={settings.deviceId} disabled>
+                      Saved microphone unavailable
+                    </SelectItem>
+                  )}
+                {devices.map((device, index) => (
+                  <SelectItem key={device.deviceId} value={device.deviceId}>
+                    {device.label || `Microphone ${index + 1}`}
                   </SelectItem>
-                )}
-              {devices.map((device, index) => (
-                <SelectItem key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Microphone ${index + 1}`}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-        <FieldDescription className="max-w-[64ch]">
-          {deviceError ||
-            "Microphone names become available after permission is granted. Selection applies to the next recording."}
-        </FieldDescription>
-        {settings.deviceId !== "default" &&
-          !devices.some((device) => device.deviceId === settings.deviceId) && (
-            <Button
-              variant="outline"
-              className="self-start"
-              onClick={() => {
-                update({ deviceId: "default" });
-              }}
-            >
-              Use default microphone
-            </Button>
-          )}
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+          {settings.deviceId !== "default" &&
+            !devices.some((device) => device.deviceId === settings.deviceId) && (
+              <Button
+                variant="outline"
+                className="self-start"
+                onClick={() => {
+                  update({ deviceId: "default" });
+                }}
+              >
+                Use default microphone
+              </Button>
+            )}
+        </div>
       </Field>
-      <Field className="gap-4 py-1" orientation="horizontal" data-disabled={!speechSupported}>
+      <Field
+        className="min-h-[68px] gap-3 border-b border-vn-stroke py-3"
+        orientation="horizontal"
+        data-disabled={!speechSupported}
+      >
         <FieldContent>
           <FieldLabel htmlFor="recording-live-text">Browser live text</FieldLabel>
           <FieldDescription>
@@ -152,7 +163,7 @@ export function RecordingSettings() {
           }}
         />
       </Field>
-      <Field className="gap-4 py-1" orientation="horizontal">
+      <Field className="min-h-[68px] gap-3 border-b border-vn-stroke py-3" orientation="horizontal">
         <FieldContent>
           <FieldLabel htmlFor="recording-waveform">Microphone waveform</FieldLabel>
           <FieldDescription>

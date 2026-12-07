@@ -6,6 +6,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useCaptureStore } from "@/stores/use-capture-store";
 import { useRecordingProcessing } from "@/hooks/use-recording-processing";
 import { useRecordingStore } from "@/stores/use-recording-store";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 
 export function NoteAudio({ noteId }: { noteId: string }) {
   const file = useRef<HTMLInputElement>(null);
@@ -16,7 +17,11 @@ export function NoteAudio({ noteId }: { noteId: string }) {
   const interrupted = p.local && p.local.status !== "finalized" && p.local.chunkCount > 0;
 
   return (
-    <section aria-label="Note audio" className="flex flex-col gap-4">
+    <section
+      aria-label="Note audio"
+      data-audio-ready={!p.recording && !p.local ? "" : undefined}
+      className="flex flex-1 flex-col gap-4"
+    >
       {!p.recording && !p.local && (
         <>
           <input
@@ -32,15 +37,20 @@ export function NoteAudio({ noteId }: { noteId: string }) {
               if (audio) void useCaptureStore.getState().upload(noteId, audio);
             }}
           />
-          <Button
-            variant="outline"
-            className="self-start"
-            disabled={busy || !p.loaded}
-            onClick={() => file.current?.click()}
-          >
-            <Upload data-icon="inline-start" />
-            Upload audio
-          </Button>
+          <Empty className="min-h-56 flex-1 border-0">
+            <EmptyHeader>
+              <EmptyTitle>Ready when you are</EmptyTitle>
+              <EmptyDescription>Record a conversation or add an audio file.</EmptyDescription>
+            </EmptyHeader>
+            <Button
+              variant="outline"
+              disabled={busy || !p.loaded}
+              onClick={() => file.current?.click()}
+            >
+              <Upload data-icon="inline-start" />
+              Upload audio
+            </Button>
+          </Empty>
         </>
       )}
       {interrupted && !busy && (

@@ -81,20 +81,15 @@ export function RecentRecordings({ overview }: { overview: OverviewQuery }) {
   return (
     <section
       aria-labelledby="recent-recordings-title"
-      className="flex max-h-[60dvh] min-h-0 min-w-0 flex-col gap-4 min-[1100px]:max-h-none"
+      className="flex min-w-0 shrink-0 flex-col gap-4"
     >
       <h2
         id="recent-recordings-title"
-        className="sticky top-0 z-[1] m-0 flex min-h-9 shrink-0 items-center bg-vn-page text-[14px] font-medium leading-5 text-vn-text"
+        className="m-0 flex min-h-9 shrink-0 items-center text-[14px] font-medium leading-5 text-vn-text"
       >
         Recently recorded
       </h2>
-      <div
-        role="region"
-        aria-label="Recent recordings list"
-        tabIndex={0}
-        className="mr-2 min-h-0 flex-1 overflow-y-auto overscroll-contain pr-3"
-      >
+      <div role="region" aria-label="Recent recordings list" className="min-w-0">
         {!recordings && !overview.isError && (
           <div role="status" aria-label="Loading recent recordings">
             <Skeleton variant="row" className="h-[92px]" />

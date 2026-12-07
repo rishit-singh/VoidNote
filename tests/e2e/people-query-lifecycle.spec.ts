@@ -36,9 +36,7 @@ test("profile acknowledgement preserves full content and newer typing while refr
     await page.getByLabel("Display name", { exact: true }).fill("Acknowledged name");
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
     await expect.poll(() => saving).toBe(true);
-    await expect(
-      page.getByRole("status").filter({ hasText: /^Request in progress$/ }),
-    ).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: /^Saving…$/ })).toBeVisible();
     await page.getByLabel("Display name", { exact: true }).fill("Newer draft");
     releaseSave();
     await expect.poll(() => refreshing).toBe(true);

@@ -195,6 +195,10 @@ test("desktop Ask bounds long prose, URLs and tools, expands reversibly without 
   const viewport = await expectBounded(panel, page);
   const composer = panel.getByRole("textbox", { name: "Message Assistant" });
   await composer.fill("Keep my draft while resizing.");
+  await page.screenshot({
+    path: test.info().outputPath("ask-desktop.png"),
+    animations: "disabled",
+  });
   const originalWidth = (await panel.boundingBox())!.width;
   await panel.getByRole("button", { name: "Expand Ask", exact: true }).click();
   await expectHitTarget(page.getByRole("button", { name: "Note actions", exact: true }));
@@ -234,30 +238,69 @@ test("desktop Ask bounds long prose, URLs and tools, expands reversibly without 
   });
 });
 
-test("mobile Ask keeps composer visible with long history and restores trigger focus", async ({
+test("mobile Ask is a nonmodal companion, keeps composer and player usable, and restores trigger focus", async ({
   page,
   workspace,
 }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+      value: () => {
+        const audio = new AudioContext();
+        return Promise.resolve(audio.createMediaStreamDestination().stream);
+      },
+    });
+  });
   await page.setViewportSize({ width: 390, height: 844 });
   const { panel } = await layoutFixture(page, workspace);
   const viewport = await expectBounded(panel, page);
   const composer = panel.getByRole("textbox", { name: "Message Assistant" });
+  await expect(composer).toBeFocused();
   await composer.fill("Mobile draft");
+  await page.screenshot({ path: test.info().outputPath("ask-mobile.png"), animations: "disabled" });
+  const composerNode = await composer.elementHandle();
   await viewport.evaluate((node) => {
     node.scrollTop = node.scrollHeight;
   });
   await panel.locator("summary").filter({ hasText: "Tool activity (13)" }).click();
   await expect(composer).toBeInViewport({ ratio: 1 });
+  await composer.evaluate((node: HTMLTextAreaElement) => {
+    node.focus();
+    node.setSelectionRange(3, 8);
+  });
+  // Following the latest message preserves its bottom anchor as the viewport
+  // shrinks; the pixel scrollTop must change with the available message height.
+  const bottomGap = () =>
+    viewport.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop);
+  const mobileBottomGap = await bottomGap();
   // A reduced layout viewport approximates keyboard pressure, not a real
   // mobile keyboard or visualViewport acceptance test.
   await page.setViewportSize({ width: 390, height: 480 });
+  await expect.poll(bottomGap).toBeCloseTo(mobileBottomGap, 0);
+  expect(
+    await composerNode.evaluate((node) => node.isConnected && node === document.activeElement),
+  ).toBe(true);
+  await expect(composer).toHaveJSProperty("selectionStart", 3);
+  await expect(composer).toHaveJSProperty("selectionEnd", 8);
   await expect(composer).toBeInViewport({ ratio: 1 });
   await expectHitTarget(composer);
   await expectHitTarget(panel.getByRole("button", { name: "Send", exact: true }));
-  await page
-    .getByRole("dialog", { name: "Ask", exact: true })
-    .getByRole("button", { name: "Close", exact: true })
-    .click();
+  await expect(
+    page.getByRole("complementary", { name: "Ask about this note", exact: true }),
+  ).toBeVisible();
+  const dock = page.getByRole("region", { name: "Audio recorder", exact: true });
+  await expect(dock).toBeVisible();
+  await expectHitTarget(dock.getByRole("button", { name: "Record", exact: true }));
+  await page.screenshot({
+    path: test.info().outputPath("ask-mobile-short.png"),
+    animations: "disabled",
+  });
+  await dock.getByRole("button", { name: "Record", exact: true }).click();
+  await expect(dock.getByRole("button", { name: "Stop recording", exact: true })).toBeVisible();
+  await composer.focus();
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByRole("complementary", { name: "Ask about this note", exact: true }),
+  ).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Ask", exact: true })).toBeFocused();
   await page.getByRole("button", { name: "Ask", exact: true }).click();
   await expect(composer).toHaveValue("Mobile draft");
@@ -265,13 +308,20 @@ test("mobile Ask keeps composer visible with long history and restores trigger f
   expect(workspace.mutations).toHaveLength(0);
 });
 
-test("Ask retains its reading anchor and follow preference across expansion and responsive hosts", async ({
+test("Ask retains its reading anchor and follow preference across responsive widths", async ({
   page,
   workspace,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const { panel } = await layoutFixture(page, workspace);
   const viewport = panel.locator("[data-radix-scroll-area-viewport]");
+  const composer = panel.getByRole("textbox", { name: "Message Assistant" });
+  await composer.fill("Keep the same composer node across widths.");
+  await composer.evaluate((node: HTMLTextAreaElement) => {
+    node.setSelectionRange(8, 12);
+    node.focus();
+  });
+  const composerNode = await composer.elementHandle();
   const paragraph = panel.locator("p").filter({ hasText: /^Detail 10\./ });
   await paragraph.evaluate((node) => {
     const scroller = node.closest<HTMLElement>("[data-radix-scroll-area-viewport]")!;
@@ -290,8 +340,25 @@ test("Ask retains its reading anchor and follow preference across expansion and 
   await expect.poll(offset).toBeCloseTo(-20, 0);
   await panel.getByRole("button", { name: "Restore Ask width", exact: true }).click();
   await expect.poll(offset).toBeCloseTo(-20, 0);
-  for (const width of [390, 1440, 1100, 1440]) {
+  for (const width of [390, 1100, 1199, 1200, 1440, 1100, 1440]) {
     await page.setViewportSize({ width, height: 900 });
+    expect(await composerNode.evaluate((node) => node.isConnected)).toBe(true);
+    await expect(composer).toHaveJSProperty("selectionStart", 8);
+    await expect(composer).toHaveJSProperty("selectionEnd", 12);
+    const header = await page.locator("[data-note-header]").boundingBox();
+    const dock = await page
+      .getByRole("region", { name: "Audio recorder", exact: true })
+      .boundingBox();
+    expect(header!.width).toBeCloseTo(dock!.width, 0);
+    if (width === 1200) {
+      const [lane, ask, note] = await Promise.all([
+        page.getByRole("region", { name: "Note content", exact: true }).boundingBox(),
+        page.getByRole("complementary", { name: "Ask about this note", exact: true }).boundingBox(),
+        page.locator("[data-note-wide]").boundingBox(),
+      ]);
+      expect(lane!.x + lane!.width).toBeLessThanOrEqual(ask!.x + 1);
+      expect(ask!.x + ask!.width).toBeLessThanOrEqual(note!.x + note!.width + 1);
+    }
     await expect.poll(offset).toBeCloseTo(-20, 0);
     expect(
       await viewport.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop),

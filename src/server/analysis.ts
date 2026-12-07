@@ -47,3 +47,20 @@ export async function summaryEvidence(
 
   return { snapshotId: context.snapshotId, source: context.source, passages: context.passages };
 }
+
+export async function summaryCitationIndex(
+  workspaceId: string,
+  jobId: string,
+  snapshot: { reference: ContextReference; maxContextBytes: number },
+) {
+  const evidence = await summaryEvidence(workspaceId, jobId, snapshot);
+
+  return {
+    snapshotId: evidence.snapshotId,
+    source: evidence.source,
+    citations: evidence.passages.map(({ evidenceId, startSeconds }) => ({
+      evidenceId,
+      startSeconds,
+    })),
+  };
+}

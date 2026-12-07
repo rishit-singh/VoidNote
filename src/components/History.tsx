@@ -9,6 +9,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Skeleton } from "@/components/ui/skeleton";
 import { workspaceApi } from "@/lib/workspace-api";
 import { useNoteStore } from "@/stores/use-note-store";
+import { projectSaveStatus } from "@/stores/save-status";
 import { runEntityAction } from "@/lib/action-toasts";
 
 type Entity = "note" | "person";
@@ -25,6 +26,7 @@ export function SaveControls({
 }) {
   const edit = useNoteStore((state) => state.edits[`${entityType}:${entityId}`]);
   if (!edit) return null;
+  const saveStatus = projectSaveStatus({ ...edit, hasPending: edit.pending !== null });
 
   return (
     <div className="flex flex-col gap-3">
@@ -53,13 +55,7 @@ export function SaveControls({
           </Button>
         )}
         <span role="status" className="text-sm text-muted-foreground">
-          {edit.saving
-            ? "Request in progress"
-            : edit.pending
-              ? "Change outcome unknown"
-              : edit.dirty
-                ? "Unsaved changes"
-                : "Saved"}
+          {saveStatus.label}
         </span>
       </div>
       {edit.error && (

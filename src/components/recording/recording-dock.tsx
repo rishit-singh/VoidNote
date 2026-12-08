@@ -188,9 +188,9 @@ export function RecordingDock({ noteId }: { noteId?: string | undefined }) {
   return (
     <section
       aria-label="Audio recorder"
-      className="mx-auto flex max-h-[45dvh] w-[calc(100%_-_48px)] max-w-[var(--note-column-width)] shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain bg-vn-page pb-[max(18px,env(safe-area-inset-bottom))] pt-3 [@media(max-width:760px)]:pb-3 [@media(max-width:760px)]:pt-2"
+      className="mx-auto flex max-h-[45dvh] w-[calc(100%_-_48px)] max-w-[var(--note-column-width)] shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain bg-vn-page pb-[max(18px,env(safe-area-inset-bottom))] pt-3 mobile:w-full mobile:pb-0 mobile:pt-0"
     >
-      <div className="flex min-h-[68px] w-full shrink-0 flex-wrap items-center gap-3 rounded-md border border-border bg-card px-4 py-3 sm:gap-5 [@media(max-height:480px)]:min-h-[52px] [@media(max-height:480px)]:py-1.5">
+      <div className="flex min-h-[68px] w-full shrink-0 flex-wrap items-center gap-3 rounded-md border border-border bg-card px-4 py-3 sm:gap-5 mobile:min-h-[76px] mobile:rounded-none mobile:border-x-0 mobile:border-b-0 mobile:px-6 [@media(max-height:480px)]:min-h-[52px] [@media(max-height:480px)]:py-1.5">
         <div className="flex shrink-0 items-center gap-2">
           {capture.status === "recording" || capture.status === "paused" ? (
             <>

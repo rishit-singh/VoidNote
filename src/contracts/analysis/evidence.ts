@@ -51,6 +51,24 @@ export const summaryEvidenceSchema = z
   })
   .strict();
 
+export const summaryCitationIndexSchema = z
+  .object({
+    snapshotId: idSchema,
+    source: transcriptVersionSchema,
+    citations: z
+      .array(
+        z
+          .object({
+            evidenceId: idSchema,
+            startSeconds: z.number().nonnegative().max(7200),
+          })
+          .strict(),
+      )
+      .max(1000),
+  })
+  .strict();
+
 export type TranscriptVersion = z.infer<typeof transcriptVersionSchema>;
 export type EvidencePassage = z.infer<typeof evidencePassageSchema>;
 export type Citation = z.infer<typeof citationSchema>;
+export type SummaryCitationIndex = z.infer<typeof summaryCitationIndexSchema>;

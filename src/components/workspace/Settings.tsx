@@ -35,10 +35,10 @@ export function Settings() {
         role="region"
         aria-label="Settings content"
         tabIndex={0}
-        className="mr-2 flex min-h-0 max-w-[800px] flex-1 flex-col gap-[26px] overflow-y-auto overscroll-contain pr-3 [&>*]:shrink-0"
+        className="mr-2 flex min-h-0 max-w-[800px] flex-1 flex-col gap-4 overflow-y-auto overscroll-contain pr-3 [&>*]:shrink-0"
       >
         <section
-          className="flex shrink-0 flex-col gap-4 border-b border-vn-stroke pb-6"
+          className="flex shrink-0 flex-col gap-3 border-b border-vn-stroke pb-4"
           aria-labelledby="recording-settings-title"
         >
           <div className="sticky top-0 z-[1] flex items-start gap-3 bg-vn-page py-2">
@@ -52,7 +52,7 @@ export function Settings() {
           <RecordingSettings />
         </section>
         <section
-          className="flex shrink-0 flex-col gap-4 border-b border-vn-stroke pb-6"
+          className="flex shrink-0 flex-col gap-3 border-b border-vn-stroke pb-4"
           aria-labelledby="privacy-title"
         >
           <h2
@@ -86,7 +86,7 @@ export function Settings() {
           />
         )}
         <section
-          className="flex shrink-0 flex-col gap-4 border-b border-vn-stroke pb-6"
+          className="flex shrink-0 flex-col gap-3 border-b border-vn-stroke pb-4"
           aria-labelledby="account-title"
         >
           <h2

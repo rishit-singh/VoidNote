@@ -133,7 +133,27 @@ function ScopedResearchPanel({
   const latestRunWithFindings = runs.find(
     (run) => run.status === "completed" && (run.report?.findings ?? run.findings).length > 0,
   );
-  const lastCheckedAt = latestRunWithFindings?.updatedAt ?? latestUsefulBatch?.createdAt;
+  const batchFindingsLead =
+    !selectedId &&
+    latestUsefulBatch &&
+    (!latestRunWithFindings ||
+      Date.parse(latestUsefulBatch.createdAt) > Date.parse(latestRunWithFindings.updatedAt));
+  const orderedRuns = [...runs].sort((left, right) => {
+    const rank = (runId: string) => {
+      if (batchFindingsLead) return runId === latestRun?.id ? 0 : 1;
+      if (runId === latestRunWithFindings?.id) return 0;
+      return runId === latestRun?.id ? 1 : 2;
+    };
+    const leftRank = rank(left.id);
+    const rightRank = rank(right.id);
+    return leftRank - rightRank;
+  });
+  const lastCheckedAt =
+    latestUsefulBatch && latestRunWithFindings
+      ? Date.parse(latestUsefulBatch.createdAt) > Date.parse(latestRunWithFindings.updatedAt)
+        ? latestUsefulBatch.createdAt
+        : latestRunWithFindings.updatedAt
+      : (latestRunWithFindings?.updatedAt ?? latestUsefulBatch?.createdAt);
   const latestBatch = batches[0];
   const latestItem = latestBatch?.items.find((entry) => entry.personId === personId);
   const active =
@@ -244,6 +264,93 @@ function ScopedResearchPanel({
     }
   };
 
+  const savedBatch =
+    batch && item ? (
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-medium">Saved research</h3>
+            <Badge variant={item.status === "failed" ? "destructive" : "secondary"}>
+              {statusLabels[item.status]}
+            </Badge>
+          </div>
+          <div className="flex gap-2">
+            {isResearchActive(item.status) && batch.canCancel && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  preparing.mutate({ kind: "cancel", input: { workspaceId, batchId: batch.id } })
+                }
+              >
+                Stop research
+              </Button>
+            )}
+            {item.retryable && !isResearchActive(item.status) && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || active || !legacyAvailability.data?.enabled}
+                onClick={() =>
+                  preparing.mutate({
+                    kind: "retry",
+                    input: {
+                      workspaceId,
+                      batchId: batch.id,
+                      requestId: crypto.randomUUID(),
+                      personId,
+                      expectedGeneration: item.generation,
+                    },
+                  })
+                }
+              >
+                Retry research
+              </Button>
+            )}
+          </div>
+        </div>
+        {(item.profileRevision !== profileRevision ||
+          (contact.data && item.contactRevision !== contact.data.revision)) && (
+          <p className="text-xs text-muted-foreground">
+            This profile has changed since this research was saved.
+          </p>
+        )}
+        <p className="text-xs text-muted-foreground">
+          Checked{" "}
+          <time dateTime={batch.createdAt}>{new Date(batch.createdAt).toLocaleDateString()}</time>
+        </p>
+        {item.error && (
+          <Alert>
+            <AlertDescription>{item.error}</AlertDescription>
+          </Alert>
+        )}
+        {item.status === "needs-input" && (
+          <p className="text-sm text-muted-foreground">
+            Add more specific questions or source pages above, then start a new request.
+          </p>
+        )}
+        <ResearchFindings findings={item.findings} />
+        {!item.findings.length && !isResearchActive(item.status) && (
+          <p className="text-sm text-muted-foreground">No findings were saved for this request.</p>
+        )}
+        <details className="text-sm">
+          <summary className="cursor-pointer text-muted-foreground">
+            Original questions and sources
+          </summary>
+          <ul className="mt-2 flex list-disc flex-col gap-2 pl-5">
+            {item.requestedFacts.map((fact) => (
+              <li key={fact.key}>{fact.question}</li>
+            ))}
+            {item.sourceUrls.map((url) => (
+              <li key={url} className="break-all">
+                {url}
+              </li>
+            ))}
+          </ul>
+        </details>
+      </div>
+    ) : null;
   return (
     <section aria-label="Contact research" className="flex min-w-0 flex-col gap-5">
       {availability.data && !availability.data.enabled && (
@@ -294,7 +401,7 @@ function ScopedResearchPanel({
             </Button>
           </DialogTrigger>
         </header>
-        <DialogContent className="max-h-[90dvh] gap-[18px] overflow-y-auto [@media(max-width:640px)]:bottom-0 [@media(max-width:640px)]:left-0 [@media(max-width:640px)]:top-auto [@media(max-width:640px)]:w-full [@media(max-width:640px)]:max-w-none [@media(max-width:640px)]:translate-x-0 [@media(max-width:640px)]:translate-y-0 [@media(max-width:640px)]:rounded-b-none [@media(max-width:640px)]:rounded-t-xl [@media(max-width:640px)]:px-6 [@media(max-width:640px)]:pb-[max(24px,env(safe-area-inset-bottom))] [@media(max-width:640px)]:pt-5">
+        <DialogContent variant="sheet" className="max-h-[90dvh] gap-4 overflow-y-auto">
           <DialogHeader>
             <DialogTitle>New research</DialogTitle>
             <DialogDescription>{displayName}</DialogDescription>
@@ -305,7 +412,7 @@ function ScopedResearchPanel({
               request();
             }}
           >
-            <FieldGroup className="gap-[18px]">
+            <FieldGroup className="gap-4">
               <Field data-invalid={!!formError}>
                 <FieldLabel htmlFor={`${fieldId}-questions`}>Questions to check</FieldLabel>
                 <Textarea
@@ -429,7 +536,8 @@ function ScopedResearchPanel({
           </EmptyHeader>
         </Empty>
       )}
-      {runs.map((run) => {
+      {batchFindingsLead && savedBatch}
+      {orderedRuns.map((run) => {
         const content = (
           <div className="flex flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -531,10 +639,14 @@ function ScopedResearchPanel({
         );
         const current =
           run.id === latestRun?.id ||
-          run.id === latestRunWithFindings?.id ||
+          (run.id === latestRunWithFindings?.id && !batchFindingsLead) ||
           isResearchActive(run.status);
+        const isNewerAttempt = run.id === latestRun?.id && run.id !== latestRunWithFindings?.id;
         return current ? (
-          <section key={`run:${run.id}`} aria-label="Research result">
+          <section
+            key={`run:${run.id}`}
+            aria-label={isNewerAttempt ? "Latest research attempt" : "Research result"}
+          >
             {content}
           </section>
         ) : (
@@ -557,7 +669,7 @@ function ScopedResearchPanel({
       )}
       {latestBatch && latestItem && latestBatch.id !== batch?.id && (
         <section
-          aria-label="Latest research attempt"
+          aria-label="Latest legacy research attempt"
           className="flex flex-col gap-2 rounded-md border p-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -643,94 +755,7 @@ function ScopedResearchPanel({
           </div>
         </details>
       )}
-      {batch && item && (
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <h3 className="text-sm font-medium">Saved research</h3>
-              <Badge variant={item.status === "failed" ? "destructive" : "secondary"}>
-                {statusLabels[item.status]}
-              </Badge>
-            </div>
-            <div className="flex gap-2">
-              {isResearchActive(item.status) && batch.canCancel && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() =>
-                    preparing.mutate({ kind: "cancel", input: { workspaceId, batchId: batch.id } })
-                  }
-                >
-                  Stop research
-                </Button>
-              )}
-              {item.retryable && !isResearchActive(item.status) && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || active || !legacyAvailability.data?.enabled}
-                  onClick={() =>
-                    preparing.mutate({
-                      kind: "retry",
-                      input: {
-                        workspaceId,
-                        batchId: batch.id,
-                        requestId: crypto.randomUUID(),
-                        personId,
-                        expectedGeneration: item.generation,
-                      },
-                    })
-                  }
-                >
-                  Retry research
-                </Button>
-              )}
-            </div>
-          </div>
-          {(item.profileRevision !== profileRevision ||
-            (contact.data && item.contactRevision !== contact.data.revision)) && (
-            <p className="text-xs text-muted-foreground">
-              This profile has changed since this research was saved.
-            </p>
-          )}
-          <p className="text-xs text-muted-foreground">
-            Checked{" "}
-            <time dateTime={batch.createdAt}>{new Date(batch.createdAt).toLocaleDateString()}</time>
-          </p>
-          {item.error && (
-            <Alert>
-              <AlertDescription>{item.error}</AlertDescription>
-            </Alert>
-          )}
-          {item.status === "needs-input" && (
-            <p className="text-sm text-muted-foreground">
-              Add more specific questions or source pages above, then start a new request.
-            </p>
-          )}
-          <ResearchFindings findings={item.findings} />
-          {!item.findings.length && !isResearchActive(item.status) && (
-            <p className="text-sm text-muted-foreground">
-              No findings were saved for this request.
-            </p>
-          )}
-          <details className="text-sm">
-            <summary className="cursor-pointer text-muted-foreground">
-              Original questions and sources
-            </summary>
-            <ul className="mt-2 flex list-disc flex-col gap-2 pl-5">
-              {item.requestedFacts.map((fact) => (
-                <li key={fact.key}>{fact.question}</li>
-              ))}
-              {item.sourceUrls.map((url) => (
-                <li key={url} className="break-all">
-                  {url}
-                </li>
-              ))}
-            </ul>
-          </details>
-        </div>
-      )}
+      {!batchFindingsLead && savedBatch}
     </section>
   );
 }

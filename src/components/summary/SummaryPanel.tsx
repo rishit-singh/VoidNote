@@ -13,7 +13,7 @@ import {
   cancelSummary,
   isDefiniteSummaryRejection,
   requestSummary,
-  summaryEvidenceQueryOptions,
+  summaryCitationIndexQueryOptions,
   summaryHistoryQueryOptions,
   summaryJobQueryOptions,
   summaryOverviewQueryOptions,
@@ -231,15 +231,15 @@ export function SummaryPanel({ noteId, workspaceId }: { noteId: string; workspac
     placeholderData: (previous) => (previous?.summary.noteId === noteId ? previous : undefined),
   });
   const evidence = useQuery({
-    ...summaryEvidenceQueryOptions(workspaceId, result.data?.summary.jobId ?? ""),
+    ...summaryCitationIndexQueryOptions(workspaceId, result.data?.summary.jobId ?? ""),
     enabled: !!result.data,
   });
   const sourceMap = useMemo(
     () =>
       new Map(
-        (evidence.data?.passages ?? []).map((passage) => [
-          passage.evidenceId,
-          { startSeconds: passage.startSeconds, recordingId: evidence.data!.source.recordingId },
+        (evidence.data?.citations ?? []).map((citation) => [
+          citation.evidenceId,
+          { startSeconds: citation.startSeconds, recordingId: evidence.data!.source.recordingId },
         ]),
       ),
     [evidence.data],

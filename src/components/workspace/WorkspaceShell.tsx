@@ -3,14 +3,8 @@
 import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import {
-  ExitIcon,
-  GearIcon,
-  HomeIcon,
-  PersonIcon,
-  PlusIcon,
-  ChatBubbleIcon,
-} from "@radix-ui/react-icons";
+import { ExitIcon, HomeIcon, PersonIcon, PlusIcon, ChatBubbleIcon } from "@radix-ui/react-icons";
+import { SlidersHorizontal } from "lucide-react";
 
 import { SignIn } from "@/components/SignIn";
 import { LandingPage } from "@/components/landing/LandingPage";
@@ -38,7 +32,7 @@ const navigation = [
   { href: "/", label: "Home", icon: HomeIcon },
   { href: "/profiles", label: "Profiles", icon: PersonIcon },
   { href: "/ask", label: "Ask", icon: ChatBubbleIcon },
-  { href: "/settings", label: "Settings", icon: GearIcon },
+  { href: "/settings", label: "Settings", icon: SlidersHorizontal },
 ] as const;
 
 function activeSection(path: string) {
@@ -171,25 +165,32 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
         inert={signingOut}
         className="flex h-dvh min-h-0 w-full overflow-hidden bg-vn-page font-mono text-body text-vn-text [&_:is(a,button,input,textarea):focus-visible]:outline [&_:is(a,button,input,textarea):focus-visible]:outline-2 [&_:is(a,button,input,textarea):focus-visible]:outline-offset-[3px] [&_:is(a,button,input,textarea):focus-visible]:outline-vn-secondary motion-reduce:[&_*]:!scroll-auto motion-reduce:[&_*]:![transition-duration:0.01ms] motion-reduce:[&_*::before]:!scroll-auto motion-reduce:[&_*::before]:![transition-duration:0.01ms] motion-reduce:[&_*::after]:!scroll-auto motion-reduce:[&_*::after]:![transition-duration:0.01ms] [@media(max-width:760px)]:flex-col"
       >
-        {session && (
-          <ActivityCenter
-            key={`${session.user.id}:${session.workspace.id}`}
-            userId={session.user.id}
-            workspaceId={session.workspace.id}
-          />
-        )}
         <RecordingController noteId={noteId ?? undefined} />
         <aside
-          className="flex min-h-0 flex-[0_0_224px] flex-col gap-8 overflow-y-auto border-r border-vn-divider bg-vn-sidebar px-4 py-9 [@media(max-height:760px)]:gap-6 [@media(max-height:760px)]:py-5 [@media(max-width:760px)]:hidden"
+          className="flex min-h-0 w-rail shrink-0 flex-col gap-8 overflow-y-auto border-r border-vn-divider bg-vn-sidebar px-4 py-9 [@media(max-height:760px)]:gap-6 [@media(max-height:760px)]:py-5 mobile:contents mobile:[&>*:not([data-workspace-brand])]:hidden"
           aria-label="Primary navigation"
         >
-          <Link
-            href="/"
-            className="flex min-h-8 shrink-0 items-center px-3.5 text-[18px] font-medium tracking-[-0.04em] text-vn-text"
-            aria-label="VoidNote home"
+          <div
+            data-workspace-brand
+            className="flex shrink-0 items-center justify-between mobile:contents"
           >
-            voidnote
-          </Link>
+            <Link
+              href="/"
+              className="flex min-h-8 shrink-0 items-center px-3.5 text-[18px] font-medium tracking-[-0.04em] text-vn-text mobile:hidden"
+              aria-label="VoidNote home"
+            >
+              voidnote
+            </Link>
+            {session && (
+              <div className="mobile:fixed mobile:bottom-[calc(4px+env(safe-area-inset-bottom))] mobile:right-3 mobile:z-30">
+                <ActivityCenter
+                  key={`${session.user.id}:${session.workspace.id}`}
+                  userId={session.user.id}
+                  workspaceId={session.workspace.id}
+                />
+              </div>
+            )}
+          </div>
           {pathname !== "/" && (
             <Button
               className="flex h-[38px] shrink-0 justify-start gap-2.5 px-3.5 py-0"
@@ -213,7 +214,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
                 )}
                 aria-current={selectedSection === href && !noteId ? "page" : undefined}
               >
-                <Icon className="size-4 flex-none stroke-[1.5]" aria-hidden="true" />
+                <Icon className="size-4 flex-none stroke-[1.2]" aria-hidden="true" />
                 {label}
               </Link>
             ))}
@@ -271,7 +272,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
           </div>
         </aside>
         <main
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [--note-column-width:800px] [&:has([data-note-wide])]:[--note-column-width:1104px]"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [--note-column-width:var(--note-width)] [&:has([data-note-wide])]:[--note-column-width:var(--note-wide-width)]"
           id="main-content"
           aria-label={
             pathname.startsWith("/my-profile")
@@ -287,7 +288,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
                       : "Notes"
           }
         >
-          <div className="max-h-[20dvh] shrink-0 overflow-y-auto [@media(min-width:761px)]:pr-48">
+          <div className="max-h-[20dvh] shrink-0 overflow-y-auto">
             {recoveryError && (
               <Alert variant="notice">
                 <AlertDescription>
@@ -332,7 +333,7 @@ export default function WorkspaceShell({ children }: { children: ReactNode }) {
           <RecordingDock {...(noteId ? { noteId } : {})} />
         </main>
         <nav
-          className="hidden min-h-[calc(56px+env(safe-area-inset-bottom))] shrink-0 items-center justify-around border-t border-vn-stroke bg-vn-sidebar pl-3.5 pr-16 pb-[env(safe-area-inset-bottom)] pt-1 [@media(max-width:760px)]:flex"
+          className="hidden min-h-[calc(52px+env(safe-area-inset-bottom))] shrink-0 items-center justify-around border-t border-vn-stroke bg-vn-sidebar pl-3.5 pr-16 pb-[env(safe-area-inset-bottom)] mobile:flex"
           aria-label="Mobile workspace navigation"
         >
           {navigation.map(({ href, label, icon: Icon }) => (

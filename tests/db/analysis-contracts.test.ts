@@ -9,7 +9,12 @@ import {
 } from "../../src/ai/context";
 import type { SummaryContext } from "../../src/ai/context";
 import { summaryPolicy } from "../../src/ai/runtime";
-import { requestSummarySchema, summaryAnalysisSchema } from "../../src/contracts/analysis";
+import {
+  requestSummarySchema,
+  summaryAnalysisSchema,
+  summaryCitationIndexSchema,
+  summaryEvidenceSchema,
+} from "../../src/contracts/analysis";
 import type { SummaryAnalysis } from "../../src/contracts/analysis";
 import { z } from "zod";
 
@@ -72,6 +77,38 @@ function fixture() {
 }
 
 void describe("analysis evidence and model-output boundary", () => {
+  void it("validates compact citation playback coordinates without passage text and retains full evidence", () => {
+    const { context } = fixture();
+    const citationIndex = {
+      snapshotId: context.snapshotId,
+      source: context.source,
+      citations: [
+        {
+          evidenceId: context.passages[0]!.evidenceId,
+          startSeconds: context.passages[0]!.startSeconds,
+        },
+      ],
+    };
+
+    assert.deepEqual(summaryCitationIndexSchema.parse(citationIndex), citationIndex);
+    assert.throws(
+      () =>
+        summaryCitationIndexSchema.parse({
+          ...citationIndex,
+          citations: [{ ...citationIndex.citations[0], text: "private passage" }],
+        }),
+      /Unrecognized key/,
+    );
+    assert.deepEqual(
+      summaryEvidenceSchema.parse({
+        snapshotId: context.snapshotId,
+        source: context.source,
+        passages: context.passages,
+      }).passages[0],
+      context.passages[0],
+    );
+  });
+
   void it("retains exact source revisions and validates grounded output", () => {
     const { context, analysis } = fixture();
     assert.deepEqual(validateSummaryAnalysis(analysis, context), analysis);

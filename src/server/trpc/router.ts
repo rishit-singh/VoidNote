@@ -7,6 +7,7 @@ import {
   savedSummarySchema,
   summaryAcceptedSchema,
   summaryEvidenceSchema,
+  summaryCitationIndexSchema,
   summaryHistoryInputSchema,
   summaryHistorySchema,
   summaryOverviewInputSchema,
@@ -19,6 +20,7 @@ import {
   analysisPolicy,
   notifySummaryJob,
   summaryEvidence,
+  summaryCitationIndex,
   traceSummaryAcceptance,
 } from "@/server/analysis";
 import { workspaceOverviewSchema } from "@/contracts/workspace-overview";
@@ -165,6 +167,16 @@ export const appRouter = router({
         );
 
         return summaryEvidence(input.workspaceId, input.jobId, snapshot);
+      }),
+    citationIndex: procedure
+      .input(scope.extend({ jobId: idSchema }).strict())
+      .output(summaryCitationIndexSchema)
+      .query(async ({ ctx, input }) => {
+        const snapshot = await analysis((repo) =>
+          repo.evidence(ctx.principal, input.workspaceId, input.jobId),
+        );
+
+        return summaryCitationIndex(input.workspaceId, input.jobId, snapshot);
       }),
     request: procedure
       .input(scope.extend({ command: requestSummarySchema }))

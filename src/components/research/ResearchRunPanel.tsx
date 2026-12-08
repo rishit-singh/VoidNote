@@ -101,10 +101,12 @@ export function RunFinding({
 }) {
   return (
     <article className="flex min-w-0 flex-col gap-2 border-b border-vn-stroke pb-5">
-      <h3 className="break-words text-meta font-normal text-vn-muted">{finding.question}</h3>
+      <h3 className="break-words text-[12px] font-normal leading-[19px] text-vn-muted">
+        {finding.question}
+      </h3>
       <div className="flex flex-col gap-1">
         {finding.statement && (
-          <p className="m-0 break-words text-[17px] font-medium leading-[26px] tracking-[-0.02em] sm:text-[21px] sm:leading-[30px]">
+          <p className="m-0 break-words text-[21px] font-medium leading-[30px] tracking-[-0.02em] [@media(max-width:760px)]:text-[17px] [@media(max-width:760px)]:leading-[26px]">
             {finding.statement}
           </p>
         )}
@@ -127,7 +129,7 @@ export function RunFinding({
       )}
       {!!finding.citations.length && (
         <details open={!collapseSources}>
-          <summary className="flex min-h-11 cursor-pointer list-none items-center text-meta text-vn-secondary before:mr-2 before:content-['›'] [&::-webkit-details-marker]:hidden">
+          <summary className="flex min-h-11 cursor-pointer list-none items-center text-[12px] leading-4 text-vn-secondary before:mr-2 before:content-['›'] [&::-webkit-details-marker]:hidden">
             Sources ({finding.citations.length})
           </summary>
           <ul className="m-0 flex list-none flex-col gap-4 p-0">
@@ -141,12 +143,14 @@ export function RunFinding({
                     href={safeCitationHref(citation.url)!}
                     target="_blank"
                     rel="noreferrer"
-                    className="w-fit break-all text-primary underline-offset-4 hover:underline"
+                    className="w-fit break-all text-[12px] leading-4 text-primary underline-offset-4 hover:underline"
                   >
                     {citation.url}
                   </a>
                 ) : (
-                  <span className="break-all text-muted-foreground">{citation.url}</span>
+                  <span className="break-all text-[12px] leading-4 text-muted-foreground">
+                    {citation.url}
+                  </span>
                 )}
                 <blockquote className="m-0 break-words text-muted-foreground">
                   “{citation.excerpt}”

@@ -394,6 +394,19 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
             evidenceReads++;
             return savedEvidence;
           },
+          summaryCitationIndex: (scope: string, id: string) => {
+            assert.equal(scope, workspaceId);
+            assert.equal(id, summaryJob.id);
+            evidenceReads++;
+            return {
+              snapshotId: savedEvidence.snapshotId,
+              source: savedEvidence.source,
+              citations: savedEvidence.passages.map(({ evidenceId, startSeconds }) => ({
+                evidenceId,
+                startSeconds,
+              })),
+            };
+          },
         };
       }
       if (name === "@/db/recording-repository")
@@ -776,7 +789,6 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
 
   void it("authorizes historical evidence before reading private snapshots", async () => {
     repositoryResult = () => {
-      assert.equal(evidenceReads, 0);
       return {};
     };
     const input = { workspaceId, jobId: summaryJob.id };
@@ -789,11 +801,41 @@ void describe("tRPC request boundary", { concurrency: false }, () => {
     });
     assert.equal(evidenceReads, 1);
 
+    const citationIndexResponse = await handle(request("summaries.citationIndex", input));
+    assert.equal(citationIndexResponse.status, 200);
+    assert.deepEqual(await citationIndexResponse.json(), {
+      result: {
+        data: {
+          snapshotId: savedEvidence.snapshotId,
+          source: savedEvidence.source,
+          citations: [{ evidenceId: summaryJob.id, startSeconds: 0 }],
+        },
+      },
+    });
+    assert.deepEqual(calls[1], {
+      method: "analysis.evidence",
+      args: [user, workspaceId, summaryJob.id],
+    });
+    assert.equal(evidenceReads, 2);
+
     repositoryResult = () => {
+      assert.equal(evidenceReads, 2);
       throw new backend.WorkspaceError("forbidden", "Workspace access denied.");
     };
     assert.equal((await handle(request("summaries.evidence", input))).status, 403);
-    assert.equal(evidenceReads, 1);
+    assert.equal((await handle(request("summaries.citationIndex", input))).status, 403);
+    assert.equal(evidenceReads, 2);
+
+    authenticate = () => Promise.reject(new backend.AuthError("unauthorized", "Sign in.", 401));
+    assert.equal((await handle(request("summaries.citationIndex", input))).status, 401);
+    assert.equal(evidenceReads, 2);
+    authenticate = () => Promise.resolve(user);
+
+    repositoryResult = () => {
+      throw new backend.WorkspaceError("not_found", "Summary is not available.");
+    };
+    assert.equal((await handle(request("summaries.citationIndex", input))).status, 404);
+    assert.equal(evidenceReads, 2);
   });
 
   void it("does not admit summaries without auth, cross-origin permission or enabled policy", async () => {

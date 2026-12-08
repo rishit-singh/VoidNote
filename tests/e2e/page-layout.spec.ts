@@ -142,7 +142,7 @@ for (const width of [1440, 390]) {
     const headingTop = await top(heading);
     const firstNote = page.getByRole("list", { name: "Notes", exact: true }).locator("li").first();
     const noteTop = await top(firstNote);
-    const notes = page.getByRole("region", { name: "Notes list", exact: true });
+    const notes = page.getByRole("region", { name: "Home content", exact: true });
     await notes.evaluate((element) => {
       element.scrollTop = 450;
     });

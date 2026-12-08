@@ -2,12 +2,18 @@ const MEDIA_METADATA_TIMEOUT_MS = 8_000;
 const MAX_METADATA_ALLOCATION_BYTES = 8 * 1024 * 1024;
 const MAX_METADATA_ENTRIES = 1_024;
 const MAX_METADATA_READ_BYTES = 32 * 1024 * 1024;
+const METADATA_READ_AHEAD_BYTES = 64 * 1024;
 
 class MetadataReadBudget {
   private remainingBytes = MAX_METADATA_READ_BYTES;
+  private remainingSourceBytes = MAX_METADATA_READ_BYTES;
   private failure: { error: unknown } | undefined;
+  private cache: { start: number; bytes: ArrayBuffer } | undefined;
 
-  constructor(private readonly checkActive: () => void) {}
+  constructor(
+    private readonly source: Blob,
+    private readonly checkActive: () => void,
+  ) {}
 
   check() {
     if (this.failure) throw this.failure.error;
@@ -19,9 +25,13 @@ class MetadataReadBudget {
     }
   }
 
-  async read(blob: Blob): Promise<ArrayBuffer> {
+  private reserve(bytes: number, sourceBytes: number) {
     this.check();
-    if (blob.size > MAX_METADATA_ALLOCATION_BYTES || blob.size > this.remainingBytes) {
+    if (
+      bytes > MAX_METADATA_ALLOCATION_BYTES ||
+      bytes > this.remainingBytes ||
+      sourceBytes > this.remainingSourceBytes
+    ) {
       const error = new Error(
         "Reading this audio's duration exceeds the metadata safety limit. Try another audio file.",
       );
@@ -29,10 +39,35 @@ class MetadataReadBudget {
       throw error;
     }
     // Charge before I/O, including repeated/overlapping reads and concurrent requests.
-    this.remainingBytes -= blob.size;
-    const bytes = await blob.arrayBuffer();
+    this.remainingBytes -= bytes;
+    this.remainingSourceBytes -= sourceBytes;
+  }
+
+  async read(start: number, length: number): Promise<ArrayBuffer> {
     this.check();
-    return bytes;
+    const cached = this.cache;
+    if (
+      cached &&
+      start >= cached.start &&
+      start + length <= cached.start + cached.bytes.byteLength
+    ) {
+      this.reserve(length, 0);
+      return cached.bytes.slice(start - cached.start, start - cached.start + length);
+    }
+
+    // The native tokenizer issues tiny random-access reads. Read ahead only one
+    // bounded window; large payloads keep their original allocation limit.
+    const sourceLength = Math.min(
+      this.source.size - start,
+      Math.max(length, Math.min(METADATA_READ_AHEAD_BYTES, this.remainingSourceBytes)),
+    );
+    this.reserve(length, sourceLength);
+    const bytes = await this.source.slice(start, start + sourceLength).arrayBuffer();
+    this.check();
+    if (sourceLength <= METADATA_READ_AHEAD_BYTES) {
+      this.cache = { start, bytes };
+    }
+    return sourceLength === length ? bytes : bytes.slice(0, length);
   }
 }
 
@@ -41,6 +76,7 @@ class MetadataBlob extends Blob {
   constructor(
     private readonly source: Blob,
     private readonly budget: MetadataReadBudget,
+    private readonly offset = 0,
   ) {
     // Blob composition retains immutable backing data without reading it into JS memory.
     super([source], { type: source.type });
@@ -48,11 +84,13 @@ class MetadataBlob extends Blob {
 
   override slice(start?: number, end?: number, contentType?: string): Blob {
     this.budget.check();
-    return new MetadataBlob(this.source.slice(start, end, contentType), this.budget);
+    // Native slice normalizes negative, fractional and out-of-range offsets.
+    const offset = this.offset + this.source.slice(0, start ?? 0).size;
+    return new MetadataBlob(this.source.slice(start, end, contentType), this.budget, offset);
   }
 
   override arrayBuffer(): Promise<ArrayBuffer> {
-    return this.budget.read(this.source);
+    return this.budget.read(this.offset, this.source.size);
   }
 }
 
@@ -92,7 +130,7 @@ export async function recordingContainerDuration(
   // including rereads, independently of the recording's size. Scan-heavy large files
   // may safely fail here; the native path still supports the application's 1 GiB cap.
   // 32 MiB is an input budget, not a JS heap cap: decoded strings/objects add overhead.
-  const budget = new MetadataReadBudget(checkActive);
+  const budget = new MetadataReadBudget(blob, checkActive);
   try {
     const metadata = await parseBlob(new MetadataBlob(blob, budget), {
       duration: true,

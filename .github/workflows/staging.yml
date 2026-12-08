@@ -93,6 +93,17 @@ jobs:
           PLAYWRIGHT_WORKER_ENV: staging
         run: bun run test:e2e
 
+      - name: Upload browser test diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Migrate the staging database
         env:
           DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}

@@ -220,6 +220,9 @@ for (const failure of ["initialize", "legacy-initialize", "upload", "committed-u
         }
       };
     });
+    // The lost response is established above. Drain unrelated shell requests
+    // before reloading to exercise durable upload recovery.
+    await page.waitForLoadState("networkidle", { timeout: 10_000 });
     await page.reload();
     await expect.poll(() => submissions).toBe(1);
     expect(initializations).toBe(2);

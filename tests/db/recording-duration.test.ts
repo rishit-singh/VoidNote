@@ -121,6 +121,41 @@ void it("does not pin WebKit's finite first-cluster estimate for headerless WebM
   assert.equal(cleared, false);
 });
 
+void it("bounds Blob I/O while scanning the complete headerless WebM timeline", async () => {
+  const bytes = await readFile(new URL("../fixtures/audio/headerless.webm", import.meta.url));
+  const reads: number[] = [];
+  const blob = new ObservedBlob(new Blob([bytes], { type: "audio/webm" }), (size) => {
+    reads.push(size);
+  });
+  const duration = await recordingDuration(blob, () => {});
+  assert.ok(duration > 14.9 && duration < 15.1);
+  assert.ok(reads.length < 20, `Small-file duration required ${reads.length} Blob reads.`);
+  assert.ok(reads.every((size) => size <= 64 * 1024));
+  assert.ok(reads.reduce((total, size) => total + size, 0) <= bytes.length * 2);
+});
+
+void it("checks cancellation even while metadata reads are served from read-ahead", async () => {
+  const bytes = await readFile(new URL("../fixtures/audio/headerless.webm", import.meta.url));
+  let reads = 0;
+  let readsAtRetirement = 0;
+  let cachedChecks = 0;
+  const retired = new Error("Scope retired during cached parsing");
+  const blob = new ObservedBlob(new Blob([bytes], { type: "audio/webm" }), () => {
+    reads += 1;
+  });
+  await assert.rejects(
+    recordingDuration(blob, () => {
+      if (reads > 0 && ++cachedChecks === 20) {
+        readsAtRetirement = reads;
+        throw retired;
+      }
+    }),
+    (error) => error === retired,
+  );
+  assert.ok(readsAtRetirement > 0);
+  assert.equal(reads, readsAtRetirement, "Cancellation must stop further physical reads.");
+});
+
 void it("rejects missing timing rather than inventing a positive duration", async () => {
   await assert.rejects(
     recordingDuration(new Blob(["broken"], { type: "audio/ogg" }), () => {}),

@@ -151,6 +151,10 @@ test("direct links restore server notes without incidental generation", async ({
   });
   await page.goto(`/notes/${note.id}`);
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue(note.title);
+  // This case checks restored server state, not interrupted prefetches. WebKit
+  // reports a queued Next prefetch started during reload as a CORS page error.
+  // Settle transport after asserting readiness; keep all browser-error checks.
+  await page.waitForLoadState("networkidle", { timeout: 10_000 });
   await page.reload();
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue(note.title);
   expect(workspace.mutations).toEqual([]);

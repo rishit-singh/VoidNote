@@ -68,9 +68,10 @@ Detailed transcript/research mapping is in
 
 ## Delivery and verification ledger
 
-Local source checks, build/package, and final affected Chromium/installed-Chrome
-runs passed. The full browser gate remains blocked by the baseline WebKit
-reload error described below. Hosted product acceptance is separate.
+Local source checks, build/package, and affected Chromium/installed-Chrome runs
+passed. The original browser gate exposed test-boundary failures; the
+[PR follow-up](#pr-21-ci-follow-up) records their fixes and subsequent checks.
+Hosted product acceptance is separate.
 
 | Area                           | Intended outcome                                                                                                                                  | Candidate status                                                                                               |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -79,7 +80,7 @@ reload error described below. Hosted product acceptance is separate.
 | Profiles, research, Settings   | Preserve authored fields and findings provenance/order; retain keyed questions, exact retry, and existing local settings persistence              | Implemented; fixture-backed browser checks passed                                                              |
 | Summary citation projection    | Authorized bounded pinned-snapshot playback projection; full-evidence contract remains compatible                                                 | Auth, isolated DB, and fixture-backed citation playback checks passed                                          |
 | Save status                    | Accurate projection from existing edit/receipt state; no second store or refresh-blocked acknowledgement                                          | Typecheck issue fixed by moving pure projection to `src/stores/save-status.ts`; focused test and ESLint passed |
-| Integrated checks              | Format, boundaries, lint, type, focused worker/auth/DB suites, Worker build/package, built-preview browser tests                                  | Passed except the full browser gate's baseline WebKit reload error                                             |
+| Integrated checks              | Format, boundaries, lint, type, focused worker/auth/DB suites, Worker build/package, built-preview browser tests                                  | Browser gate follow-up documented below; affected reruns passed, remote CI pending                             |
 | Visual/interaction comparison  | Chromium built Worker preview at desktop/mobile/intermediate sizes; keyboard, short viewport, reduced motion, empty/error states                  | Final affected Chromium 53/53 and installed Chrome 10/10 passed                                                |
 | Product acceptance / delivery  | Real capture/storage/provider and hosted acceptance are separate; no new paid provider action authorized                                          | Not established                                                                                                |
 
@@ -170,9 +171,49 @@ Visual artifacts remain local under `.wrangler/paper-chrome-results/` and
 `.wrangler/paper-ask-screenshots/`. Short-height layout tests approximate
 keyboard pressure; they do not establish real mobile virtual-keyboard behavior.
 No new authenticated hosted capture/storage/provider/telemetry acceptance or
-paid-provider action was performed. The PR remains draft for the WebKit gate;
-merge and deployment are separate.
+paid-provider action was performed. The PR was opened as draft for the WebKit
+gate; merge and deployment are separate.
 
 The error audit heuristic was run. Its candidates were existing catches not
 changed by this slice; this heuristic does not establish semantic correctness
 of all error handling.
+
+### PR #21 CI follow-up
+
+The initial CI run `47794239727` passed source checks, worker/auth/database
+tests, build, and packaging. Its browser gate reported 242 passed, 2 failed,
+and 1 skipped:
+
+- The committed-upload recovery fixture omitted a legitimate GET of the ready
+  recording's audio. It now serves the actual Ogg fixture bytes only for the
+  matching ready recording/workspace/note. Exact retry metadata, upload bytes,
+  submission counts, and unexpected-request assertions remain intact.
+- The direct-link reload test interrupted Next's prefetch queue. Diagnostics
+  showed four canceled requests releasing the scheduler's four connection
+  slots; a fifth prefetch started during reload, before pagehide. WebKit logged
+  an access-control diagnostic that Playwright surfaced as `pageerror`, with
+  no native error or unhandled-rejection event. The test now waits, with a
+  10-second bound, for background transport to settle after asserting the title
+  and before reload. This verifies **settled server-state restoration**, not
+  reload during prefetch. The shared error collector and all assertions remain
+  unchanged; no transport-error filter or product prefetch change was added.
+
+The upload tests also settle unrelated reads/subscription attempts after the
+lost-response assertions establish uncertainty and before document restart.
+This avoids WebKit's equivalent navigation-time subscription diagnostic without
+changing exact-retry behavior.
+
+Focused verification: all 12 Chromium/WebKit upload-compatibility checks passed,
+and the WebKit direct-link/reload check passed three consecutive runs.
+Independent correctness review found no confirmed source issues.
+
+A follow-up full local run reported 235 passed, 9 failed, and 1 skipped. Seven
+Chromium failures included startup/read and teardown timeouts (one truncated
+trace); two WebKit cases hit the subscription diagnostic before the upload
+settling change. All nine failed cases then passed in an 11-test focused run
+using CI's single-worker setting. This does not retroactively make the full
+two-worker run green or establish the cause of the Chromium timeouts.
+`bun run check` passed, and focused ESLint passed after the final test change.
+The complete 12-test upload-compatibility suite also passed again after that
+change using CI's single-worker setting.
+No database path or production code changed. Remote CI confirmation is pending.

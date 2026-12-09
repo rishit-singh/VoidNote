@@ -53,6 +53,8 @@ export const transcriptPassageSchema = z.object({
   text: z.string(),
 });
 export const correctedTranscriptPageSchema = z.object({
+  // Older page consumers may omit this; complete exports require a pinned generation.
+  generation: z.number().int().nonnegative().optional(),
   items: z.array(correctedTurnSchema).max(100),
   passages: z.array(transcriptPassageSchema).max(100).optional(),
   nextCursor: z.string().nullable(),

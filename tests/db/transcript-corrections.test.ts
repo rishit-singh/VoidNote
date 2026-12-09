@@ -218,6 +218,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     const s = await fixture();
     const original = (await s.page()).items[0]!;
     assert.equal(await generation(s), 1);
+    assert.equal((await s.page()).generation, 1);
     const command: CorrectionCommand = {
       kind: "split",
       commandId: randomUUID(),
@@ -238,6 +239,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     };
     const receipt = await s.command(command);
     assert.equal(await generation(s), 2);
+    assert.equal((await s.page()).generation, 2);
     assert.deepEqual(correctionResultSchema.parse(JSON.parse(JSON.stringify(receipt))), receipt);
     assert.equal(receipt.current.complete, true);
     assert.deepEqual(
@@ -266,6 +268,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     });
     const restored = (await s.page()).items;
     assert.equal(await generation(s), 3);
+    assert.equal((await s.page()).generation, 3);
     assert.equal(restored.length, 3);
     assert.equal(restored[0]!.id, original.id);
     assert.equal(restored[0]!.text, original.text);
@@ -1053,6 +1056,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     queryCount = 0;
     const page = await s.page();
     const fullPageQueries = queryCount;
+    assert.equal(correctedTranscriptPageSchema.parse(page).generation, 1);
     assert.equal(page.items.length, 100);
     assert.ok(page.nextCursor);
     assert.ok(
@@ -1063,6 +1067,7 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     queryCount = 0;
     const tail = await s.page(page.nextCursor);
     const tailQueries = queryCount;
+    assert.equal(tail.generation, page.generation);
     assert.equal(tail.items.length, 3);
     assert.equal(tail.nextCursor, null);
     assert.ok(
@@ -1105,6 +1110,40 @@ void describe("transcript corrections / isolated real PostgreSQL", { concurrency
     assert.equal(new Set([...appearances.items, ...next.items].map((a) => a.utteranceId)).size, 23);
     await sql`update recordings set deleted_at=now() where workspace_id=${s.workspaceId} and id=${s.recordingId}`;
     assert.equal((await repo.appearances(s.principal, s.workspaceId, s.person.id)).items.length, 0);
+  });
+
+  void it("complete export reads scale by pages, with the generation already covered by each read fence", async (t) => {
+    for (const size of [1, 109, 1001]) {
+      const s = await fixture(
+        Array.from({ length: size }, (_, i) => ({
+          start: i,
+          end: i + 1,
+          speaker: "S",
+          text: `Export speech ${i}`,
+        })),
+      );
+      await s.page(); // Materialization is existing initialization, not export work.
+      queryCount = 0;
+      const sequences: number[] = [];
+      let cursor: string | undefined;
+      let pages = 0;
+      do {
+        const page = await s.page(cursor);
+        assert.equal(page.generation, 1);
+        sequences.push(...page.items.map((turn) => turn.sequence));
+        pages += 1;
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      assert.equal(pages, Math.ceil(size / 100));
+      assert.deepEqual(
+        sequences,
+        Array.from({ length: size }, (_, i) => i),
+      );
+      assert.equal(queryCount, pages * 6);
+      t.diagnostic(
+        `Export ${size} turns: ${pages} page reads, ${queryCount} repository statements.`,
+      );
+    }
   });
 
   void it("accepts 500 frozen targets with a constant query budget and explicitly rejects 501", async () => {

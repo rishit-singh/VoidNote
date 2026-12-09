@@ -97,7 +97,32 @@ successful evidence and complete remaining gates in an environment with disk spa
 Mandatory browser cases cover actual file contents and filenames, cross-page
 grouping, correction/Undo, mobile and desktop with Ask open, no eager export reads,
 failed/changed/repeated-cursor pages, fresh retry, empty speech and abort on
-navigation/sign-out. Build, browser and complete delivery gates still need results.
+navigation/sign-out.
+
+[CI run 48195197007](https://github.com/rishit-singh/VoidNote/actions/runs/48195197007)
+passed formatting/lint/types, the full Worker, database and auth suites, production
+build and packaging. Browser verification failed: four new error-state assertions
+matched both the transcript alert and Next.js's route announcer; they now scope to
+the Transcript tab panel. Activity wakeup and assistant account-switching cases
+also failed and require separate diagnosis. Complete browser acceptance is pending.
+The successful mobile/desktop download screenshots were inspected: the button fits
+the transcript container, including with the desktop Ask pane open.
+
+After the selector fix, the local Node 24 production build passed with `CI=true`
+(the existing configuration disables remote binding setup for CI). All 20
+`transcript-corrections.spec.ts` cases passed against that built Worker on port
+8793, including downloaded contents, saved corrections/Undo, all pages, retries,
+empty speech, mobile/desktop layout and navigation/sign-out cancellation. The
+test changes also passed TypeScript, ESLint and formatting.
+
+The combined activity/assistant/transcript run finished with 31 passes and two
+failures outside the transcript slice: `activity.spec.ts:283` received an outgoing
+workspace request after its fixture switched identity, and `assistant.spec.ts:859`
+timed out opening the panel (including context teardown). The original CI
+activity-coalescing and assistant-account cases passed locally. Independent review
+identified fixture synchronization gaps in those original failures; exact CI
+interleavings remain unconfirmed. These findings are recorded on PR #22 for the
+activity/Ask test owners. The combined suite is not a pass.
 
 This branch is isolated from the concurrent server session. The PR targets
 `fix/database-domain-performance` so its diff contains only transcript export.

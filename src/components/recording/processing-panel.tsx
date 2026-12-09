@@ -12,10 +12,16 @@ import { TranscriptEditor } from "./transcript-editor";
 
 export interface ProcessingPanelProps {
   noteId: string;
+  title: string;
   onSeek?: (seconds: number, recordingId: string) => void;
   selectedRecording?: SelectedProcessingRecording | undefined;
 }
-export function ProcessingPanel({ noteId, onSeek, selectedRecording }: ProcessingPanelProps) {
+export function ProcessingPanel({
+  noteId,
+  title,
+  onSeek,
+  selectedRecording,
+}: ProcessingPanelProps) {
   const p = useRecordingProcessing(noteId, selectedRecording);
   const liveText = useCaptureStore((state) => (state.noteId === noteId ? state.liveText : ""));
   const audioSaved = p.recording?.status === "ready" || p.local?.status === "finalized";
@@ -47,7 +53,7 @@ export function ProcessingPanel({ noteId, onSeek, selectedRecording }: Processin
       className="flex min-h-[50px] min-w-0 flex-col gap-6 pt-5 [@media(max-height:480px)]:pt-2"
     >
       {p.phase === "ready" && p.run ? (
-        <TranscriptEditor noteId={noteId} runId={p.run.id} onSeek={onSeek} />
+        <TranscriptEditor noteId={noteId} title={title} runId={p.run.id} onSeek={onSeek} />
       ) : (
         <>
           {liveText && (

@@ -129,6 +129,17 @@ export function summaryEvidenceQueryOptions(workspaceId: string, jobId: string) 
   );
 }
 
+export function summaryCitationIndexQueryOptions(workspaceId: string, jobId: string) {
+  return getQueryRuntime().trpc.summaries.citationIndex.queryOptions(
+    { workspaceId, jobId },
+    {
+      enabled: !!workspaceId && !!jobId,
+      staleTime: queryPolicy.staleTimeMs,
+      trpc: { abortOnUnmount: true },
+    },
+  );
+}
+
 export function summaryHistoryQueryOptions(workspaceId: string, noteId: string) {
   return getQueryRuntime().trpc.summaries.history.infiniteQueryOptions(
     { workspaceId, noteId, limit: 30 },

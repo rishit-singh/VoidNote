@@ -13,7 +13,7 @@ import {
   cancelSummary,
   isDefiniteSummaryRejection,
   requestSummary,
-  summaryEvidenceQueryOptions,
+  summaryCitationIndexQueryOptions,
   summaryHistoryQueryOptions,
   summaryJobQueryOptions,
   summaryOverviewQueryOptions,
@@ -229,13 +229,13 @@ export function SummaryPanel({ noteId, workspaceId }: { noteId: string; workspac
     ...summaryResultQueryOptions(workspaceId, savedJobId ?? ""),
     placeholderData: (previous) => (previous?.summary.noteId === noteId ? previous : undefined),
   });
-  // Start both reads from the saved identity; evidence never gates saved text.
-  const evidence = useQuery(summaryEvidenceQueryOptions(workspaceId, savedJobId ?? ""));
+  // Start both reads from the saved identity; citation metadata never gates saved text.
+  const evidence = useQuery(summaryCitationIndexQueryOptions(workspaceId, savedJobId ?? ""));
   const displayedJobId = result.data?.summary.jobId ?? savedJobId;
-  // While showing placeholder text, retain its own cached evidence observer.
+  // While showing placeholder text, retain its own cached citation observer.
   // Matching keys share the same query/request on an ordinary saved-summary open.
   const displayedEvidence = useQuery(
-    summaryEvidenceQueryOptions(workspaceId, displayedJobId ?? ""),
+    summaryCitationIndexQueryOptions(workspaceId, displayedJobId ?? ""),
   );
   const sourceMap = useMemo(() => {
     const summary = result.data?.summary;
@@ -251,9 +251,9 @@ export function SummaryPanel({ noteId, workspaceId }: { noteId: string; workspac
       snapshot.source.generation === summary.source.generation;
 
     return new Map(
-      (matches ? snapshot.passages : []).map((passage) => [
-        passage.evidenceId,
-        { startSeconds: passage.startSeconds, recordingId: snapshot!.source.recordingId },
+      (matches ? snapshot.citations : []).map((citation) => [
+        citation.evidenceId,
+        { startSeconds: citation.startSeconds, recordingId: snapshot!.source.recordingId },
       ]),
     );
   }, [displayedEvidence.data, displayedJobId, result.data]);

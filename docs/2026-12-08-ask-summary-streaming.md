@@ -183,6 +183,31 @@ Commit and staging delivery are now authorized. Staging currently runs
 Delivery will integrate that deployed baseline so the Ask update preserves it.
 The GitHub Staging workflow remains the migration/deployment owner.
 
+The compact citation-index transport from that baseline is retained at
+`summaries.citationIndex`. Its implementation now belongs to
+`src/server/summary/read.ts`: the same authorized `evidence(input)` operation
+loads the pinned snapshot, then projects only evidence IDs and start times.
+There is no additional SQL call, index, or change in identity scope. The
+retired `server/analysis.ts` module stays retired.
+
+Before integration, the full database gate passed 890 tests across 92 suites.
+After porting the citation endpoint, all 54 auth-boundary checks and seven
+analysis contract checks passed. The bounded server integration review found
+no concrete blocker.
+
+The deployed UI baseline is now integrated. Formatting, type generation, module
+boundaries, ESLint, all TypeScript projects, staging Worker build and packaging
+dry-run passed. The module-checker fixture hit its default five-second timeout
+once, then passed its focused rerun without an assertion or code change.
+
+The full merged staging-preview browser run passed 249 cases, failed one, and
+skipped one. The failure exposed a fixture-authentication race between releasing
+an old activity response and reloading under the next account. The fixture now
+rejects a late old-workspace request with 403, retaining exact old/new scope,
+fresh-ticket and socket-closure assertions. Both activity scenarios passed the
+focused rerun, and independent review accepted that boundary. Other passed
+browser evidence is retained; no product code changed for this correction.
+
 ## Remaining hosted acceptance
 
 The saved podcast's Summary is stale after correction/Undo advanced its source

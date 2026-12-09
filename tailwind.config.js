@@ -1,5 +1,9 @@
 import animate from "tailwindcss-animate";
-import { palette } from "./src/design/tokens.ts";
+import plugin from "tailwindcss/plugin";
+import { layout, palette, semanticPalette } from "./src/design/tokens.ts";
+
+const rgbChannels = (hex) =>
+  [1, 3, 5].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16)).join(" ");
 
 /** @type {import('tailwindcss').Config} */
 const config = {
@@ -8,8 +12,23 @@ const config = {
 
   theme: {
     extend: {
+      screens: {
+        desktop: `${layout.mobileMax + 1}px`,
+        profile: `${layout.profileMin}px`,
+        ask: `${layout.askMin}px`,
+      },
+      maxWidth: {
+        note: `${layout.note}px`,
+        "note-wide": `${layout.noteWide}px`,
+        profile: `${layout.profile}px`,
+      },
+      width: {
+        rail: `${layout.rail}px`,
+        "profile-directory": `${layout.profileDirectory}px`,
+      },
       fontSize: {
-        title: ["28px", { lineHeight: "36px", fontWeight: "600", letterSpacing: "-0.03em" }],
+        control: ["13px", { lineHeight: "16px", fontWeight: "400" }],
+        title: ["28px", { lineHeight: "36px", fontWeight: "500", letterSpacing: "-0.03em" }],
         section: ["18px", { lineHeight: "26px", fontWeight: "600" }],
         body: ["14px", { lineHeight: "24px" }],
         label: ["13px", { lineHeight: "20px", fontWeight: "500" }],
@@ -27,39 +46,39 @@ const config = {
       },
       colors: {
         vn: palette,
-        background: "hsl(var(--background))",
-        foreground: "hsl(var(--foreground))",
+        background: "rgb(var(--background) / <alpha-value>)",
+        foreground: "rgb(var(--foreground) / <alpha-value>)",
         card: {
-          DEFAULT: "hsl(var(--card))",
-          foreground: "hsl(var(--card-foreground))",
+          DEFAULT: "rgb(var(--card) / <alpha-value>)",
+          foreground: "rgb(var(--card-foreground) / <alpha-value>)",
         },
         popover: {
-          DEFAULT: "hsl(var(--popover))",
-          foreground: "hsl(var(--popover-foreground))",
+          DEFAULT: "rgb(var(--popover) / <alpha-value>)",
+          foreground: "rgb(var(--popover-foreground) / <alpha-value>)",
         },
         primary: {
-          DEFAULT: "hsl(var(--primary))",
-          foreground: "hsl(var(--primary-foreground))",
+          DEFAULT: "rgb(var(--primary) / <alpha-value>)",
+          foreground: "rgb(var(--primary-foreground) / <alpha-value>)",
         },
         secondary: {
-          DEFAULT: "hsl(var(--secondary))",
-          foreground: "hsl(var(--secondary-foreground))",
+          DEFAULT: "rgb(var(--secondary) / <alpha-value>)",
+          foreground: "rgb(var(--secondary-foreground) / <alpha-value>)",
         },
         muted: {
-          DEFAULT: "hsl(var(--muted))",
-          foreground: "hsl(var(--muted-foreground))",
+          DEFAULT: "rgb(var(--muted) / <alpha-value>)",
+          foreground: "rgb(var(--muted-foreground) / <alpha-value>)",
         },
         accent: {
-          DEFAULT: "hsl(var(--accent))",
-          foreground: "hsl(var(--accent-foreground))",
+          DEFAULT: "rgb(var(--accent) / <alpha-value>)",
+          foreground: "rgb(var(--accent-foreground) / <alpha-value>)",
         },
         destructive: {
-          DEFAULT: "hsl(var(--destructive))",
-          foreground: "hsl(var(--destructive-foreground))",
+          DEFAULT: "rgb(var(--destructive) / <alpha-value>)",
+          foreground: "rgb(var(--destructive-foreground) / <alpha-value>)",
         },
-        border: "hsl(var(--border))",
-        input: "hsl(var(--input))",
-        ring: "hsl(var(--ring))",
+        border: "rgb(var(--border) / <alpha-value>)",
+        input: "rgb(var(--input) / <alpha-value>)",
+        ring: "rgb(var(--ring) / <alpha-value>)",
         chart: {
           1: "hsl(var(--chart-1))",
           2: "hsl(var(--chart-2))",
@@ -70,7 +89,23 @@ const config = {
       },
     },
   },
-  plugins: [animate],
+  plugins: [
+    animate,
+    plugin(({ addBase, addVariant }) => {
+      // A max-width screen object disables Tailwind 3's arbitrary min-* variants.
+      addVariant("mobile", `@media (max-width: ${layout.mobileMax}px)`);
+      addBase({
+        ":root": {
+          ...Object.fromEntries(
+            Object.entries(semanticPalette).map(([name, hex]) => [`--${name}`, rgbChannels(hex)]),
+          ),
+          "--profile-directory-width": `${layout.profileDirectory}px`,
+          "--note-width": `${layout.note}px`,
+          "--note-wide-width": `${layout.noteWide}px`,
+        },
+      });
+    }),
+  ],
 };
 
 export default config;

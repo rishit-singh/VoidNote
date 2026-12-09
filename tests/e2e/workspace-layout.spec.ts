@@ -127,7 +127,7 @@ for (const viewport of [
   { width: 760, height: 640 },
   { width: 761, height: 640 },
 ]) {
-  test(`overflowing notes paginate within their own scroll region at ${viewport.width}px`, async ({
+  test(`overflowing notes paginate within the single Home scroll region at ${viewport.width}px`, async ({
     page,
     workspace,
   }) => {
@@ -146,6 +146,7 @@ for (const viewport of [
     await page.setViewportSize(viewport);
     await page.goto("/");
     const list = page.getByRole("region", { name: "Notes list", exact: true });
+    const content = page.getByRole("region", { name: "Home content", exact: true });
     await expect(list.getByRole("link")).toHaveCount(35);
     const heading = page.getByRole("heading", { name: "Home", exact: true });
     const create = page.getByRole("button", { name: "New note", exact: true });
@@ -154,16 +155,17 @@ for (const viewport of [
     expect(
       Math.abs(headingBox.y + headingBox.height / 2 - createBox.y - createBox.height / 2),
     ).toBeLessThanOrEqual(4);
-    await wheelOverflow(page, list);
-    await scrollToEnd(list);
+    await wheelOverflow(page, content);
+    await scrollToEnd(content);
+    expect(await list.evaluate((element) => element.scrollTop)).toBe(0);
     const more = list.getByRole("button", { name: "Load more notes", exact: true });
-    // On the stacked home layout the Home content owner also scrolls; the
-    // header and main element still must not move to expose pagination.
+    // Home owns scrolling for notes and the supporting overview; its header
+    // and the main element must not move to expose pagination.
     await more.scrollIntoViewIfNeeded();
     await expect(more).toBeInViewport({ ratio: 1 });
     await more.click();
     await expect(list.getByRole("link")).toHaveCount(36);
-    await scrollToEnd(list);
+    await list.getByRole("link").last().scrollIntoViewIfNeeded();
     await expect(list.getByRole("link").last()).toBeInViewport({ ratio: 1 });
     await expectStationary(heading, headingBox);
     await expectStationary(create, createBox);
@@ -303,7 +305,18 @@ for (const viewport of [
     await expect(page.getByRole("button", { name: "Play audio", exact: true })).toBeEnabled();
     const recorderBox = await box(recorder);
     const tabBarBox = await box(page.getByRole("tablist", { name: "Note content", exact: true }));
-    expect(recorderBox.x).toBeCloseTo(tabBarBox.x, 0);
+    if (viewport.width <= 760) {
+      expect(recorderBox.x).toBe(0);
+      expect(recorderBox.width).toBe(viewport.width);
+      const controls = await box(recorder.locator(":scope > div").first());
+      const inset = await recorder
+        .locator(":scope > div")
+        .first()
+        .evaluate((element) => Number.parseFloat(getComputedStyle(element).paddingLeft));
+      expect(controls.x + inset).toBeCloseTo(tabBarBox.x, 0);
+    } else {
+      expect(recorderBox.x).toBeCloseTo(tabBarBox.x, 0);
+    }
     await wheelOverflow(page, region);
     await scrollToEnd(region);
     const more = transcript.getByRole("button", { name: "Load more", exact: true });

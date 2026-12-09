@@ -280,7 +280,24 @@ test("activity reconnect obtains a fresh lease after the authenticated scope cha
       const parsed = activityChangesInputSchema.parse(input);
       // Authorize the request when received. Its response can finish after the
       // simulated sign-in changes; that does not change the original identity.
-      expect(parsed.workspaceId).toBe(workspace.session?.workspace.id);
+      if (parsed.workspaceId !== workspace.session?.workspace.id) {
+        // Releasing the prior response can wake the old page just before reload.
+        // A request arriving after sign-in must be rejected by the new identity,
+        // not served successfully or mistaken for a client-side scope leak.
+        expect(parsed.workspaceId).toBe(workspaceId);
+        expect(workspace.session?.workspace.id).toBe(otherWorkspaceId);
+        await route.fulfill({
+          status: 403,
+          json: {
+            error: {
+              message: "Workspace access denied.",
+              code: -32003,
+              data: { code: "FORBIDDEN", httpStatus: 403, path: procedure },
+            },
+          },
+        });
+        return;
+      }
       if (parsed.workspaceId === workspaceId) {
         observeOldChanges();
         await oldChangesReleased;

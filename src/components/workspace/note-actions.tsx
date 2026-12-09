@@ -13,6 +13,7 @@ import {
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { useNoteStore } from "@/stores/use-note-store";
+import { projectSaveStatus } from "@/stores/save-status";
 import { useCaptureStore } from "@/stores/use-capture-store";
 import { runEntityAction } from "@/lib/action-toasts";
 
@@ -23,6 +24,9 @@ export function NoteActions({ noteId }: { noteId: string }) {
   const capture = useCaptureStore((s) => s.status);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const saveStatus = edit
+    ? projectSaveStatus({ ...edit, hasPending: edit.pending !== null })
+    : null;
   const active = !["idle", "error"].includes(capture);
   function fresh() {
     const state = useNoteStore.getState();
@@ -57,13 +61,7 @@ export function NoteActions({ noteId }: { noteId: string }) {
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-end gap-3">
         <span role="status" className="text-meta text-muted-foreground">
-          {busy
-            ? "Working…"
-            : edit?.saving || (edit?.dirty && !edit.error)
-              ? "Saving…"
-              : edit?.error || edit?.pending
-                ? "Not saved"
-                : "Saved"}
+          {busy ? "Working…" : (saveStatus?.label ?? "Saved")}
         </span>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>

@@ -5,10 +5,16 @@ export {
   requestSummarySchema,
   summaryAcceptedSchema,
 } from "./commands";
-export type { Citation, EvidencePassage, TranscriptVersion } from "./evidence";
+export type {
+  Citation,
+  EvidencePassage,
+  SummaryCitationIndex,
+  TranscriptVersion,
+} from "./evidence";
 export {
   citationSchema,
   evidencePassageSchema,
+  summaryCitationIndexSchema,
   summaryEvidenceSchema,
   transcriptVersionSchema,
 } from "./evidence";

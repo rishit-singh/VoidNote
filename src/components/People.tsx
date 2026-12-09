@@ -172,7 +172,7 @@ export function People({
           "grid min-h-0",
           editorOnly
             ? "grid-cols-[minmax(0,1fr)]"
-            : "flex-1 overflow-hidden grid-rows-[minmax(0,1fr)] grid-cols-[278px_minmax(0,1fr)] [@media(max-width:1100px)]:grid-cols-[minmax(0,1fr)]",
+            : "flex-1 overflow-hidden grid-rows-[minmax(0,1fr)] grid-cols-[var(--profile-directory-width)_minmax(0,1fr)] [@media(max-width:1100px)]:grid-cols-[minmax(0,1fr)]",
         )}
       >
         {!editorOnly && (
@@ -293,7 +293,7 @@ export function People({
             "vn-content-enter flex min-h-0 min-w-0 flex-col [&>*]:shrink-0 [@media(max-width:1100px)]:group-data-[detail=false]/profiles:hidden",
             editorOnly
               ? "gap-6"
-              : "mx-auto w-[calc(100%_-_48px)] max-w-[762px] overflow-y-auto overscroll-contain pb-6 pt-10 [@media(max-width:1100px)]:pt-1.5",
+              : "mx-auto w-[calc(100%_-_48px)] max-w-profile overflow-y-auto overscroll-contain pb-6 pt-10 [@media(max-width:1100px)]:pt-1.5",
           )}
           data-profile-content
           role="region"

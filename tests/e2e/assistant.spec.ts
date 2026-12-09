@@ -417,7 +417,7 @@ test("Ask opens beside the desktop note and keeps its draft in the mobile panel"
   await composer.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(5, 9, "backward"));
 
   await page.setViewportSize({ width: 390, height: 844 });
-  const mobilePanel = page.getByRole("dialog", { name: "Ask", exact: true });
+  const mobilePanel = page.getByRole("complementary", { name: "Ask about this note", exact: true });
   await expect(mobilePanel).toBeVisible();
   await expect(mobilePanel.getByRole("textbox", { name: "Message Assistant" })).toHaveValue(
     "Keep this question.",
@@ -454,7 +454,7 @@ test("Ask opens beside the desktop note and keeps its draft in the mobile panel"
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(mobilePanel).toBeVisible();
   await expect(composer).not.toBeFocused();
-  await mobilePanel.getByRole("button", { name: "Close", exact: true }).focus();
+  await mobilePanel.getByRole("button", { name: "Close Ask", exact: true }).focus();
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect(page.getByRole("dialog", { name: "Ask", exact: true })).toHaveCount(0);
   await expect(composer).not.toBeFocused();
@@ -463,7 +463,7 @@ test("Ask opens beside the desktop note and keeps its draft in the mobile panel"
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Ask", exact: true }).click();
-  await mobilePanel.getByRole("button", { name: "Close", exact: true }).click();
+  await mobilePanel.getByRole("button", { name: "Close Ask", exact: true }).click();
   await expect(page.getByRole("button", { name: "Ask", exact: true })).toBeFocused();
   expect(state.commands).toHaveLength(0);
 });

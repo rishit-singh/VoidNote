@@ -169,7 +169,7 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
         state.completedReads.push(`result:${summary.jobId}`);
         return;
       }
-      case "/api/summaries.evidence": {
+      case "/api/summaries.citationIndex": {
         state.evidenceReads.push(input.jobId!);
         await state.evidenceGates.get(input.jobId!);
         if (state.failEvidence) return unavailable();
@@ -180,22 +180,7 @@ async function summaryFixture(page: Page, workspace: WorkspaceFixture) {
         await ok({
           snapshotId: state.evidenceSnapshotId ?? input.jobId,
           source,
-          passages: [
-            {
-              evidenceId,
-              segmentId: evidenceId,
-              segmentRevision: 0,
-              attributionRevision: 0,
-              sourceUtteranceId: evidenceId,
-              sequence: 0,
-              orderKey: "",
-              providerTrackId: "SPEAKER_00",
-              assignment: { kind: "unassigned" },
-              text: citation.quote,
-              startSeconds,
-              endSeconds: startSeconds + 4,
-            },
-          ],
+          citations: [{ evidenceId, startSeconds }],
         });
         state.completedReads.push(`evidence:${input.jobId}`);
         return;

@@ -7,6 +7,7 @@ import {
   savedSummarySchema,
   summaryAcceptedSchema,
   summaryEvidenceSchema,
+  summaryCitationIndexSchema,
   summaryHistoryInputSchema,
   summaryHistorySchema,
   summaryOverviewInputSchema,
@@ -145,6 +146,12 @@ export const appRouter = router({
       .input(scope.extend({ jobId: idSchema }))
       .output(summaryEvidenceSchema)
       .query(({ ctx, input }) => summary.read.evidence({ ...input, principal: ctx.principal })),
+    citationIndex: procedure
+      .input(scope.extend({ jobId: idSchema }).strict())
+      .output(summaryCitationIndexSchema)
+      .query(({ ctx, input }) =>
+        summary.read.citationIndex({ ...input, principal: ctx.principal }),
+      ),
     request: procedure
       .input(scope.extend({ command: requestSummarySchema }))
       .output(summaryAcceptedSchema)

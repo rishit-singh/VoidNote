@@ -8,11 +8,11 @@ const inputVariants = cva("", {
     variant: {
       default: "text-base md:text-sm",
       search:
-        "h-full rounded-none border-0 p-0 text-vn-text shadow-none [font:inherit] placeholder:text-vn-muted placeholder:opacity-100 focus-visible:!outline-none focus-visible:!shadow-none",
+        "h-full rounded-none border-0 p-0 text-control text-vn-text shadow-none placeholder:text-vn-muted placeholder:opacity-100 focus-visible:!outline-none focus-visible:!shadow-none",
       title:
         "h-auto min-h-0 w-[min(100%,720px)] border-0 p-0 text-title text-vn-text shadow-none outline-0 placeholder:text-vn-text placeholder:opacity-100 [@media(max-width:760px)]:text-[21px]",
       noteTitle:
-        "h-auto min-h-0 w-full border-0 p-0 text-[24px] font-medium leading-[32px] text-vn-text shadow-none outline-0 placeholder:text-vn-text placeholder:opacity-100 [@media(max-width:760px)]:text-[22px] [@media(max-width:760px)]:leading-[30px]",
+        "h-auto min-h-0 w-full border-0 p-0 font-mono text-[24px] font-medium leading-[34px] tracking-[-0.03em] text-vn-text shadow-none outline-0 placeholder:text-vn-text placeholder:opacity-100 mobile:text-[22px] mobile:leading-[30px]",
       workspace:
         "rounded-[3px] border-vn-stroke px-3 py-2.5 text-vn-text [font:inherit] focus-visible:!outline focus-visible:!outline-1 focus-visible:!outline-offset-2 focus-visible:!outline-vn-stroke-strong",
       signin: "border-vn-stroke text-vn-text [font:inherit]",

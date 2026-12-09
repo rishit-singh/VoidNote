@@ -144,6 +144,14 @@ for (const failure of ["initialize", "legacy-initialize", "upload", "committed-u
         request.method() === "PUT"
       ) {
         await route.continue({ url: uploadReceiver.url });
+      } else if (
+        recording?.status === "ready" &&
+        recording.workspaceId === workspaceId &&
+        recording.noteId === note.id &&
+        path === `/recordings/${recording.id}/audio` &&
+        request.method() === "GET"
+      ) {
+        await route.fulfill({ contentType: recording.mimeType, body: bytes });
       } else if (path === "/processing" && request.method() === "POST" && recording) {
         expect(request.postDataJSON()).toEqual({ id: recording.id, recordingId: recording.id });
         submissions += 1;
@@ -220,8 +228,8 @@ for (const failure of ["initialize", "legacy-initialize", "upload", "committed-u
         }
       };
     });
-    // The lost response is established above. Drain unrelated shell requests
-    // before reloading to exercise durable upload recovery.
+    // The lost response has already established the uncertain outcome. Settle
+    // unrelated reads/subscription attempts before restarting the document.
     await page.waitForLoadState("networkidle", { timeout: 10_000 });
     await page.reload();
     await expect.poll(() => submissions).toBe(1);

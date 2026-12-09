@@ -42,12 +42,25 @@ async function evidence(input: JobInput) {
   return { snapshotId: context.snapshotId, source: context.source, passages: context.passages };
 }
 
+async function citationIndex(input: JobInput) {
+  const snapshot = await evidence(input);
+
+  return {
+    snapshotId: snapshot.snapshotId,
+    source: snapshot.source,
+    citations: snapshot.passages.map(({ evidenceId, startSeconds }) => ({
+      evidenceId,
+      startSeconds,
+    })),
+  };
+}
+
 function researchStatus(input: SummaryScope & { summaryId: string }) {
   return withDatabase((db) =>
     readSummaryResearchStatus(db, input.principal, input.workspaceId, input.summaryId),
   );
 }
 
-const read = { overview, history, status, result, evidence, researchStatus };
+const read = { overview, history, status, result, evidence, citationIndex, researchStatus };
 
 export default read;

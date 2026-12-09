@@ -50,3 +50,18 @@ Phone status bars and home indicators are canvas scaffolding, not web controls.
 - Matching visual states were inspected in authenticated staging before the
   changes and in Chromium fixtures against the built Worker afterward.
   The fixtures exercise layout and interaction without submitting provider work.
+
+## December 7 implementation record
+
+Current candidate delivery status is tracked separately in
+[`docs/2026-12-07-paper-components-and-state.md`](../../../docs/2026-12-07-paper-components-and-state.md).
+The Paper reference was reopened during integration and its token hash remained
+`811c9dc5`. Main-reported local checks and production Worker build/package pass.
+Final browser evidence includes Home at desktop/mobile, navigation at
+1440/1024/390, reduced-motion research dialog, desktop Ask, and no Activity
+overlap at 1024px. The full rerun had a known baseline WebKit direct-reload
+failure; an installed-Chrome short-height Ask assertion was corrected. After
+the final CSS rebuild, 53 affected Chromium tests and 10 installed-Chrome tests
+passed. Three additional Ask checks saved desktop/mobile/short-height frames.
+These are fixture-backed built-Worker checks on `ui/paper-components-state`
+from base `42a41b0`, not authenticated hosted or real-provider acceptance.

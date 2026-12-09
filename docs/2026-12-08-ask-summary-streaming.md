@@ -246,6 +246,23 @@ repeats (six passes). All upload cases passed in the integrated run, including
 WebKit; the earlier quiet-socket candidate also passed 36 repeated upload cases.
 Focused lint/format passed. No additional paid model turn was submitted.
 
+### Successful staging delivery — December 9
+
+[Staging run 48212928947](https://github.com/rishit-singh/VoidNote/actions/runs/48212928947)
+deployed commit `f94a593fd423cd90ca3ab1c428cd4fa57bdd53a5` after all gates
+passed: source checks, 415 Worker tests (one skipped), 892 database tests,
+54 auth tests, staging build/packaging and 259 browser cases. Migration and the
+health smoke test succeeded.
+
+- Cloudflare version: `38fca7f2-53f5-4059-8db2-acb62f3d434f`.
+- Cloudflare deployment: `bb0aa873-c1bf-4d1b-beaa-4a9fa07d5818`, serving 100%
+  of traffic, independently confirmed through the deployment API.
+- Health: `status: "ok"`, request `2e1617e1-5e44-49e3-a4c5-542baac82254`.
+- URL: https://voidnote-staging.rsrishitsingh.workers.dev.
+
+This supersedes the pending-delivery status above. Hosted paid-provider and
+saved-podcast acceptance below remain separate and outstanding.
+
 ## Remaining hosted acceptance
 
 The saved podcast's Summary is stale after correction/Undo advanced its source

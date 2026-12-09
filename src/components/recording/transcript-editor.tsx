@@ -20,22 +20,11 @@ import { SpeechSelection, estimatedRange, type SpeechRange } from "./speech-sele
 import { playAudioRange, stopAudioRange } from "@/stores/use-audio-playback-store";
 import { groupTranscriptPassages } from "@/lib/transcript-passages";
 import { TranscriptDownload } from "./transcript-download";
+import { transcriptSpeaker as identity, transcriptTimestamp } from "@/lib/transcript";
 
-export const transcriptTimestamp = (seconds: number) =>
-  `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60)
-    .toString()
-    .padStart(2, "0")}`;
-const identity = (turn: CorrectedTurn) =>
-  turn.assignment.kind === "unknown"
-    ? "Unknown speaker"
-    : turn.assignment.kind === "person"
-      ? (turn.personName ?? "Speaker")
-      : turn.speakerLabel.replace(
-          /^SPEAKER_0*(\d+)$/i,
-          (_, number: string) => `Speaker ${Number(number) + 1}`,
-        );
 type Props = {
   noteId: string;
+  title: string;
   runId: string;
   onSeek?: ((seconds: number, recordingId: string) => void) | undefined;
 };
@@ -49,7 +38,7 @@ export function TranscriptEditor(props: Props) {
     />
   ) : null;
 }
-function ScopedTranscriptEditor({ noteId, runId, onSeek }: Props) {
+function ScopedTranscriptEditor({ noteId, title, runId, onSeek }: Props) {
   const api = useTranscriptCorrections(noteId, runId);
   const passages = useMemo(() => groupTranscriptPassages(api.turns), [api.turns]);
   const reducedMotion = useReducedMotion();
@@ -124,7 +113,7 @@ function ScopedTranscriptEditor({ noteId, runId, onSeek }: Props) {
       aria-label="Corrected transcript"
       className="flex min-w-0 flex-col gap-4"
     >
-      <TranscriptDownload noteId={noteId} runId={runId} disabled={locked} />
+      <TranscriptDownload noteId={noteId} title={title} runId={runId} disabled={locked} />
       {!editing && recovery}
       {api.receipt && !api.pending && (
         <div role="status" className="flex items-center gap-2 text-meta text-muted-foreground">

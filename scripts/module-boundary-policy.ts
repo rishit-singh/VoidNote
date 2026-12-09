@@ -38,6 +38,7 @@ export const moduleBoundaries: readonly ModuleBoundary[] = [
   },
   { root: "src/db/analysis", publicFiles: ["index.ts"] },
   { root: "src/db/assistant", publicFiles: ["index.ts"] },
+  { root: "src/lib/transcript", publicFiles: ["index.ts"] },
 ];
 
 // Rows default to an ordinary runtime import. Paths are resolved repo-relative

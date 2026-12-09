@@ -246,6 +246,7 @@ export function NoteEditor({
               {!!note.revision && (
                 <ProcessingPanel
                   noteId={note.id}
+                  title={note.title}
                   onSeek={(seconds, recordingId) => {
                     const player = useAudioPlaybackStore.getState();
                     void player

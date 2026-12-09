@@ -40,6 +40,12 @@ async function fixture(page: Page, workspace: WorkspaceFixture) {
   });
   const state = {
     items: [original],
+    generation: 1,
+    pageSize: 100,
+    pageCursors: [] as Array<string | null>,
+    beforePage: null as ((cursor: string | null) => Promise<void>) | null,
+    failNextPage: false,
+    repeatCursor: false,
     commands: [] as CorrectionCommand[],
     failure: null as "lost" | "conflict" | null,
     delay: null as Promise<void> | null,
@@ -164,9 +170,27 @@ async function fixture(page: Page, workspace: WorkspaceFixture) {
     }
     if (!path.endsWith("/corrections")) return route.fallback();
     if (route.request().method() === "GET") {
-      const items = structuredClone(state.items);
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      state.pageCursors.push(cursor);
+      await state.beforePage?.(cursor);
+      if (cursor && state.failNextPage) {
+        state.failNextPage = false;
+        return route.fulfill({
+          status: 503,
+          json: { error: "Transcript temporarily unavailable." },
+        });
+      }
+      const start = Number(cursor ?? 0);
+      const items = structuredClone(state.items.slice(start, start + state.pageSize));
+      const generation = state.generation;
+      const nextCursor =
+        state.repeatCursor && cursor
+          ? cursor
+          : start + items.length < state.items.length
+            ? String(start + items.length)
+            : null;
       if (state.delay) await state.delay;
-      return route.fulfill({ json: { items, nextCursor: null } });
+      return route.fulfill({ json: { items, generation, nextCursor } });
     }
     const command = correctionCommandSchema.parse(route.request().postDataJSON());
     state.commands.push(command);
@@ -273,6 +297,7 @@ async function fixture(page: Page, workspace: WorkspaceFixture) {
       });
     }
     after.set(receipt.id, structuredClone(state.items));
+    state.generation += 1;
     receipts.set(command.commandId, receipt);
     if (state.failure === "lost") {
       state.failure = null;
@@ -689,15 +714,181 @@ test("demo: grouped passage assigns all segments and downloads Markdown", async 
   const command = f.state.commands[0];
   expect(command?.kind).toBe("assign");
   if (command?.kind === "assign") expect(command.targets).toHaveLength(2);
-  test.skip(
-    (await page.getByRole("button", { name: "Download Markdown" }).count()) === 0,
-    "Markdown export requires NEXT_PUBLIC_TRANSCRIPT_MARKDOWN_EXPORT=true at build time.",
-  );
   const downloadEvent = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download Markdown" }).click();
+  await page.getByRole("button", { name: "Download transcript" }).click();
   const download = await downloadEvent;
   const content = await readFile(await download.path(), "utf8");
   expect(download.suggestedFilename()).toMatch(/\.md$/);
   expect(content).toContain("Alex Rivera");
   expect(content).toContain("conversation continues");
+  expect(download.suggestedFilename()).toBe("Speaker workshop - transcript.md");
+
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.getByText("Undone", { exact: true })).toBeVisible();
+  const undoDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download transcript" }).click();
+  const undone = await readFile(await (await undoDownload).path(), "utf8");
+  expect(undone).toContain("Speaker 1");
+  expect(undone).not.toContain("Alex Rivera");
+});
+
+function addExportTurns(state: Awaited<ReturnType<typeof fixture>>["state"], count: number) {
+  const original = state.items[0]!;
+  state.items = Array.from({ length: count }, (_, sequence) => ({
+    ...original,
+    id: randomUUID(),
+    sourceUtteranceId: randomUUID(),
+    sequence,
+    startSeconds: sequence,
+    endSeconds: sequence + 1,
+    text: `Passage ${sequence}.`,
+  }));
+}
+
+for (const viewport of [
+  { width: 390, height: 844 },
+  { width: 1440, height: 900 },
+]) {
+  test(`Markdown export downloads every page without loading the editor at ${viewport.width}px`, async ({
+    page,
+    workspace,
+  }, testInfo) => {
+    await page.setViewportSize(viewport);
+    const f = await fixture(page, workspace);
+    addExportTurns(f.state, 109);
+    f.state.items[108]!.text = "Final words — café. Well-formatted, human-readable!";
+    await page.goto(`/notes/${f.note.id}`);
+    const button = page.getByRole("button", { name: "Download transcript" });
+    await expect(button).toBeEnabled();
+    if (viewport.width > 1000) {
+      await page.route("**/api/assistant.availability?*", (route) =>
+        route.fulfill({ json: { result: { data: { enabled: false, reason: "Fixture" } } } }),
+      );
+      await page.route("**/api/assistant.threads?*", (route) =>
+        route.fulfill({ json: { result: { data: [] } } }),
+      );
+      await page.getByRole("button", { name: "Ask", exact: true }).click();
+      await expect(page.locator("#note-ask-panel")).toBeVisible();
+    }
+    expect(f.state.pageCursors).toEqual([null]);
+    await expect(page.getByRole("button", { name: "Load more", exact: true })).toBeVisible();
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.state.beforePage = async () => held;
+    const downloadEvent = page.waitForEvent("download");
+    await button.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("button", { name: "Preparing Markdown…" })).toBeDisabled();
+    await expect.poll(() => f.state.pageCursors.length).toBe(2);
+    release();
+    const download = await downloadEvent;
+    const content = await readFile(await download.path(), "utf8");
+    expect(download.suggestedFilename()).toBe("Speaker workshop - transcript.md");
+    expect(content).toContain("# Speaker workshop — Transcript");
+    expect(content).toContain("**0:00–1:49 · Speaker 1**");
+    expect(content.match(/Passage 99\./g)).toHaveLength(1);
+    expect(content).toContain("Passage 99. Passage 100.");
+    expect(content).toContain("Final words — café. Well-formatted, human-readable!");
+    expect(f.state.pageCursors).toEqual([null, null, "100"]);
+    await expect(page.getByRole("button", { name: "Load more", exact: true })).toBeVisible();
+    await expect(page.getByRole("list", { name: "Timestamped transcript" })).not.toContainText(
+      "Final words",
+    );
+    const bounds = await button.boundingBox();
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(viewport.width);
+    const contentBounds = await page.getByRole("region", { name: "Note content" }).boundingBox();
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(contentBounds!.x + contentBounds!.width);
+    if (viewport.width < 760) expect(bounds!.height).toBeGreaterThanOrEqual(44);
+    await page.screenshot({ path: testInfo.outputPath("transcript-download.png") });
+  });
+}
+
+for (const failure of ["changed", "unavailable", "repeated-cursor"] as const) {
+  test(`Markdown export rejects ${failure} pages and retries from the beginning`, async ({
+    page,
+    workspace,
+  }) => {
+    const f = await fixture(page, workspace);
+    addExportTurns(f.state, 5);
+    f.state.pageSize = 2;
+    await page.goto(`/notes/${f.note.id}`);
+    const button = page.getByRole("button", { name: "Download transcript" });
+    await expect(button).toBeEnabled();
+    const downloads: string[] = [];
+    page.on("download", (download) => downloads.push(download.suggestedFilename()));
+    f.state.beforePage = (cursor) => {
+      if (cursor && failure === "changed") f.state.generation += 1;
+      return Promise.resolve();
+    };
+    f.state.failNextPage = failure === "unavailable";
+    f.state.repeatCursor = failure === "repeated-cursor";
+    await button.click();
+    await expect(
+      page.getByRole("tabpanel", { name: "Transcript" }).getByRole("alert"),
+    ).toContainText(
+      failure === "changed"
+        ? "transcript changed"
+        : failure === "repeated-cursor"
+          ? "full transcript"
+          : "temporarily unavailable",
+    );
+    expect(downloads).toHaveLength(0);
+    f.state.beforePage = null;
+    f.state.repeatCursor = false;
+    const retryStart = f.state.pageCursors.length;
+    const downloadEvent = page.waitForEvent("download");
+    await button.click();
+    const content = await readFile(await (await downloadEvent).path(), "utf8");
+    expect(content).toContain("Passage 4.");
+    expect(f.state.pageCursors.slice(retryStart)).toEqual([null, "2", "4"]);
+    expect(downloads).toHaveLength(1);
+  });
+}
+
+for (const leave of ["navigate", "sign out"] as const) {
+  test(`${leave} cancels a pending Markdown download`, async ({ page, workspace }) => {
+    const f = await fixture(page, workspace);
+    const other = workspace.seedNote({ title: "Another note" });
+    await page.goto(`/notes/${f.note.id}`);
+    const button = page.getByRole("button", { name: "Download transcript" });
+    await expect(button).toBeEnabled();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.state.beforePage = async () => held;
+    const downloads: string[] = [];
+    page.on("download", (download) => downloads.push(download.suggestedFilename()));
+    await button.click();
+    await expect.poll(() => f.state.pageCursors.length).toBe(2);
+    const aborted = page.waitForEvent("requestfailed", (request) =>
+      request.url().includes("/corrections"),
+    );
+    if (leave === "navigate") {
+      await page.getByRole("link", { name: "Another note" }).click();
+      await expect(page).toHaveURL(new RegExp(other.id));
+    } else {
+      await page.getByRole("button", { name: "Sign out", exact: true }).click();
+      await expect(page.getByRole("button", { name: "Download transcript" })).toHaveCount(0);
+    }
+    release();
+    await aborted;
+    expect(downloads).toHaveLength(0);
+  });
+}
+
+test("empty finalized transcripts explain why there is nothing to download", async ({
+  page,
+  workspace,
+}) => {
+  const f = await fixture(page, workspace);
+  f.state.items = [];
+  await page.goto(`/notes/${f.note.id}`);
+  await page.getByRole("button", { name: "Download transcript" }).click();
+  await expect(page.getByRole("tabpanel", { name: "Transcript" }).getByRole("alert")).toContainText(
+    "no speech to download",
+  );
 });

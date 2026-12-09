@@ -506,6 +506,7 @@ export function createTranscriptCorrectionRepository(db: Database) {
             text: passage.text,
           }));
           return {
+            generation: run.transcriptGeneration,
             items,
             // Group only this page and keep the existing response byte budget.
             ...(bytes + Buffer.byteLength(JSON.stringify(passages)) <= MAX_PAGE_BYTES

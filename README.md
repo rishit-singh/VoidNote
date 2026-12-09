@@ -28,8 +28,8 @@
   reloadable timestamps connected to the persistent player.
 - Immediate speaker assignment, inline speaker creation, visual speech selection,
   bounded selection replay and conflict-safe undo.
-- Optional Markdown transcript download: build with
-  `NEXT_PUBLIC_TRANSCRIPT_MARKDOWN_EXPORT=true` to show Download Markdown.
+- Download complete, corrected transcripts as readable Markdown, with speaker
+  names, timestamps, and the note title.
 
 Audio is saved locally first. Stopping capture or importing a file automatically
 uploads a private remote copy and starts transcription and diarization. Capture

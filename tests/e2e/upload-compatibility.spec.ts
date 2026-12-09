@@ -1,9 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test as base, expect, timestamp, workspaceId } from "./workspace-fixture";
 import type { LocalRecordingSession } from "../../src/lib/recording-schemas";
+import {
+  ACTIVITY_PROTOCOL,
+  ACTIVITY_TICKET_MS,
+  activityScopeSchema,
+  activitySubscriptionSchema,
+} from "../../src/contracts/activity";
 import {
   recordingInputSchema,
   type RemoteRecording,
@@ -70,6 +76,41 @@ const test = base.extend<{ uploadReceiver: UploadReceiver }>({
       if (browserName === "webkit") await rm(profile, { recursive: true, force: true });
     }
   },
+});
+
+test.beforeEach(async ({ page, workspace }) => {
+  // Keep unrelated activity healthy during upload/reload recovery. The default
+  // fixture's synthetic 503 starts retry timers that can race document teardown
+  // in WebKit even after networkidle. Exercise the normal local socket path.
+  const tickets = new Set<string>();
+  await page.route("**/api/activity.subscribe", async (route) => {
+    const request = route.request();
+    expect(request.method()).toBe("POST");
+    const input = activityScopeSchema.parse(request.postDataJSON());
+    const session = workspace.session;
+    if (!session) throw new Error("Upload fixture requires an authenticated session.");
+    expect(input.workspaceId).toBe(session.workspace.id);
+    const ticket = randomBytes(32).toString("hex");
+    tickets.add(ticket);
+    const lease = activitySubscriptionSchema.parse({
+      workspaceId: session.workspace.id,
+      userId: session.user.id,
+      ticket,
+      expiresAt: Date.now() + ACTIVITY_TICKET_MS,
+    });
+    await route.fulfill({ json: { result: { data: lease } } });
+  });
+  await page.routeWebSocket(/\/api\/activity\/output\?/, (socket) => {
+    const url = new URL(socket.url());
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      workspaceId: workspace.session?.workspace.id,
+      userId: workspace.session?.user.id,
+    });
+    const [protocol, ticket] = socket.protocols();
+    expect(socket.protocols()).toHaveLength(2);
+    expect(protocol).toBe(ACTIVITY_PROTOCOL);
+    expect(tickets.delete(ticket!)).toBe(true);
+  });
 });
 
 for (const failure of ["initialize", "legacy-initialize", "upload", "committed-upload"] as const) {
@@ -228,9 +269,6 @@ for (const failure of ["initialize", "legacy-initialize", "upload", "committed-u
         }
       };
     });
-    // The lost response has already established the uncertain outcome. Settle
-    // unrelated reads/subscription attempts before restarting the document.
-    await page.waitForLoadState("networkidle", { timeout: 10_000 });
     await page.reload();
     await expect.poll(() => submissions).toBe(1);
     expect(initializations).toBe(2);

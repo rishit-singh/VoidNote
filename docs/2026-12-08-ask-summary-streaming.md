@@ -178,9 +178,9 @@ preserves valid sibling results.
 
 ## Delivery
 
-Commit and staging delivery are now authorized. Staging currently runs
+Commit and staging delivery are authorized. At delivery start, staging ran
 `9aafdbe92e3431f41e678dcadb9d97e3157abada`, containing newer Paper UI changes.
-Delivery will integrate that deployed baseline so the Ask update preserves it.
+The candidate integrates that deployed baseline so the Ask update preserves it.
 The GitHub Staging workflow remains the migration/deployment owner.
 
 The compact citation-index transport from that baseline is retained at
@@ -207,6 +207,44 @@ rejects a late old-workspace request with 403, retaining exact old/new scope,
 fresh-ticket and socket-closure assertions. Both activity scenarios passed the
 focused rerun, and independent review accepted that boundary. Other passed
 browser evidence is retained; no product code changed for this correction.
+
+Ask was committed as `b643cc3`; the deployed UI integration was committed and
+pushed as `bae58241337ed6d8865337927badddd744a16c92`. Staging workflow
+[48208674270](https://github.com/rishit-singh/VoidNote/actions/runs/48208674270)
+passed source checks, Worker/database/auth tests, build and packaging, then
+stopped before migration/deployment: 248 browser cases passed, two WebKit upload
+reload cases failed, and one was skipped. Both failures were browser errors from
+the shared fixture's synthetic activity-subscription 503 retry during reload;
+the upload metadata, bytes and submission assertions passed.
+
+The upload suite now supplies a scoped, schema-validated local activity lease and
+quiet socket, preserving strict browser-error and upload assertions. This replaces
+the ineffective network-idle wait: network quiet cannot rule out a scheduled
+retry. Independent review accepted this suite-local correction. No database or
+product path is changed.
+
+A delivery-state recheck found transcript export already deployed at
+`cbe45328977677baf0f9ce50e2aa1f61e5bfb26b` (staging run `48202976911`,
+Cloudflare version `3acc51ef-39c2-48a8-b33e-0e125123dbed`). That baseline is
+merged to preserve Download transcript. The repository merge retains the current
+shared-lock reader and exclusive materialization fallback, adding only
+`generation: run.transcriptGeneration` to each page under its existing lock.
+Download → `loadTranscriptExport` → authorized `transcripts.page` still uses
+one sequential call per at-most-100-turn, byte-bounded page, ordered by
+`(sequence, order_key, id)` within the active workspace/run scope. This merge adds
+no SQL, index or persistence; the existing active-page index remains applicable.
+The generation projection and complete-file checks are verified through the
+incoming database, formatter and browser cases.
+
+Integrated source checks, all 25 transcript database cases, six Markdown cases,
+staging build and packaging passed. The targeted Ask/transcript/upload browser run
+passed 44 cases and exposed one cancellation-test ordering race: it released a
+held response after DOM removal but before React effect cleanup. The fixture now
+waits for the original request's cancellation before releasing it, preserving the
+abort and no-download assertions. Both navigation/sign-out cases passed three
+repeats (six passes). All upload cases passed in the integrated run, including
+WebKit; the earlier quiet-socket candidate also passed 36 repeated upload cases.
+Focused lint/format passed. No additional paid model turn was submitted.
 
 ## Remaining hosted acceptance
 

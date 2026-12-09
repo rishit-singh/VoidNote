@@ -4,59 +4,28 @@ import { useEffect, useRef, useState } from "react";
 import { Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { type CorrectedTurn } from "@/contracts/transcript-corrections";
-import { getQueryRuntime } from "@/lib/query-runtime";
+import { createTranscriptMarkdown } from "@/lib/transcript";
+import { loadTranscriptExport } from "@/queries/transcript-export";
 import { useNoteStore } from "@/stores/use-note-store";
 
 type Props = {
   noteId: string;
+  title: string;
   runId: string;
   disabled?: boolean;
 };
 
-const escapeMarkdown = (value: string) => value.replace(/([\\`*_{}[\]<>()#+.!|~>-])/g, "\\$1");
-const timestamp = (seconds: number) =>
-  `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60)
-    .toString()
-    .padStart(2, "0")}`;
-
-function markdown(turns: CorrectedTurn[]) {
-  return [
-    "# Transcript",
-    ...turns.map((turn) => {
-      const speaker =
-        turn.assignment.kind === "unknown"
-          ? `Unknown speaker (${turn.speakerLabel})`
-          : turn.assignment.kind === "person"
-            ? `${turn.personName ?? "Speaker"} (${turn.speakerLabel})`
-            : turn.speakerLabel;
-      return `## ${timestamp(turn.startSeconds)}–${timestamp(turn.endSeconds)} · ${escapeMarkdown(speaker)}\n\n${escapeMarkdown(turn.text)}`;
-    }),
-    "",
-  ].join("\n\n");
-}
-
-export function TranscriptDownload(props: Props) {
-  const session = useNoteStore((state) => state.session);
-  const epoch = useNoteStore((state) => state.epoch);
-  if (process.env.NEXT_PUBLIC_TRANSCRIPT_MARKDOWN_EXPORT !== "true" || !session) return null;
-  return (
-    <ScopedTranscriptDownload
-      key={`${epoch}:${session.user.id}:${session.workspace.id}:${props.noteId}:${props.runId}`}
-      {...props}
-    />
-  );
-}
-
-function ScopedTranscriptDownload({ noteId, runId, disabled }: Props) {
+/** The transcript editor owns the keyed account/workspace/note/run lifetime. */
+export function TranscriptDownload({ noteId, title, runId, disabled }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(false);
-  const inFlight = useRef(false);
+  const inFlight = useRef<AbortController | null>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      inFlight.current?.abort();
     };
   }, []);
 
@@ -73,38 +42,22 @@ function ScopedTranscriptDownload({ noteId, runId, disabled }: Props) {
         current.session?.workspace.id === session.workspace.id
       );
     };
-    inFlight.current = true;
+    const controller = new AbortController();
+    inFlight.current = controller;
     setBusy(true);
     setError(null);
     try {
-      const runtime = getQueryRuntime();
-      const turns: CorrectedTurn[] = [];
-      const seen = new Set<string>();
-      let cursor: string | null = null;
-      do {
-        if (!owned()) return;
-        const page: { items: CorrectedTurn[]; nextCursor: string | null } =
-          await runtime.queryClient.fetchQuery(
-            runtime.trpc.transcripts.page.queryOptions(
-              { workspaceId: session.workspace.id, noteId, runId, ...(cursor ? { cursor } : {}) },
-              { staleTime: 0, trpc: { abortOnUnmount: true } },
-            ),
-          );
-        if (!owned()) return;
-        turns.push(...page.items);
-        cursor = page.nextCursor;
-        if (cursor !== null) {
-          if (seen.has(cursor))
-            throw new Error("Could not load the full transcript. Please retry.");
-          seen.add(cursor);
-        }
-      } while (cursor !== null);
-      const blob = new Blob([markdown(turns)], { type: "text/markdown;charset=utf-8" });
+      const turns = await loadTranscriptExport(
+        { workspaceId: session.workspace.id, noteId, runId },
+        controller.signal,
+      );
       if (!owned()) return;
+      const documentContent = createTranscriptMarkdown({ title, turns });
+      const blob = new Blob([documentContent.markdown], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `transcript-${noteId.replace(/[^a-zA-Z0-9_-]/g, "_")}.md`;
+      link.download = documentContent.filename;
       document.body.appendChild(link);
       try {
         if (owned()) link.click();
@@ -116,7 +69,7 @@ function ScopedTranscriptDownload({ noteId, runId, disabled }: Props) {
       if (owned())
         setError(failure instanceof Error ? failure.message : "Could not download transcript.");
     } finally {
-      inFlight.current = false;
+      inFlight.current = null;
       if (owned()) setBusy(false);
     }
   }
@@ -127,12 +80,14 @@ function ScopedTranscriptDownload({ noteId, runId, disabled }: Props) {
         type="button"
         variant="outline"
         size="sm"
+        className="max-w-full [@media(max-width:760px)]:min-h-11"
+        title="Download transcript as Markdown (.md)"
         disabled={disabled || busy}
         aria-busy={busy}
         onClick={() => void download()}
       >
         <Download data-icon="inline-start" aria-hidden="true" />
-        {busy ? "Preparing Markdown…" : "Download Markdown"}
+        <span aria-live="polite">{busy ? "Preparing Markdown…" : "Download transcript"}</span>
       </Button>
       {error && (
         <Alert variant="destructive">

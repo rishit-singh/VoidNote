@@ -115,6 +115,24 @@ function spansFrom(capture: Capture) {
   );
 }
 
+void test("Summary publication exposes the exact bounded rejection reason", async (t) => {
+  const worker = startWorker({ token });
+  t.after(() => worker.mf.dispose());
+  const response = await worker.mf.dispatchFetch("https://app.test/validation");
+  assert.deepEqual(await response.json(), { outcome: "domain-error" });
+  const capture = worker.captures[0]!;
+  assert.doesNotMatch(capture.body, /PRIVATE|pinned prose word limit/);
+  const span = spansFrom(capture)[0]!;
+  const fields = Object.fromEntries(
+    (span.attributes as Array<{ key: string; value: { stringValue?: string } }>).map(
+      ({ key, value }) => [key, value.stringValue],
+    ),
+  );
+  assert.equal(fields["voidnote.validation.reason"], "compression");
+  assert.equal(fields["error.type"], "SummaryOutputValidationError");
+  assert.equal(fields["voidnote.outcome"], "error");
+});
+
 void test("exports independent OTLP Summary spans with safe correlation and usage fields", async (t) => {
   const worker = startWorker({ token });
   t.after(async () => {

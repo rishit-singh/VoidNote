@@ -9,16 +9,11 @@ import {
   assistantOutputFrameSchema,
   assistantOutputLeaseSchema,
   type AssistantOutputScope,
-  type AssistantTurn,
 } from "@/contracts/assistant";
 import { ApiError, asApiError } from "@/lib/api-error";
 import { getQueryRuntime } from "@/lib/query-runtime";
 import { reportDiagnostic } from "@/telemetry/diagnostics";
-import {
-  isAssistantTurnActive,
-  refreshAssistantOutput,
-  requestAssistantThreadOutputLease,
-} from "@/queries/assistant";
+import { refreshAssistantOutput, requestAssistantThreadOutputLease } from "@/queries/assistant";
 import { assistantOutputOwner } from "@/queries/assistant-output";
 
 const outputPolicy = {
@@ -262,20 +257,19 @@ export function useAssistantOutput({
   workspaceId,
   noteId,
   threadId,
-  activeTurn,
+  turnId,
   disabled,
 }: {
   workspaceId: string;
   noteId: string | null;
   threadId: string;
-  activeTurn: AssistantTurn | null | undefined;
+  turnId: string | undefined;
   disabled: boolean;
 }) {
   const runtime = getQueryRuntime();
-  const turnId = activeTurn?.id;
   const verifiedThread = runtime.queryClient
     .getQueryData(runtime.trpc.assistant.threads.queryKey({ workspaceId, noteId }))
-    ?.some((thread) => thread.id === threadId);
+    ?.some((thread) => thread.id === threadId && thread.noteId === noteId);
   const threadScope = useMemo(
     () =>
       !disabled && verifiedThread && runtime.identity?.workspaceId === workspaceId
@@ -340,5 +334,8 @@ export function useAssistantOutput({
     () => (owner && turnId ? owner.text(turnId) : null),
     () => null,
   );
-  return owner && turnId && isAssistantTurnActive(activeTurn) ? text : null;
+  // The panel selects the exact pending/accepted/history turn. History can lag
+  // native output, and succeeded text stays provisional until its saved message
+  // replaces it. The verified thread and runtime identity still gate the socket.
+  return { text, firstTextReceivedAt: owner?.firstTextReceivedAt(turnId) ?? null };
 }

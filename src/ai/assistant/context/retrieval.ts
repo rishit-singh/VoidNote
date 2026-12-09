@@ -15,6 +15,13 @@ import { withJobDatabase } from "../../jobs";
 import { assistantModelEvidence } from "./evidence";
 import { contactResearchFacts } from "./research-facts";
 
+export {
+  selectAssistantAnnotations,
+  selectAssistantSummary,
+  selectAssistantSummaryEvidence,
+  selectedAssistantPage,
+} from "./summary";
+
 type Environment = { HYPERDRIVE: { connectionString: string } };
 
 export const ASSISTANT_TRANSCRIPT_PAGE_SIZE = 100;
@@ -182,7 +189,7 @@ export function createAssistantReaders(
       };
     },
 
-    async getContacts(ids: string[], groups: string[]) {
+    async getContacts(ids: string[], groups: string[], researchDiscoveryOnly = false) {
       const contacts = await withJobDatabase(env, (db) =>
         createContactRepository(db).getMany(principal, workspaceId, ids),
       );
@@ -202,11 +209,15 @@ export function createAssistantReaders(
 
           research.set(
             person.personId,
-            contactResearchFacts(history, {
-              personId: person.personId,
-              person: person.personRevision,
-              contact: person.revision,
-            }),
+            contactResearchFacts(
+              history,
+              {
+                personId: person.personId,
+                person: person.personRevision,
+                contact: person.revision,
+              },
+              researchDiscoveryOnly,
+            ),
           );
         }
       }

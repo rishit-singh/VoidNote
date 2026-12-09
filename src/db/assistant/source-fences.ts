@@ -1,8 +1,14 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { summaryResearchTargetsSchema } from "../../contracts/analysis/research-targets";
-import type { AssistantSource } from "../../contracts/assistant";
+import {
+  ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
+  type AssistantSource,
+  type AssistantSourceClosure,
+  assistantSourceIdentity,
+  assistantSourceSchema,
+} from "../../contracts/assistant";
 import { researchSummaryOriginSchema } from "../../contracts/research/runs";
 import { type Principal, WorkspaceError } from "../../contracts/workspace";
 import { enrichOperation } from "../../telemetry/operations";
@@ -13,13 +19,17 @@ import {
   assistantMessages,
   assistantThreads,
 } from "../assistant-schema";
+import type { Database } from "../repository";
 import { researchRuns } from "../research-runs-schema";
 import { analysisJobs, notes, noteSummaries, people, processingRuns, recordings } from "../schema";
+import { researchValidationDependencies } from "./research-sources";
 import {
+  authorize,
   fingerprint,
   MAX_SOURCE_DEPENDENCIES,
   MAX_SOURCE_DEPTH,
   type SourceValidationBudget,
+  sourceValidationBudget,
   type Transaction,
 } from "./shared";
 import { readTranscriptSources } from "./transcript-sources";
@@ -35,9 +45,10 @@ type Input = {
   workspaceId: string;
   sources: AssistantSource[];
   budget: SourceValidationBudget;
+  readOnly?: boolean;
 };
 
-async function discover({ tx, principal, workspaceId, sources, budget }: Input) {
+async function discover({ tx, principal, workspaceId, sources, budget, readOnly = false }: Input) {
   const graph = {
     memories: new Set<string>(),
     notes: new Set<string>(),
@@ -51,34 +62,68 @@ async function discover({ tx, principal, workspaceId, sources, budget }: Input) 
 
   const identities = new Map<string, string>();
 
-  const visited = new Set<string>();
+  const visited = new Map<
+    string,
+    {
+      dependencies: AssistantSource[];
+      validationDependencies: string[];
+      height: number;
+    }
+  >();
 
   const dependencies = new Map<string, AssistantSource>();
 
+  const validationDependencies = new Set<string>();
+
+  const research = new Map<
+    string,
+    Pick<typeof researchRuns.$inferSelect, "noteId" | "personId" | "payload" | "status" | "report">
+  >();
+
   const visiting = new Set<string>();
 
-  async function walk(source: AssistantSource, depth: number, allowSupersession: boolean) {
+  async function walk(
+    source: AssistantSource,
+    depth: number,
+    allowSupersession: boolean,
+  ): Promise<{
+    dependencies: AssistantSource[];
+    validationDependencies: string[];
+    height: number;
+  }> {
     if (depth > MAX_SOURCE_DEPTH) {
       throw new WorkspaceError("conflict", "Source dependency depth exceeds the validation bound");
     }
 
-    const key = fingerprint({ ...source, label: undefined, allowSupersession });
+    const key = fingerprint({
+      source: assistantSourceIdentity(source),
+      allowSupersession:
+        source.kind === "memory" || source.kind === "message" ? allowSupersession : undefined,
+    });
 
     if (visiting.has(key)) {
       throw new WorkspaceError("conflict", "Source dependencies contain a cycle");
     }
 
-    if (visited.has(key)) {
-      return;
-    }
+    const cached = visited.get(key);
 
-    if (visited.size + visiting.size >= MAX_SOURCE_DEPENDENCIES) {
-      throw new WorkspaceError("conflict", "Too many source dependencies to validate");
+    if (cached) {
+      if (depth + cached.height > MAX_SOURCE_DEPTH) {
+        throw new WorkspaceError(
+          "conflict",
+          "Source dependency depth exceeds the validation bound",
+        );
+      }
+
+      return cached;
     }
 
     visiting.add(key);
-    dependencies.set(key, source);
+    let dependency = source;
+
     let children: AssistantSource[] = [];
+
+    let validationKeys: string[] = [];
 
     let childrenAllowSupersession = false;
 
@@ -136,6 +181,7 @@ async function discover({ tx, principal, workspaceId, sources, budget }: Input) 
             subjectId: assistantMemories.subjectId,
             revision: assistantMemories.revision,
             status: assistantMemories.status,
+            expiresAt: assistantMemories.expiresAt,
           })
           .from(assistantMemories)
           .where(
@@ -149,6 +195,21 @@ async function discover({ tx, principal, workspaceId, sources, budget }: Input) 
 
         if (!memory) {
           throw new WorkspaceError("not_found", "Memory not found");
+        }
+
+        if (readOnly) {
+          if (
+            memory.status !== "active" ||
+            (memory.expiresAt !== null && memory.expiresAt <= new Date())
+          ) {
+            throw new WorkspaceError("conflict", "Source memory is not active");
+          }
+
+          if (source.revision !== undefined && source.revision !== memory.revision) {
+            throw new WorkspaceError("conflict", "Source revision has changed", memory.revision);
+          }
+
+          dependency = { ...source, revision: memory.revision };
         }
 
         graph.memories.add(source.id);
@@ -229,6 +290,14 @@ async function discover({ tx, principal, workspaceId, sources, budget }: Input) 
           throw new WorkspaceError("not_found", "Artifact not found");
         }
 
+        if (readOnly) {
+          if (source.revision !== undefined && source.revision !== artifact.revision) {
+            throw new WorkspaceError("conflict", "Source revision has changed", artifact.revision);
+          }
+
+          dependency = { ...source, revision: artifact.revision };
+        }
+
         if (artifact.noteId) {
           graph.notes.add(artifact.noteId);
         }
@@ -244,24 +313,44 @@ async function discover({ tx, principal, workspaceId, sources, budget }: Input) 
           throw new WorkspaceError("conflict", "Research sources require an exact publication");
         }
 
-        const [run] = await tx
-          .select({
-            noteId: researchRuns.noteId,
-            personId: researchRuns.personId,
-            payload: researchRuns.payload,
-          })
-          .from(researchRuns)
-          .where(
-            and(
-              eq(researchRuns.workspaceId, workspaceId),
-              eq(researchRuns.actorId, principal.id),
-              eq(researchRuns.id, source.researchRunId),
-            ),
-          )
-          .limit(1);
+        let run = research.get(source.researchRunId);
+
+        if (!run) {
+          [run] = await tx
+            .select({
+              noteId: researchRuns.noteId,
+              personId: researchRuns.personId,
+              payload: researchRuns.payload,
+              status: researchRuns.status,
+              report: readOnly
+                ? researchRuns.report
+                : sql<(typeof researchRuns.$inferSelect)["report"]>`null`,
+            })
+            .from(researchRuns)
+            .where(
+              and(
+                eq(researchRuns.workspaceId, workspaceId),
+                eq(researchRuns.actorId, principal.id),
+                eq(researchRuns.id, source.researchRunId),
+              ),
+            )
+            .limit(1);
+
+          if (run) {
+            research.set(source.researchRunId, run);
+          }
+        }
 
         if (!run) {
           throw new WorkspaceError("not_found", "Research run not found");
+        }
+
+        if (readOnly) {
+          validationKeys = researchValidationDependencies(
+            principal,
+            { ...run, id: source.researchRunId, workspaceId },
+            source,
+          );
         }
 
         graph.research.add(source.researchRunId);
@@ -313,19 +402,107 @@ async function discover({ tx, principal, workspaceId, sources, budget }: Input) 
         break;
     }
 
-    for (const dependency of children) {
-      await walk(dependency, depth + 1, childrenAllowSupersession);
+    const dependencyKey = assistantSourceIdentity(dependency);
+
+    if (!dependencies.has(dependencyKey) && dependencies.size >= MAX_SOURCE_DEPENDENCIES) {
+      throw new WorkspaceError("conflict", "Too many source dependencies to validate");
+    }
+
+    dependencies.set(dependencyKey, dependency);
+
+    for (const validationKey of validationKeys) {
+      validationDependencies.add(validationKey);
+    }
+
+    if (validationDependencies.size > ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT) {
+      throw new WorkspaceError("conflict", "Too many research validation dependencies");
+    }
+
+    const reachable = new Map([[dependencyKey, dependency]]);
+
+    const reachableValidation = new Set(validationKeys);
+
+    let height = 0;
+
+    for (const child of children) {
+      const closure = await walk(child, depth + 1, childrenAllowSupersession);
+
+      height = Math.max(height, closure.height + 1);
+
+      for (const descendant of closure.dependencies) {
+        reachable.set(assistantSourceIdentity(descendant), descendant);
+      }
+
+      for (const validationKey of closure.validationDependencies) {
+        reachableValidation.add(validationKey);
+      }
     }
 
     visiting.delete(key);
-    visited.add(key);
+    const closure = {
+      dependencies: [...reachable.values()],
+      validationDependencies: [...reachableValidation],
+      height,
+    };
+
+    visited.set(key, closure);
+
+    return closure;
   }
+
+  const roots: AssistantSourceClosure[] = [];
 
   for (const source of sources) {
-    await walk(source, 0, true);
+    const closure = await walk(source, 0, true);
+
+    roots.push({
+      source,
+      dependencies: closure.dependencies,
+      ...(closure.validationDependencies.length
+        ? { validationDependencies: closure.validationDependencies }
+        : {}),
+    });
   }
 
-  return { graph, identities, sources: [...dependencies.values()] };
+  return { graph, identities, sources: [...dependencies.values()], roots };
+}
+
+/** Read-side capacity snapshot for already-authorized tool output. Ordinary leaves
+ * reuse their existing reader's provenance without another query. Recursive roots
+ * are expanded with the same scoped traversal as publication, without source locks.
+ * This is not a freshness certificate: publication must still fence and validate.
+ */
+export async function readDependencies(
+  db: Database,
+  principal: Principal,
+  workspaceId: string,
+  sources: AssistantSource[],
+): Promise<AssistantSourceClosure[]> {
+  if (
+    !sources.some((source) =>
+      ["artifact", "memory", "message", "research-finding", "research-report"].includes(
+        source.kind,
+      ),
+    )
+  ) {
+    return sources.map((source) => ({ source, dependencies: [source] }));
+  }
+
+  const parsed = z.array(assistantSourceSchema).parse(sources);
+
+  return db.transaction(async (tx) => {
+    await authorize(tx, principal, workspaceId);
+    const closure = await discover({
+      tx,
+      principal,
+      workspaceId,
+      sources: parsed,
+      budget: sourceValidationBudget(true),
+      readOnly: true,
+    });
+
+    return closure.roots;
+  });
 }
 
 /** Discover the entire bounded graph before taking any source lock. The mutable

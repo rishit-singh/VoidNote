@@ -31,6 +31,15 @@ import {
   type WorkspaceFixture,
 } from "./workspace-fixture";
 
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((release) => {
+    resolve = release;
+  });
+
+  return { promise, resolve };
+}
+
 /** Mocked client recovery/UI acceptance only; no model or live provider is contacted. */
 async function assistantFixture(
   page: Page,
@@ -56,7 +65,10 @@ async function assistantFixture(
       ticket: string;
     }[],
     outputMessageReads: 0,
+    outputMessageGate: null as Promise<void> | null,
     historyReads: 0,
+    historyGate: null as Promise<void> | null,
+    sendGate: null as Promise<void> | null,
     conversationSummary: null as ConversationSummary | null,
     conversationSummaryReads: 0,
     mutationProcedures: [] as string[],
@@ -128,6 +140,7 @@ async function assistantFixture(
         expect(owner).toBe(true);
         expect(scope.threadId).toBe(state.thread?.id);
         state.outputMessageReads++;
+        await state.outputMessageGate;
         return ok(
           state.messages.find(
             (message) => message.turnId === scope.turnId && message.role === "assistant",
@@ -171,6 +184,7 @@ async function assistantFixture(
         expect(input.threadId).toBe(state.thread?.id);
         expect(owner).toBe(true);
         state.historyReads++;
+        await state.historyGate;
         return ok({
           thread: state.thread,
           messages: (input.cursor ? state.earlierMessages : state.messages).filter(
@@ -223,6 +237,7 @@ async function assistantFixture(
         const index = state.messages.findIndex(
           (message) => message.turnId === input.turnId && message.role === "user",
         );
+        await state.sendGate;
         return ok({
           ...state.turn,
           userMessage: state.messages[index],
@@ -716,7 +731,7 @@ test("Assistant opens without sending, shows saved tools/sources, and downloads 
     .getByRole("textbox", { name: "Message Assistant" })
     .fill("What did we decide? Save a follow-up.");
   await panel.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(panel.getByText("Queued", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("status", { name: "Preparing response" })).toBeVisible();
   await expect.poll(() => state.conversationSummaryReads).toBeGreaterThan(0);
   await expect(
     panel.getByRole("region", { name: "Conversation summary", exact: true }),
@@ -948,7 +963,7 @@ test("thread output recovers with reset and yields only to targeted saved SQL me
   ]);
   await panel.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => f.state.commands.length).toBe(2);
-  await expect(panel.getByText("Queued", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("status", { name: "Preparing response" })).toBeVisible();
   await expect(panel.getByText("And the next decision?", { exact: true })).toHaveCount(1);
   await Promise.all((await acceptanceRefresh).map((response) => response.finished()));
   expect(f.state.opens).toHaveLength(1);
@@ -970,6 +985,132 @@ test("thread output recovers with reset and yields only to targeted saved SQL me
   expect(f.state.outputLeases).toHaveLength(2);
 });
 
+for (const reducedMotion of ["reduce", "no-preference"] as const) {
+  test(`pending Ask streams separate deltas before history, then hands off without duplicates (${reducedMotion})`, async ({
+    page,
+    workspace,
+  }) => {
+    await page.emulateMedia({ reducedMotion });
+    const f = await assistantFixture(page, workspace);
+    f.state.outputEnabled = true;
+    const history = gate();
+    const acceptance = gate();
+    const publication = gate();
+    f.state.historyGate = history.promise;
+    f.state.sendGate = acceptance.promise;
+    f.state.outputMessageGate = publication.promise;
+    const sockets: WebSocketRoute[] = [];
+    await page.routeWebSocket(/\/api\/assistant\/output\?/, (socket) => {
+      sockets.push(socket);
+    });
+    try {
+      const panel = await f.open();
+      await panel.getByRole("textbox", { name: "Message Assistant" }).fill("Show each real delta.");
+      await panel.getByRole("button", { name: "Send", exact: true }).click();
+      const indicator = panel.getByRole("status", { name: "Preparing response", exact: true });
+      await expect(indicator).toHaveCount(1);
+      await expect(indicator).toBeVisible();
+      await expect(indicator.locator(".vn-skeleton")).toHaveCSS(
+        "animation-name",
+        reducedMotion === "reduce" ? "none" : "vn-skeleton-shimmer",
+      );
+      await expect.poll(() => sockets.length).toBe(1);
+      await expect.poll(() => f.state.commands.length).toBe(1);
+      const turnId = f.state.commands[0]!.turnId;
+      const socket = sockets[0]!;
+      const draft = panel.getByRole("article", {
+        name: "Draft response — not yet saved",
+        exact: true,
+      });
+      socket.send(
+        JSON.stringify({
+          type: "reset",
+          streamId: "old",
+          turnId: randomUUID(),
+          from: 0,
+          next: 1,
+          text: "Old output",
+        }),
+      );
+      await expect(draft).toBeHidden();
+      await expect(indicator).toBeVisible();
+      socket.send(
+        JSON.stringify({
+          type: "reset",
+          streamId: "live",
+          turnId,
+          from: 0,
+          next: 1,
+          text: "First",
+        }),
+      );
+      await expect(draft).toHaveText("First");
+      await expect
+        .poll(() =>
+          page.evaluate(() =>
+            performance
+              .getEntriesByType("measure")
+              .filter((entry) => entry.name.startsWith("assistant."))
+              .map((entry) => entry.name)
+              .sort(),
+          ),
+        )
+        .toEqual([
+          "assistant.first-text-to-paint",
+          "assistant.submit-to-first-paint",
+          "assistant.submit-to-first-text",
+        ]);
+      await expect(indicator).toBeHidden();
+      await expect(
+        panel.getByRole("article", { name: "Pending message", exact: true }),
+      ).toBeVisible();
+      const delta = { type: "delta", streamId: "live", turnId, from: 1, next: 2, text: " second" };
+      socket.send(JSON.stringify(delta));
+      await expect(draft).toHaveText("First second");
+      socket.send(JSON.stringify(delta));
+      socket.send(
+        JSON.stringify({
+          type: "delta",
+          streamId: "live",
+          turnId,
+          from: 2,
+          next: 3,
+          text: " third.",
+        }),
+      );
+      await expect(draft).toHaveText("First second third.");
+      acceptance.resolve();
+      await expect(panel.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+      await expect(
+        panel.getByRole("article", { name: "Pending message", exact: true }),
+      ).toBeHidden();
+      await expect(draft).toHaveText("First second third.");
+      history.resolve();
+      f.finish();
+      const message = f.state.messages.find((entry) => entry.role === "assistant")!;
+      message.text = "First second third.";
+      socket.send(JSON.stringify({ type: "terminal", turnId, status: "succeeded" }));
+      await expect.poll(() => f.state.outputMessageReads).toBe(1);
+      await expect(draft).toHaveText(message.text);
+      await expect(indicator).toBeHidden();
+      publication.resolve();
+      await expect(
+        panel.getByRole("article", { name: "Assistant response", exact: true }),
+      ).toContainText(message.text);
+      await expect(draft).toBeHidden();
+      await expect(panel.getByText(message.text, { exact: true })).toHaveCount(1);
+      await expect(
+        panel.getByText(/Working in the background|Checking saved progress|Writing…/),
+      ).toHaveCount(0);
+      expect(f.state.commands).toHaveLength(1);
+    } finally {
+      history.resolve();
+      acceptance.resolve();
+      publication.resolve();
+    }
+  });
+}
+
 test("Stop clears provisional output and retains the read-only thread socket", async ({
   page,
   workspace,
@@ -978,8 +1119,14 @@ test("Stop clears provisional output and retains the read-only thread socket", a
   f.state.outputEnabled = true;
   const sockets: WebSocketRoute[] = [];
   let closed = false;
+  let appliedFrames = 0;
   await page.routeWebSocket(/\/api\/assistant\/output\?/, (socket) => {
     sockets.push(socket);
+    socket.onMessage((data) => {
+      if (z.object({ type: z.string() }).parse(JSON.parse(String(data))).type === "ack") {
+        appliedFrames++;
+      }
+    });
     socket.onClose(() => {
       closed = true;
     });
@@ -1004,6 +1151,19 @@ test("Stop clears provisional output and retains the read-only thread socket", a
   await expect(draft).toBeHidden();
   expect(closed).toBe(false);
   await expect.poll(() => f.state.turn?.status).toBe("cancelled");
+  sockets[0]!.send(
+    JSON.stringify({
+      type: "delta",
+      streamId: "cancelled-response",
+      from: 3,
+      next: 4,
+      turnId: f.state.turn!.id,
+      text: " Late stopped text",
+    }),
+  );
+  await expect.poll(() => appliedFrames).toBe(2);
+  await expect(draft).toBeHidden();
+  await expect(panel.getByText("Late stopped text", { exact: false })).toHaveCount(0);
   expect(f.state.commands).toHaveLength(1);
   expect(f.state.messages.filter((message) => message.role === "assistant")).toHaveLength(0);
 });

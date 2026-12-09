@@ -26,6 +26,7 @@ type TurnOutput = {
   streamId: string;
   cursor: number;
   text: string | null;
+  firstTextReceivedAt: number | null;
   status: "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
 };
 
@@ -103,6 +104,12 @@ export class AssistantOutputOwner {
 
   text(turnId: string | undefined): string | null {
     return this.#session.isCurrent() && turnId ? (this.#outputs.get(turnId)?.text ?? null) : null;
+  }
+
+  firstTextReceivedAt(turnId: string | undefined): number | null {
+    return this.#session.isCurrent() && turnId
+      ? (this.#outputs.get(turnId)?.firstTextReceivedAt ?? null)
+      : null;
   }
 
   healthy(): boolean {
@@ -404,6 +411,7 @@ export class AssistantOutputOwner {
         streamId: current?.streamId ?? "",
         cursor: current?.cursor ?? 0,
         text: frame.status === "succeeded" ? (current?.text ?? null) : null,
+        firstTextReceivedAt: current?.firstTextReceivedAt ?? null,
         status: frame.status,
       });
       this.#notify();
@@ -465,6 +473,8 @@ export class AssistantOutputOwner {
         streamId: frame.streamId,
         cursor: frame.next,
         text: frame.text || null,
+        firstTextReceivedAt:
+          previous?.firstTextReceivedAt ?? (frame.text.trim() ? performance.now() : null),
         status: "running",
       });
       this.#ack(connection, frame);
@@ -500,6 +510,7 @@ export class AssistantOutputOwner {
       streamId: frame.streamId,
       cursor: frame.next,
       text: text || null,
+      firstTextReceivedAt: previous.firstTextReceivedAt ?? (text.trim() ? performance.now() : null),
       status: "running",
     });
     this.#ack(connection, frame);

@@ -14,9 +14,11 @@ import { admitSummaryResearch } from "../../src/db/research/summary-admission";
 import { summaryResearchTargets } from "../../src/db/summary-research-schema";
 import { WorkspaceError } from "../../src/contracts/workspace";
 import {
+  ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
   type AssistantSource,
   ObsoleteResearchMemorySourceError,
 } from "../../src/contracts/assistant";
+import { createAssistantRepository } from "../../src/db/assistant";
 import {
   fingerprint,
   deterministicId,
@@ -162,6 +164,177 @@ async function completePublication(
   assert.equal(await runs.finish(key, { status: "completed", report }), true);
   return { ...owner, subject, key, finding: findings[0]!, sourceId, report };
 }
+
+void test("256 source identities retain a nested research finding without spending its internal validation units twice", async () => {
+  const f = await publication();
+  const assistant = createAssistantRepository(db);
+  const finding = await db.transaction((tx) =>
+    publishedFindingSource(tx, f.workspaceId, f.key.runId, fingerprint(f.report), f.finding),
+  );
+  const saved = await knowledge.remember(f.principal, f.workspaceId, {
+    operationId: randomUUID(),
+    subjectId: null,
+    kind: "claim",
+    content: "Research evidence",
+    provenance: "source-supported",
+    sources: [finding],
+    expiresAt: null,
+  });
+  const root: AssistantSource = {
+    kind: "memory",
+    id: saved.id,
+    revision: saved.revision,
+    label: "Memory",
+  };
+  const leaves: AssistantSource[] = Array.from({ length: 254 }, (_, index) => ({
+    kind: "url",
+    id: `https://example.org/evidence/${index}`,
+    label: `Evidence ${index}`,
+  }));
+  const roots = [...leaves, root];
+  const closure = await assistant.readDependencies(f.principal, f.workspaceId, roots);
+  assert.equal(closure.flatMap((entry) => entry.dependencies).length, 256);
+  assert.equal(closure.at(-1)!.validationDependencies?.length, 3);
+  const budget = sourceValidationBudget(true);
+  await db.transaction((tx) => validateSources(tx, f.principal, f.workspaceId, roots, budget));
+  assert.equal(budget.remaining, 0);
+  assert.equal(budget.researchRemaining, ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT - 3);
+
+  const thread = await assistant.openThread(f.principal, f.workspaceId, randomUUID(), null);
+  const turn = await assistant.requestTurn(
+    f.principal,
+    f.workspaceId,
+    thread.id,
+    randomUUID(),
+    "Answer",
+    {},
+  );
+  await assistant.beginTurn(f.workspaceId, turn.id);
+  assert.equal(
+    (
+      await assistant.completeTurn(f.workspaceId, turn.id, {
+        text: "Grounded answer",
+        sources: roots,
+        tools: [],
+      })
+    )?.status,
+    "succeeded",
+  );
+
+  await db
+    .update(researchRunSources)
+    .set({ content: "Changed content." })
+    .where(
+      and(eq(researchRunSources.workspaceId, f.workspaceId), eq(researchRunSources.id, f.sourceId)),
+    );
+  await assert.rejects(
+    db.transaction((tx) =>
+      validateSources(tx, f.principal, f.workspaceId, [root], sourceValidationBudget(true)),
+    ),
+    (error: unknown) => error instanceof WorkspaceError && error.code === "conflict",
+  );
+});
+
+void test("read accounting and publication share the exact independent research-work bound and cache identities", async () => {
+  const f = await publication();
+  const assistant = createAssistantRepository(db);
+  const originalCitation = f.finding.citations[0]!;
+  const findings = Array.from({ length: 29 }, (_, index) => ({
+    ...f.finding,
+    id: randomUUID(),
+    citations: Array.from({ length: index === 28 ? 2 : 8 }, () => ({
+      ...originalCitation,
+      sourceId: randomUUID(),
+    })),
+  }));
+  const report = { ...f.report, findings };
+  await db.insert(researchRunSources).values(
+    findings.flatMap((finding) =>
+      finding.citations.map((citation) => ({
+        workspaceId: f.workspaceId,
+        runId: f.key.runId,
+        id: citation.sourceId,
+        requestedUrl: citation.url,
+        url: citation.url,
+        retrievedAt: new Date(citation.retrievedAt),
+        digest: "a".repeat(64),
+        content: citation.excerpt,
+      })),
+    ),
+  );
+  await db.insert(researchRunFindings).values(
+    findings.map((finding) => ({
+      workspaceId: f.workspaceId,
+      runId: f.key.runId,
+      ...finding,
+    })),
+  );
+  await db
+    .update(researchRuns)
+    .set({ report })
+    .where(and(eq(researchRuns.workspaceId, f.workspaceId), eq(researchRuns.id, f.key.runId)));
+  const root: AssistantSource = {
+    kind: "research-report",
+    id: f.key.runId,
+    label: "Report",
+    researchRunId: f.key.runId,
+    researchReportVersion: "research-report-v1",
+    researchReportDigest: fingerprint(report),
+  };
+  const finding = await db.transaction((tx) =>
+    publishedFindingSource(tx, f.workspaceId, f.key.runId, fingerprint(report), findings[0]!),
+  );
+  const closures = await assistant.readDependencies(f.principal, f.workspaceId, [root, finding]);
+  const accounting = new Set(closures.flatMap((closure) => closure.validationDependencies ?? []));
+  assert.equal(accounting.size, ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT);
+  const budget = sourceValidationBudget(true);
+  await db.transaction((tx) =>
+    validateSources(tx, f.principal, f.workspaceId, [root, finding], budget),
+  );
+  assert.equal(budget.researchRemaining, 0);
+  assert.equal(budget.remaining, 254, "internal research work is not a public source identity");
+
+  const added = { ...originalCitation, sourceId: randomUUID() };
+  findings.at(-1)!.citations.push(added);
+  await db.insert(researchRunSources).values({
+    workspaceId: f.workspaceId,
+    runId: f.key.runId,
+    id: added.sourceId,
+    requestedUrl: added.url,
+    url: added.url,
+    retrievedAt: new Date(added.retrievedAt),
+    digest: "a".repeat(64),
+    content: added.excerpt,
+  });
+  await db
+    .update(researchRunFindings)
+    .set({ citations: findings.at(-1)!.citations })
+    .where(
+      and(
+        eq(researchRunFindings.workspaceId, f.workspaceId),
+        eq(researchRunFindings.id, findings.at(-1)!.id),
+      ),
+    );
+  await db
+    .update(researchRuns)
+    .set({ report })
+    .where(and(eq(researchRuns.workspaceId, f.workspaceId), eq(researchRuns.id, f.key.runId)));
+  const overflow = { ...root, researchReportDigest: fingerprint(report) };
+  const capacity = (error: unknown) =>
+    error instanceof WorkspaceError &&
+    error.code === "conflict" &&
+    /research validation dependencies/.test(error.message);
+  await assert.rejects(
+    assistant.readDependencies(f.principal, f.workspaceId, [overflow]),
+    capacity,
+  );
+  await assert.rejects(
+    db.transaction((tx) =>
+      validateSources(tx, f.principal, f.workspaceId, [overflow], sourceValidationBudget(true)),
+    ),
+    capacity,
+  );
+});
 
 async function summaryPublication(attributed = false) {
   const owner = await workspace();
@@ -362,6 +535,34 @@ async function summaryPublication(attributed = false) {
     event: event.payload,
   };
 }
+
+void test("Summary-origin research accounting includes shared manifest and subject-ledger work", async () => {
+  const f = await summaryPublication();
+  const assistant = createAssistantRepository(db);
+  const finding = await db.transaction((tx) =>
+    publishedFindingSource(tx, f.workspaceId, f.key.runId, fingerprint(f.report), f.finding),
+  );
+  const report: AssistantSource = {
+    kind: "research-report",
+    id: f.key.runId,
+    label: "Report",
+    researchRunId: f.key.runId,
+    researchReportVersion: "research-report-v1",
+    researchReportDigest: fingerprint(f.report),
+  };
+  const closure = await assistant.readDependencies(f.principal, f.workspaceId, [report, finding]);
+  const keys = new Set(closure.flatMap((entry) => entry.validationDependencies ?? []));
+  assert.ok([...keys].some((key) => key.startsWith("manifest:")));
+  assert.ok([...keys].some((key) => key.startsWith("subject-ledger:")));
+  const budget = sourceValidationBudget(true);
+  await db.transaction((tx) =>
+    validateSources(tx, f.principal, f.workspaceId, [report, finding], budget),
+  );
+  assert.equal(
+    keys.size,
+    ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT - budget.researchRemaining!,
+  );
+});
 
 void test("publication replay shares the existing memory lifecycle without resurrecting invalidations", async () => {
   const fixture = await publication();
@@ -883,7 +1084,7 @@ void test("manifest and admitted ledger must agree on secondary subjects at writ
   }
 });
 
-void test("research report expansion spends the shared dependency budget and reuses snapshot reads", async () => {
+void test("research report expansion spends its independent budget and reuses snapshot reads", async () => {
   const fixture = await publication();
   const source: AssistantSource = {
     kind: "research-report",
@@ -894,7 +1095,8 @@ void test("research report expansion spends the shared dependency budget and reu
     researchReportDigest: fingerprint(fixture.report),
   };
   const insufficient = sourceValidationBudget();
-  insufficient.remaining = 3; // root + publication + finding; snapshot must be rejected.
+  insufficient.remaining = 1;
+  insufficient.researchRemaining = 2; // publication + finding; snapshot must be rejected.
   await assert.rejects(
     db.transaction((tx) =>
       validateSources(tx, fixture.principal, fixture.workspaceId, [source], insufficient),
@@ -904,7 +1106,8 @@ void test("research report expansion spends the shared dependency budget and reu
   assert.equal(insufficient.research?.snapshots.size, 0);
 
   const budget = sourceValidationBudget();
-  budget.remaining = 33; // 30 non-memoized roots, one publication/finding/snapshot each.
+  budget.remaining = 30; // Existing non-memoized caller charges each root occurrence.
+  budget.researchRemaining = 3; // One publication/finding/snapshot, shared across roots.
   await db.transaction((tx) =>
     validateSources(
       tx,
@@ -915,6 +1118,7 @@ void test("research report expansion spends the shared dependency budget and reu
     ),
   );
   assert.equal(budget.remaining, 0);
+  assert.equal(budget.researchRemaining, 0);
   assert.equal(budget.research?.publications.size, 1);
   assert.equal(budget.research?.findings.size, 1);
   assert.equal(budget.research?.snapshots.size, 1);

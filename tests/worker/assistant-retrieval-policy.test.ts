@@ -9,9 +9,11 @@ import {
   nextAssistantTranscriptPageSize,
 } from "../../src/ai/assistant-context.ts";
 import {
+  assistantNoteReadSchemaV9,
   assistantToolSchemaForVersion,
   assistantToolNamesForVersion,
   assistantToolsForVersion,
+  resolveAssistantExecutionContract,
 } from "../../src/ai/assistant/tools.ts";
 import { assistantSourceSchema } from "../../src/contracts/assistant/index.ts";
 import { assistantPolicySchema, readAssistantPolicy } from "../../src/config/assistant.ts";
@@ -38,7 +40,7 @@ void test("new admissions reserve synthesis capacity without changing the histor
       ASSISTANT_BUDGET_ID: noteId,
       ASSISTANT_RATE_VERSION_ID: noteId,
     })?.maxSteps,
-    8,
+    24,
   );
 });
 
@@ -153,4 +155,38 @@ void test("authored and saved-summary citations use valid note identity, never s
   assert.equal(noteSource.kind, "note");
   assert.equal(noteSource.id, noteId);
   assert.equal(noteSource.revision, 3);
+});
+
+void test("v9 selects saved Summary by default and rejects unpinned or mixed evidence selectors", () => {
+  const parse = (input: Record<string, unknown> = {}) =>
+    assistantNoteReadSchemaV9.parse({ noteId, ...input });
+  assert.equal(parse().section, "summary");
+  assert.throws(() => parse({ section: "summary-evidence", evidenceIds: [noteId] }));
+  assert.throws(() =>
+    parse({ section: "summary", quoteIds: ["keyMoments.0.significance.citations.0"] }),
+  );
+  assert.throws(() => parse({ section: "annotations", summaryJobId: noteId }));
+  assert.throws(() => parse({ section: "summary", cursor: "old-page" }));
+  assert.throws(() => parse({ section: "summary", offset: 10 }));
+  assert.equal(resolveAssistantExecutionContract("assistant-skills-v9").current, true);
+  for (const version of [
+    "assistant-skills-v3",
+    "assistant-skills-v4",
+    "assistant-skills-v5",
+    "assistant-skills-v6",
+    "assistant-skills-v7",
+    "assistant-skills-v8",
+  ]) {
+    const schema = assistantToolsForVersion(version).schemas.notes_get;
+    assert.deepEqual(schema.parse({ noteId }), {
+      noteId,
+      section: "transcript",
+      length: 12_000,
+    });
+    assert.equal(schema.safeParse({ noteId, summarySections: ["keyMoments"] }).success, false);
+  }
+  assert.equal(
+    assistantToolsForVersion("assistant-skills-v9").schemas.contacts_update,
+    assistantToolsForVersion("assistant-skills-v8").schemas.contacts_update,
+  );
 });

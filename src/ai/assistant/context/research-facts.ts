@@ -6,6 +6,7 @@ const MAX_CONTACT_RESEARCH_FACTS = 8;
 export function contactResearchFacts(
   history: ContactResearchHistoryEntry[],
   revisions: { personId: string; person: number; contact: number },
+  discoveryOnly = false,
 ) {
   const facts = history
     .map((entry) => {
@@ -59,8 +60,20 @@ export function contactResearchFacts(
     .flat();
 
   return {
-    items: facts.slice(0, MAX_CONTACT_RESEARCH_FACTS),
+    items: facts.slice(0, MAX_CONTACT_RESEARCH_FACTS).map((finding) =>
+      discoveryOnly
+        ? {
+            backend: finding.backend,
+            researchId: finding.researchId,
+            findingId: finding.findingId,
+            key: finding.key,
+            question: finding.question,
+          }
+        : finding,
+    ),
     truncated: facts.length > MAX_CONTACT_RESEARCH_FACTS,
-    evidence: "Read research_get for full findings and exact source citations.",
+    evidence: discoveryOnly
+      ? "Discovery metadata only. Read research_get before using findings or source citations."
+      : "Read research_get for full findings and exact source citations.",
   };
 }

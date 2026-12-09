@@ -112,6 +112,9 @@ function fixture(
     contextSummary?: unknown;
     skillVersion?: AssistantPolicy["skillVersion"];
     finalText?: string;
+    toolPreamble?: string;
+    recursiveDependencies?: AssistantSource[];
+    recursiveValidationDependencies?: Record<string, string[]>;
     respectToolChoice?: boolean;
     toolErrors?: Array<{ code: WorkspaceError["code"]; message: string; untyped?: boolean } | null>;
     userText?: string;
@@ -244,6 +247,7 @@ function fixture(
           return Response.json(
             step?.length
               ? {
+                  text: options.toolPreamble,
                   tools: step.map((entry, index) => ({
                     ...entry,
                     id: `fixture-tool-${modelCalls.length}-${index}`,
@@ -256,6 +260,7 @@ function fixture(
         return Response.json(
           (options.tools ?? (options.tool ? [options.tool] : []))[modelCalls.length - 1]
             ? {
+                text: options.toolPreamble,
                 tool: {
                   ...(options.tools ?? [options.tool])[modelCalls.length - 1],
                   id: `fixture-tool-${modelCalls.length}`,
@@ -303,6 +308,22 @@ function fixture(
           },
         );
       }
+      case "/readDependencies":
+        return Response.json(
+          z
+            .array(assistantSourceSchema)
+            .parse(args[2])
+            .map((source) => ({
+              source,
+              validationDependencies: options.recursiveValidationDependencies?.[source.id] ?? [],
+              dependencies: [
+                source,
+                ...(["artifact", "memory", "message"].includes(source.kind)
+                  ? (options.recursiveDependencies ?? [])
+                  : []),
+              ],
+            })),
+        );
       case "/completeTurn":
         completions.push(args[2]);
         if (exportOutage) return new Response("Unavailable", { status: 503 });
@@ -1516,6 +1537,264 @@ void test("saved-summary lineage is tied to its job and note, not a fake segment
   assert.equal(source.noteId, noteId);
 });
 
+void test("v9 publishes the final answer step without intermediate retrieval narration", async (t) => {
+  const worker = fixture(t, {
+    skillVersion: "assistant-skills-v9",
+    tool: { name: "notes_get", input: { noteId, section: "summary" } },
+    toolPreamble: "I'll read the Summary.",
+    finalText: "The buyer must accelerate the mission and keep the project open source.",
+  });
+  await worker.dispatch("/start");
+  await worker.settled();
+  assert.equal(worker.status(), "succeeded");
+  const completion = z.object({ text: z.string() }).parse(worker.completions[0]);
+  assert.equal(
+    completion.text,
+    "The buyer must accelerate the mission and keep the project open source.",
+  );
+});
+
+void test("v9 accepts a substantive final answer even when it begins with a former regex prefix", async (t) => {
+  const finalText =
+    "I'll review the two conditions here: accelerating the mission and preserving open-source incentives.";
+  const worker = fixture(t, {
+    skillVersion: "assistant-skills-v9",
+    tool: { name: "notes_get", input: { noteId, section: "summary" } },
+    finalText,
+  });
+  await worker.dispatch("/start");
+  await worker.settled();
+  assert.equal(worker.status(), "succeeded");
+  assert.equal(z.object({ text: z.string() }).parse(worker.completions[0]).text, finalText);
+});
+
+function capacityRead(index: number, count: number): AssistantToolOutput {
+  return {
+    summary: `Read batch ${index}.`,
+    data: { text: `batch-content-${index}` },
+    sources: Array.from({ length: count }, (_, source) => ({
+      kind: "note",
+      id: `10000000-0000-4000-8000-${String(index * 100 + source).padStart(12, "0")}`,
+      label: "Evidence",
+      revision: 1,
+    })),
+  };
+}
+
+void test("v9 concurrent reads admit only evidence that can fit the cumulative publication", async (t) => {
+  const worker = fixture(t, {
+    skillVersion: "assistant-skills-v9",
+    toolSteps: [
+      [0, 1, 2].map((offset) => ({
+        name: "notes_get",
+        input: { noteId, section: "authored", offset },
+      })),
+    ],
+    toolOutputs: [0, 1, 2].map((index) => capacityRead(index, 90)),
+    finalText: "Answered from the two admitted batches; the remaining batch was not read.",
+  });
+  await worker.dispatch("/start");
+  await worker.settled();
+  assert.equal(worker.status(), "succeeded");
+  const completion = z
+    .object({ sources: z.array(assistantSourceSchema), tools: z.array(assistantToolResultSchema) })
+    .parse(worker.completions[0]);
+  assert.equal(completion.sources.length, 180);
+  assert.equal(completion.tools.filter((entry) => entry.status === "succeeded").length, 2);
+  assert.equal(completion.tools.filter((entry) => entry.status === "failed").length, 1);
+  assert.match(completion.tools.find((entry) => entry.status === "failed")!.summary, /capacity/);
+  const secondRequest = JSON.stringify(worker.modelCalls[1]);
+  assert.equal(
+    [0, 1, 2].filter((index) => secondRequest.includes(`batch-content-${index}`)).length,
+    2,
+    "the rejected batch's content never reaches the model",
+  );
+});
+
+void test("v9 reserves publication space before dispatching a source-producing write", async (t) => {
+  const worker = fixture(t, {
+    skillVersion: "assistant-skills-v9",
+    toolSteps: [
+      [0, 1, 2].map((offset) => ({
+        name: "notes_get",
+        input: { noteId, section: "authored", offset },
+      })),
+      [
+        {
+          name: "artifact_create",
+          input: {
+            kind: "note",
+            noteId: null,
+            name: "Follow-up",
+            mediaType: "text/plain",
+            content: "Draft follow-up.",
+            sourceRefs: [],
+          },
+        },
+      ],
+    ],
+    toolOutputs: [capacityRead(0, 90), capacityRead(1, 90), capacityRead(2, 76)],
+    finalText: "The evidence is available, but the requested follow-up could not be saved.",
+  });
+  await worker.dispatch("/start");
+  await worker.settled();
+  assert.equal(worker.status(), "succeeded");
+  assert.equal(worker.toolCalls.length, 3, "the write never reaches its effect boundary");
+  const completion = z
+    .object({ sources: z.array(assistantSourceSchema), tools: z.array(assistantToolResultSchema) })
+    .parse(worker.completions[0]);
+  assert.equal(completion.sources.length, 256);
+  const write = completion.tools.find((entry) => entry.name === "artifact_create")!;
+  assert.equal(write.status, "failed");
+  assert.match(write.summary, /No mutation was dispatched/);
+});
+
+for (const write of ["contacts_create", "artifact_create"] as const) {
+  void test(`v9 reserves newly pinned provenance before ${write}`, async (t) => {
+    const lastRead = capacityRead(2, 75);
+    lastRead.sources[0] = {
+      ...lastRead.sources[0]!,
+      kind: "person",
+      // contacts_search has a person revision but no contact-details revision.
+    };
+    const worker = fixture(t, {
+      skillVersion: "assistant-skills-v9",
+      toolSteps: [
+        [0, 1, 2].map((offset) => ({
+          name: "notes_get",
+          input: { noteId, section: "authored", offset },
+        })),
+        (request) => {
+          const serialized = JSON.stringify(request).replaceAll('\\"', '"');
+          const ref = serialized.match(
+            /"ref"\s*:\s*"([a-f0-9]{32})"\s*,\s*"kind"\s*:\s*"person"/,
+          )?.[1];
+          assert.ok(ref);
+          return [
+            {
+              name: write,
+              input:
+                write === "contacts_create"
+                  ? { displayName: "Ada", sourceRefs: [ref] }
+                  : {
+                      kind: "note",
+                      noteId: null,
+                      name: "Follow-up",
+                      mediaType: "text/plain",
+                      content: "Draft follow-up.",
+                      sourceRefs: [ref],
+                    },
+            },
+          ];
+        },
+      ],
+      toolOutputs: [capacityRead(0, 90), capacityRead(1, 90), lastRead],
+      finalText: "Read the evidence; the requested profile was not created.",
+    });
+    await worker.dispatch("/start");
+    await worker.settled();
+    assert.equal(worker.status(), "succeeded");
+    assert.equal(worker.toolCalls.length, 3, "capacity is rejected before the profile write");
+    const completion = z
+      .object({
+        sources: z.array(assistantSourceSchema),
+        tools: z.array(assistantToolResultSchema),
+      })
+      .parse(worker.completions[0]);
+    assert.equal(completion.sources.length, 255);
+    assert.equal(completion.tools.find((entry) => entry.name === write)?.status, "failed");
+  });
+}
+
+void test("v9 counts recursive read evidence before exposing artifact content", async (t) => {
+  const worker = fixture(t, {
+    skillVersion: "assistant-skills-v9",
+    toolSteps: [
+      [0, 1, 2].map((offset) => ({
+        name: "notes_get",
+        input: { noteId, section: "authored", offset },
+      })),
+      [{ name: "artifact_get", input: { artifactId: noteId } }],
+    ],
+    toolOutputs: [
+      capacityRead(0, 90),
+      capacityRead(1, 90),
+      capacityRead(2, 74),
+      {
+        summary: "Read artifact.",
+        data: { text: "withheld-artifact-content" },
+        sources: [{ kind: "artifact", id: noteId, label: "Artifact", revision: 1 }],
+      },
+    ],
+    recursiveDependencies: capacityRead(3, 2).sources,
+    finalText: "Answered from the admitted evidence without opening the artifact.",
+  });
+  await worker.dispatch("/start");
+  await worker.settled();
+  assert.equal(worker.status(), "succeeded");
+  const completion = z
+    .object({ sources: z.array(assistantSourceSchema), tools: z.array(assistantToolResultSchema) })
+    .parse(worker.completions[0]);
+  assert.equal(completion.sources.length, 254);
+  assert.equal(completion.tools.find((entry) => entry.name === "artifact_get")?.status, "failed");
+  assert.ok(!JSON.stringify(worker.modelCalls).includes("withheld-artifact-content"));
+  assert.equal(worker.serviceCalls.filter((path) => path === "/readDependencies").length, 1);
+});
+
+void test("v9 keeps recursive accounting separate from publication roots and model context", async (t) => {
+  const dependency = capacityRead(3, 1).sources[0]!;
+  const worker = fixture(t, {
+    skillVersion: "assistant-skills-v9",
+    tool: { name: "artifact_get", input: { artifactId: noteId } },
+    toolOutputs: [
+      {
+        summary: "Read artifact.",
+        data: { text: "An evidence-bearing annotation." },
+        sources: [{ kind: "artifact", id: noteId, label: "Artifact", revision: 1 }],
+      },
+    ],
+    recursiveDependencies: [dependency],
+    finalText: "The annotation records the decision.",
+  });
+  await worker.dispatch("/start");
+  await worker.settled();
+  assert.equal(worker.status(), "succeeded");
+  const completion = z
+    .object({ sources: z.array(assistantSourceSchema) })
+    .parse(worker.completions[0]);
+  assert.equal(completion.sources.length, 1);
+  assert.equal(completion.sources[0]!.kind, "artifact");
+  assert.ok(!JSON.stringify(worker.modelCalls).includes(dependency.id));
+});
+
+for (const shared of [false, true]) {
+  void test(`v9 admits research validation work by distinct dependency (shared=${shared})`, async (t) => {
+    const ids = [noteId, "10000000-0000-4000-8000-000000000099"];
+    const worker = fixture(t, {
+      skillVersion: "assistant-skills-v9",
+      toolSteps: ids.map((artifactId) => [{ name: "artifact_get", input: { artifactId } }]),
+      toolOutputs: ids.map((id, index) => ({
+        summary: "Read sourced annotation.",
+        data: { text: `research-annotation-${index}` },
+        sources: [{ kind: "artifact", id, label: "Annotation", revision: 1 }],
+      })),
+      recursiveValidationDependencies: Object.fromEntries(
+        ids.map((id, index) => [
+          id,
+          Array.from({ length: 130 }, (_, offset) => `snapshot-${shared ? 0 : index}-${offset}`),
+        ]),
+      ),
+      finalText: "Answered using the admitted research evidence.",
+    });
+    await worker.dispatch("/start");
+    await worker.settled();
+    assert.equal(worker.status(), "succeeded");
+    const completion = completionSchema.parse(worker.completions[0]);
+    assert.equal(completion.sources.length, shared ? 2 : 1);
+    assert.equal(JSON.stringify(worker.modelCalls).includes("research-annotation-1"), shared);
+  });
+}
+
 const nextTurnId = "10000000-0000-4000-8000-000000000007";
 const memoryId = "10000000-0000-4000-8000-000000000008";
 const personId = "10000000-0000-4000-8000-000000000009";
@@ -2438,6 +2717,65 @@ void test(
     assert.deepEqual(completion.sources, [refreshed]);
   },
 );
+
+for (const independentlyRead of [false, true]) {
+  void test(`v9 invalidation releases only inherited closure (independent=${independentlyRead})`, async (t) => {
+    const inherited = capacityRead(4, 1).sources[0]!;
+    const worker = fixture(t, {
+      skillVersion: "assistant-skills-v9",
+      maxSteps: 8,
+      toolSteps: [
+        [{ name: "memory_recall", input: { subjectId: null, query: "preference", limit: 10 } }],
+        [
+          {
+            name: "memory_invalidate",
+            input: { memoryId, expectedRevision: 1, reason: "User requested forgetting." },
+          },
+        ],
+        ...[0, 1, 2].map((offset) => [
+          {
+            name: "notes_get",
+            input: { noteId, section: "authored", offset },
+          },
+        ]),
+      ],
+      toolOutputs: [
+        {
+          summary: "Recalled memory.",
+          sources: [memorySource, ...(independentlyRead ? [inherited] : [])],
+          data: {},
+        },
+        {
+          summary: "Memory invalidated.",
+          sources: [],
+          data: {},
+          invalidatedSources: [{ kind: "memory", id: memoryId }],
+        },
+        capacityRead(0, 90),
+        capacityRead(1, 90),
+        capacityRead(2, 76),
+      ],
+      recursiveDependencies: [inherited],
+      finalText: "The memory was forgotten. The remaining evidence supports the answer.",
+    });
+    await worker.dispatch("/start");
+    await worker.settled();
+    assert.equal(worker.status(), "succeeded");
+    const completion = completionSchema.parse(worker.completions[0]);
+    assert.equal(completion.sources.length, independentlyRead ? 181 : 256);
+    assert.equal(
+      completion.sources.some((source) => source.id === inherited.id),
+      independentlyRead,
+    );
+    assert.ok(
+      !completion.sources.some((source) => source.kind === "memory" && source.id === memoryId),
+    );
+    assert.equal(
+      completion.tools.filter((tool) => tool.status === "failed").length,
+      independentlyRead ? 1 : 0,
+    );
+  });
+}
 
 for (const operation of ["memory_invalidate", "memory_revise"] as const) {
   void test(

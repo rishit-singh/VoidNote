@@ -1,9 +1,12 @@
+import type { AssistantSource } from "../../contracts/assistant";
+import type { Principal } from "../../contracts/workspace";
 import type { Database } from "../repository";
 import createHistoryOperations from "./history";
 import { createKnowledgeOperations } from "./knowledge";
 import { createAssistantProfileRepository } from "./profiles";
 import { createPublicationOperations } from "./publications";
 import { createRetrievalOperations } from "./retrieval";
+import { readDependencies } from "./source-fences";
 import { createTurnOperations } from "./turns";
 
 export function createAssistantRepository(db: Database) {
@@ -11,6 +14,8 @@ export function createAssistantRepository(db: Database) {
 
   return {
     read,
+    readDependencies: (principal: Principal, workspaceId: string, sources: AssistantSource[]) =>
+      readDependencies(db, principal, workspaceId, sources),
     history: read.history,
     contextHistory: read.context,
     ...createTurnOperations(db),

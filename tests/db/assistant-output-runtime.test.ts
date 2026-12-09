@@ -102,6 +102,39 @@ function fixture(overrides: Partial<AssistantOutputOwnerSession> = {}) {
   };
 }
 
+void it("first text timing ignores whitespace and survives deltas, reset and terminal handoff", async () => {
+  const f = fixture();
+  try {
+    f.owner.subscribe(() => {});
+    await f.open();
+    const turnId = randomUUID();
+    const base = { turnId, streamId: "native" };
+    f.frame({ ...base, type: "reset", from: 0, next: 1, text: " " });
+    assert.equal(f.owner.firstTextReceivedAt(turnId), null, "whitespace is not first useful text");
+    const before = performance.now();
+    f.frame({ ...base, type: "delta", from: 1, next: 2, text: "First" });
+    const received = f.owner.firstTextReceivedAt(turnId);
+    assert.ok(received !== null && received >= before && received <= performance.now());
+    f.frame({ ...base, type: "delta", from: 2, next: 3, text: " second" });
+    f.frame({ ...base, type: "delta", from: 2, next: 3, text: " second" });
+    f.frame({ ...base, type: "reset", from: 0, next: 3, text: "First second" });
+    assert.equal(f.owner.text(turnId), "First second");
+    assert.equal(f.owner.firstTextReceivedAt(turnId), received);
+    f.frame({ type: "terminal", turnId, status: "succeeded" });
+    assert.equal(f.owner.text(turnId), "First second");
+    assert.equal(f.owner.firstTextReceivedAt(turnId), received);
+    const nextTurnId = randomUUID();
+    f.frame({ ...base, turnId: nextTurnId, type: "reset", from: 0, next: 1, text: "" });
+    assert.equal(f.owner.firstTextReceivedAt(turnId), null);
+    assert.equal(f.owner.firstTextReceivedAt(nextTurnId), null);
+    f.state.current = false;
+    assert.equal(f.owner.text(nextTurnId), null);
+    assert.equal(f.owner.firstTextReceivedAt(nextTurnId), null);
+  } finally {
+    f.close();
+  }
+});
+
 void it("one thread socket survives turns, panel remounts and in-place reauthorization", async () => {
   const f = fixture();
   try {

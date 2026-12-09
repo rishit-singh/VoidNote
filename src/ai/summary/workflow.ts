@@ -93,18 +93,15 @@ export class SummaryWorkflow extends ThinkWorkflow<
           this.env,
           { ...scope, snapshotId: reference.snapshotId },
           "workflow.publish",
-          async () => {
-            try {
-              return await publishSummary(this.env, workspaceId, jobId, reference, analysis);
-            } catch (error) {
-              if (error instanceof SummaryOutputValidationError) {
-                throw new NonRetryableError(error.message);
-              }
+          () => publishSummary(this.env, workspaceId, jobId, reference, analysis),
+        ).catch((error: unknown) => {
+          // Trace the typed rejection before Workflow serializes the permanent failure.
+          if (error instanceof SummaryOutputValidationError) {
+            throw new NonRetryableError(error.message);
+          }
 
-              throw error;
-            }
-          },
-        );
+          throw error;
+        });
 
         return summary
           ? { status: "succeeded" as const, summaryId: summary.id }

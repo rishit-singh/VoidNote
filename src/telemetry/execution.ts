@@ -10,6 +10,7 @@ import {
 import { ZodError } from "zod";
 import { WorkspaceError } from "../contracts/workspace";
 import { ResearchSourceError } from "../ai/research/source-errors";
+import { SummaryOutputValidationError } from "../contracts/analysis";
 import type { ResearchExtractionFailureCode } from "../ai/research";
 import { reportDiagnostic } from "./diagnostics";
 import { ensureTraceContext } from "./context";
@@ -104,6 +105,7 @@ function identifiers(scope: Scope): Attribute[] {
 function errorType(error: unknown): string {
   if (!(error instanceof Error)) return "unknown";
   if (error instanceof ResearchSourceError) return "ResearchSourceError";
+  if (error instanceof SummaryOutputValidationError) return "SummaryOutputValidationError";
   if (error instanceof WorkspaceError) return "WorkspaceError";
   if (error instanceof TypeError) return "TypeError";
   if (error instanceof SyntaxError) return "SyntaxError";
@@ -334,6 +336,23 @@ export async function executionTrace<T>(
       } catch (error) {
         failed = true;
         attributes.push(text("error.type", errorType(error)));
+        if (error instanceof SummaryOutputValidationError) {
+          attributes.push(text("voidnote.validation.reason", error.reason));
+        }
+        if (error instanceof ZodError) {
+          // Issue paths and messages can contain user-chosen keys or model text.
+          // Only schema-defined codes and the issue count cross this boundary.
+          attributes.push({
+            key: "voidnote.validation.issue_count",
+            value: { intValue: String(error.issues.length) },
+          });
+          attributes.push(
+            text(
+              "voidnote.validation.codes",
+              [...new Set(error.issues.map((issue) => issue.code))].sort().join(","),
+            ),
+          );
+        }
         if (error instanceof ResearchSourceError) {
           attributes.push(text("voidnote.source_error_code", error.code));
           if (error.httpStatus !== undefined) {

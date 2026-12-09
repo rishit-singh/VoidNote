@@ -6,7 +6,11 @@ import {
   type SummaryResearchTargets,
   summaryResearchTargetsSchema,
 } from "../../contracts/analysis/research-targets";
-import { type AssistantSource, ObsoleteResearchMemorySourceError } from "../../contracts/assistant";
+import {
+  ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
+  type AssistantSource,
+  ObsoleteResearchMemorySourceError,
+} from "../../contracts/assistant";
 import {
   researchFactQuestionSchema,
   researchRunDetailSchema,
@@ -46,12 +50,31 @@ function researchCache(budget: SourceValidationBudget): ResearchSourceCache {
 }
 
 function consumeResearchDependencies(budget: SourceValidationBudget, count: number) {
-  budget.remaining -= count;
+  budget.researchRemaining =
+    (budget.researchRemaining ?? ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT) - count;
 
-  if (budget.remaining < 0) {
-    throw new WorkspaceError("conflict", "Too many source dependencies to validate");
+  if (budget.researchRemaining < 0) {
+    throw new WorkspaceError("conflict", "Too many research validation dependencies");
   }
 }
+
+const publicationCacheKey = (workspaceId: string, actorId: string, runId: string) =>
+  `${workspaceId}:${actorId}:${runId}`;
+
+const findingCacheKey = (
+  workspaceId: string,
+  runId: string,
+  reportDigest: string,
+  finding: ResearchRunFinding,
+) => fingerprint({ workspaceId, runId, reportDigest, finding });
+
+const snapshotCacheKey = (workspaceId: string, runId: string, sourceId: string) =>
+  `${workspaceId}:${runId}:${sourceId}`;
+
+const subjectCacheKey = (
+  run: Pick<typeof researchRuns.$inferSelect, "workspaceId" | "id" | "payload">,
+  questionId: string,
+) => fingerprint({ workspaceId: run.workspaceId, runId: run.id, payload: run.payload, questionId });
 
 export type ResearchPublicationContext = {
   researchRunId: string;
@@ -82,12 +105,7 @@ export async function publishedFindingSubjects(
     return run.personId ? [run.personId] : [];
   }
 
-  const key = fingerprint({
-    workspaceId: run.workspaceId,
-    runId: run.id,
-    payload: run.payload,
-    questionId: finding.questionId,
-  });
+  const key = subjectCacheKey(run, finding.questionId);
 
   const cache = researchCache(budget);
 
@@ -209,7 +227,7 @@ export async function validateResearchMemorySubjects(
     }
 
     const publication = researchCache(budget).publications.get(
-      `${workspaceId}:${principal.id}:${source.researchRunId}`,
+      publicationCacheKey(workspaceId, principal.id, source.researchRunId!),
     );
 
     const finding = publication?.report.findings.find((entry) => entry.id === source.id);
@@ -355,6 +373,12 @@ export async function requirePublishedResearchRun(
 ) {
   const run = await requireOwnedResearchRun(tx, principal, workspaceId, runId, profileFence);
 
+  return { run, ...parseResearchPublication(run) };
+}
+
+function parseResearchPublication(
+  run: Pick<typeof researchRuns.$inferSelect, "status" | "report">,
+) {
   const parsed = researchRunDetailSchema.shape.report.safeParse(run.report);
 
   if (run.status !== "completed" || !parsed.success || !parsed.data) {
@@ -371,7 +395,65 @@ export async function requirePublishedResearchRun(
     );
   }
 
-  return { run, report: parsed.data, reportDigest: fingerprint(parsed.data) };
+  return { report: parsed.data, reportDigest: fingerprint(parsed.data) };
+}
+
+/** Exact accounting keys from the same immutable report and caches as validation.
+ * Discovery never treats this projection as proof that citations remain valid.
+ */
+export function researchValidationDependencies(
+  principal: Principal,
+  run: Pick<
+    typeof researchRuns.$inferSelect,
+    "id" | "workspaceId" | "payload" | "status" | "report"
+  >,
+  source: AssistantSource,
+): string[] {
+  const { report, reportDigest } = parseResearchPublication(run);
+
+  if (
+    source.researchRunId !== run.id ||
+    source.researchReportVersion !== "research-report-v1" ||
+    source.researchReportDigest !== reportDigest
+  ) {
+    throw new WorkspaceError("conflict", "Research publication changed");
+  }
+
+  const reportSource = source.kind === "research-report";
+
+  const findings = reportSource
+    ? report.findings.filter((finding) => finding.citations.length > 0)
+    : report.findings.filter((finding) => finding.id === source.id);
+
+  if (
+    (reportSource && (source.id !== run.id || source.researchFindingDigest !== undefined)) ||
+    (!reportSource && (findings.length !== 1 || !source.researchFindingDigest))
+  ) {
+    throw new WorkspaceError("conflict", "Research source identity is invalid");
+  }
+
+  const keys = new Set([
+    `publication:${publicationCacheKey(run.workspaceId, principal.id, run.id)}`,
+  ]);
+
+  const origin = researchFactMappingSchema.parse(run.payload).summaryOrigin;
+
+  for (const finding of findings) {
+    keys.add(`finding:${findingCacheKey(run.workspaceId, run.id, reportDigest, finding)}`);
+
+    for (const citation of finding.citations) {
+      keys.add(`snapshot:${snapshotCacheKey(run.workspaceId, run.id, citation.sourceId)}`);
+    }
+
+    if (!reportSource && origin) {
+      const subject = subjectCacheKey(run, finding.questionId);
+
+      keys.add(`manifest:${subject}`);
+      keys.add(`subject-ledger:${subject}`);
+    }
+  }
+
+  return [...keys];
 }
 
 /** Verify the persisted finding and literal citations, not an arbitrary URL.
@@ -388,7 +470,7 @@ export async function publishedFindingSource(
 ): Promise<AssistantSource> {
   const cache = researchCache(budget);
 
-  const findingKey = fingerprint({ workspaceId, runId, reportDigest, finding });
+  const findingKey = findingCacheKey(workspaceId, runId, reportDigest, finding);
 
   const cached = cache.findings.get(findingKey);
 
@@ -437,7 +519,7 @@ export async function publishedFindingSource(
 
   const sourceIds = [...new Set(finding.citations.map((citation) => citation.sourceId))].sort();
 
-  const snapshotKey = (id: string) => `${workspaceId}:${runId}:${id}`;
+  const snapshotKey = (id: string) => snapshotCacheKey(workspaceId, runId, id);
 
   const missingIds = sourceIds.filter((id) => !cache.snapshots.has(snapshotKey(id)));
 
@@ -524,7 +606,7 @@ export async function validatePublishedResearchSource(
 
   const cache = researchCache(budget);
 
-  const publicationKey = `${workspaceId}:${principal.id}:${source.researchRunId}`;
+  const publicationKey = publicationCacheKey(workspaceId, principal.id, source.researchRunId);
 
   let publication = cache.publications.get(publicationKey);
 

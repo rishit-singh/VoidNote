@@ -1,5 +1,9 @@
 import type { AssistantPolicy } from "../../config/assistant";
-import type { AssistantSendReceipt, AssistantToolResult } from "../../contracts/assistant";
+import type {
+  AssistantSendReceipt,
+  AssistantSourceClosure,
+  AssistantToolResult,
+} from "../../contracts/assistant";
 import type {
   AdmissionExportRejectionReason,
   AssistantRejectedAdmission,
@@ -28,6 +32,8 @@ export type ActiveExecution = {
   requestedSteps: number[];
   toolCalls: number;
   tools: AssistantToolResult[];
+  /** Capacity closure owned by each read root; publication keeps the original roots. */
+  dependencyClosures?: AssistantSourceClosure[];
   memoryMutations?: AssistantMemoryMutation[];
   profileMutations?: AssistantProfileMutation[];
   cancelled: boolean;

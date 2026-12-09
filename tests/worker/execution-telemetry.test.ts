@@ -198,6 +198,29 @@ void test("WorkspaceError exposes only an allowlisted domain code", async (t) =>
   assert.equal(attributes.get("voidnote.error.domain_code"), "forbidden");
 });
 
+void test("validation exports actionable categories without issue paths or rejected content", async (t) => {
+  const { mf, bodies } = start(t);
+  for (const mode of ["summary-validation", "schema-validation"]) {
+    const response = await mf.dispatchFetch(`https://app.test/${mode}`);
+    assert.equal(response.status, 503);
+  }
+  for (const body of bodies) {
+    assert.doesNotMatch(body, /PRIVATE|custom rejection/);
+  }
+  const summary = spans(bodies[0]!)[0]!;
+  const summaryAttributes = new Map(summary.attributes.map(({ key, value }) => [key, value]));
+  assert.deepEqual(summaryAttributes.get("error.type"), {
+    stringValue: "SummaryOutputValidationError",
+  });
+  assert.deepEqual(summaryAttributes.get("voidnote.validation.reason"), {
+    stringValue: "citation",
+  });
+  const schema = spans(bodies[1]!)[0]!;
+  const schemaAttributes = new Map(schema.attributes.map(({ key, value }) => [key, value]));
+  assert.deepEqual(schemaAttributes.get("voidnote.validation.codes"), { stringValue: "too_big" });
+  assert.deepEqual(schemaAttributes.get("voidnote.validation.issue_count"), { intValue: 1 });
+});
+
 void test("missing credentials and collector failure preserve successful work", async (t) => {
   const disabled = start(t, false);
   const failing = start(t, true, true);

@@ -1,11 +1,21 @@
-import { assistantToolSchemasV8, toolDescriptionsV8 } from "./current";
+import {
+  assistantToolSchemasV8,
+  assistantToolSchemasV9,
+  toolDescriptionsV8,
+  toolDescriptionsV9,
+} from "./current";
 import {
   type AssistantToolName,
   assistantToolSchemasV6,
   historicalAssistantTools,
 } from "./historical";
 
-export { assistantToolSchemasV8, resolvedSourceWriteSchemas } from "./current";
+export {
+  assistantNoteReadSchemaV9,
+  assistantToolSchemasV8,
+  assistantToolSchemasV9,
+  resolvedSourceWriteSchemas,
+} from "./current";
 export {
   assistantToolDescriptions,
   type AssistantToolInput,
@@ -20,7 +30,9 @@ export {
 export { assistantOperationId } from "./operation-id";
 
 export function resolveAssistantExecutionContract(version: string) {
-  const current = version === "assistant-skills-v8";
+  const summaryFirst = version === "assistant-skills-v9";
+
+  const current = version === "assistant-skills-v8" || summaryFirst;
 
   const tools = assistantToolsForVersion(version);
 
@@ -31,6 +43,7 @@ export function resolveAssistantExecutionContract(version: string) {
   return {
     version,
     current,
+    summaryFirst,
     sourceReferences: current || version === "assistant-skills-v7",
     compactEvidence: modernTools || requiredContext,
     modernTools,
@@ -44,6 +57,10 @@ export function resolveAssistantExecutionContract(version: string) {
 export function assistantToolsForVersion(
   version: string,
 ): ReturnType<typeof historicalAssistantTools> {
+  if (version === "assistant-skills-v9") {
+    return { schemas: assistantToolSchemasV9, descriptions: toolDescriptionsV9 };
+  }
+
   if (version === "assistant-skills-v8") {
     return { schemas: assistantToolSchemasV8, descriptions: toolDescriptionsV8 };
   }

@@ -25,7 +25,9 @@ import type {
   AssistantTurn,
 } from "../../contracts/assistant";
 import {
+  ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT,
   assistantSendReceiptSchema,
+  assistantSourceIdentity,
   assistantSourceSchema,
   assistantToolResultSchema,
   assistantTurnSchema,
@@ -73,7 +75,11 @@ import {
   readAssistantOutputRange,
   readAssistantOutputText,
 } from "./output";
-import { prepareAssistantPublication } from "./publication";
+import {
+  assistantPublicationCapacity,
+  finalAssistantAnswerText,
+  prepareAssistantPublication,
+} from "./publication";
 import type { AssistantExecution, AssistantServices, AssistantTurnInput } from "./services/ports";
 import { assistantIdentityForVersion, loadAssistantSkills } from "./skills";
 import type { ActiveExecution, AssistantState, StoredRejectedAdmission } from "./state";
@@ -188,6 +194,12 @@ export class AssistantAgent extends Think<Cloudflare.Env, AssistantState> {
 
   #starting: Promise<unknown> = Promise.resolve();
   #writing: Promise<unknown> = Promise.resolve();
+  #publicationWriteReservation: {
+    turnId: string;
+    operationId: string;
+    sources: AssistantSource[];
+    additionalDependencies: number;
+  } | null = null;
   #preparedStep = 0;
   #contextLimitedStep = -1;
   #exporting: Promise<boolean> | null = null;
@@ -1789,6 +1801,66 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         );
       }
 
+      if (contract.summaryFirst && writeTools.has(name) && writeSchema) {
+        // Writes return one new entity, with validated provenance directly or
+        // beneath the created artifact/memory. Missing revision pins can become
+        // distinct from the original read identity in either representation.
+        const sources =
+          typeof serviceInput === "object" && serviceInput !== null && "sources" in serviceInput
+            ? z.array(assistantSourceSchema).parse(serviceInput.sources)
+            : [];
+
+        const repinnedSources = new Set(
+          sources
+            .filter(
+              (source) =>
+                (source.kind === "person" && source.contactRevision === undefined) ||
+                (!["url", "research-finding", "research-report"].includes(source.kind) &&
+                  source.revision === undefined),
+            )
+            .map(assistantSourceIdentity),
+        ).size;
+
+        const additionalDependencies = 1 + repinnedSources;
+
+        const capacity = assistantPublicationCapacity(
+          [...this.#dependencyClosures().flatMap((closure) => closure.dependencies), ...sources],
+          additionalDependencies,
+          this.#dependencyClosures().flatMap((closure) => closure.validationDependencies ?? []),
+        );
+
+        if (!capacity.fits) {
+          const failure = {
+            status: "failed" as const,
+            summary:
+              "No publication capacity remains for this write. No mutation was dispatched. Answer from the evidence already read and disclose the unsaved request.",
+            sources: [],
+          };
+
+          this.#storeTool({ id: operationId, name, ...failure }, scope.turnId);
+          reportDiagnostic({
+            operation: "assistant.validation",
+            outcome: "skipped",
+            scope: { ...scope, operationId },
+            details: {
+              stage: name,
+              reason: "write_dependency_capacity",
+              measured: capacity.measured,
+              limit: capacity.limit,
+            },
+          });
+
+          return failure;
+        }
+
+        this.#publicationWriteReservation = {
+          turnId: scope.turnId,
+          operationId,
+          sources,
+          additionalDependencies,
+        };
+      }
+
       const output = await this.createServices().executeTool(name, serviceInput, {
         ...scope,
         threadId: execution.thread.id,
@@ -1798,6 +1870,47 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       });
 
       serviceReturned = true;
+
+      let dependencyClosures: NonNullable<ActiveExecution["dependencyClosures"]> =
+        output.sources.map((source) => ({
+          source,
+          dependencies: [source],
+        }));
+
+      if (
+        contract.summaryFirst &&
+        output.sources.some((source) =>
+          ["artifact", "memory", "message", "research-finding", "research-report"].includes(
+            source.kind,
+          ),
+        )
+      ) {
+        const services = this.createServices();
+
+        if (!services.readDependencies) {
+          throw new Error("Assistant dependency discovery is unavailable.");
+        }
+
+        // The service result is already acknowledged. If discovery fails after
+        // a write, its outcome must remain uncertain rather than invite replay.
+        dependencyClosures = await services.readDependencies(
+          execution.principal,
+          scope.workspaceId,
+          output.sources,
+        );
+        this.#checkLocalActive(turnId);
+      }
+
+      const dependencies = z
+        .array(assistantSourceSchema)
+        .max(ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT)
+        .parse([
+          ...new Map(
+            dependencyClosures
+              .flatMap((closure) => closure.dependencies)
+              .map((source) => [assistantSourceIdentity(source), source]),
+          ).values(),
+        ]);
 
       const modelOutput = contract.compactEvidence ? assistantModelEvidence(output) : output;
 
@@ -1852,10 +1965,9 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
           : { ...(compactModelOutput as Record<string, unknown>), sourceRefs: sourceReferences }
         : compactModelOutput;
 
-      if (
-        new TextEncoder().encode(JSON.stringify(modelResult)).byteLength >
-        execution.policy.maxToolResultBytes
-      ) {
+      const modelResultBytes = new TextEncoder().encode(JSON.stringify(modelResult)).byteLength;
+
+      if (modelResultBytes > execution.policy.maxToolResultBytes) {
         if (readTools.has(name)) {
           const failure = {
             status: "failed" as const,
@@ -1864,6 +1976,18 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
           };
 
           this.#storeTool({ id: operationId, name, ...failure }, scope.turnId);
+
+          reportDiagnostic({
+            operation: "assistant.validation",
+            outcome: "skipped",
+            scope: { workspaceId: scope.workspaceId, turnId: scope.turnId, operationId },
+            details: {
+              stage: name,
+              reason: "tool_result_bytes",
+              measured: modelResultBytes,
+              limit: execution.policy.maxToolResultBytes,
+            },
+          });
 
           return failure;
         }
@@ -1891,7 +2015,69 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
           ? assistantProfileMutationSchema.parse({ name, operationId, input: serviceInput })
           : undefined;
 
-      this.#storeTool(result, scope.turnId, invalidatedSources, memoryMutation, profileMutation);
+      if (contract.summaryFirst) {
+        const invalidated = new Set(invalidatedSources.map(sourceIdentity));
+
+        const retainedClosures = this.#dependencyClosures().filter(
+          (closure) => !invalidated.has(sourceIdentity(closure.source)),
+        );
+
+        const retained = retainedClosures.flatMap((closure) => closure.dependencies);
+
+        const reservation = this.#publicationWriteReservation;
+
+        const otherWrite =
+          reservation?.turnId === scope.turnId && reservation.operationId !== operationId
+            ? reservation
+            : null;
+
+        const capacity = assistantPublicationCapacity(
+          [...retained, ...dependencies, ...result.sources, ...(otherWrite?.sources ?? [])],
+          otherWrite?.additionalDependencies ?? 0,
+          [...retainedClosures, ...dependencyClosures].flatMap(
+            (closure) => closure.validationDependencies ?? [],
+          ),
+        );
+
+        if (!capacity.fits) {
+          if (!readTools.has(name)) {
+            throw new Error("Write acknowledgement exceeded its reserved dependency capacity.");
+          }
+
+          const failure = {
+            status: "failed" as const,
+            summary:
+              "This read would exceed the remaining publication dependency capacity. Its evidence was not exposed. Use a narrower read or answer from the evidence already read.",
+            sources: [],
+          };
+
+          this.#storeTool({ id: operationId, name, ...failure }, scope.turnId);
+          reportDiagnostic({
+            operation: "assistant.validation",
+            outcome: "skipped",
+            scope: { ...scope, operationId },
+            details: {
+              stage: name,
+              reason: "read_dependency_capacity",
+              measured: capacity.measured,
+              limit: capacity.limit,
+            },
+          });
+
+          return failure;
+        }
+      }
+
+      // No await between cumulative admission and retention: concurrent tool
+      // completions cannot both claim the same remaining dependency capacity.
+      this.#storeTool(
+        result,
+        scope.turnId,
+        invalidatedSources,
+        memoryMutation,
+        profileMutation,
+        dependencyClosures,
+      );
 
       return modelResult;
     } catch (error) {
@@ -1899,7 +2085,7 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       // persistence failure cannot establish that a committed mutation rolled back.
       // Both research admission paths are transactional; post-acceptance dispatch
       // errors are settled/reported by the service and cannot reach this catch.
-      if (!serviceReturned && definitiveToolRejection(name, error)) {
+      if ((!serviceReturned || readTools.has(name)) && definitiveToolRejection(name, error)) {
         const guidance =
           error.code === "forbidden"
             ? "Access denied; do not bypass authorization."
@@ -1914,6 +2100,13 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         };
 
         this.#storeTool({ id: operationId, name, ...failure }, scope.turnId);
+
+        reportDiagnostic({
+          operation: "assistant.validation",
+          outcome: "skipped",
+          scope: { workspaceId: scope.workspaceId, turnId: scope.turnId, operationId },
+          details: { stage: name, reason: error.code },
+        });
 
         return failure;
       }
@@ -1946,6 +2139,10 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
         summary: "The operation's outcome is uncertain. Do not claim success or repeat it.",
         sources: [],
       };
+    } finally {
+      if (this.#publicationWriteReservation?.operationId === operationId) {
+        this.#publicationWriteReservation = null;
+      }
     }
   }
 
@@ -1974,10 +2171,12 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return;
     }
 
-    const text = result.message.parts
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("\n");
+    const text = this.#contract().summaryFirst
+      ? finalAssistantAnswerText(result.message.parts)
+      : result.message.parts
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n");
 
     await this.#queueCompletion(text);
   }
@@ -1994,9 +2193,22 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
       return;
     }
 
-    const publication = prepareAssistantPublication(text, active);
+    const publication = prepareAssistantPublication(
+      text,
+      active,
+      this.#contract().summaryFirst ? "final-step" : "historical",
+    );
 
     if (publication.kind === "failure") {
+      reportDiagnostic({
+        operation: "assistant.validation",
+        outcome: "failed",
+        scope: this.#turnInput(),
+        details: {
+          stage: "publication",
+          reason: publication.preferWriteFailure ? "invalid_final_answer" : "dependency_capacity",
+        },
+      });
       const lastWrite =
         publication.preferWriteFailure && this.#contract().current
           ? [...active.tools].reverse().find((entry) => writeTools.has(entry.name))
@@ -2049,10 +2261,12 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
 
       if (message?.role === "assistant" && this.state.active?.turnId === active.turnId) {
         await this.#queueCompletion(
-          message.parts
-            .filter((part) => part.type === "text")
-            .map((part) => part.text ?? "")
-            .join("\n"),
+          this.#contract().summaryFirst
+            ? finalAssistantAnswerText(message.parts)
+            : message.parts
+                .filter((part) => part.type === "text")
+                .map((part) => part.text ?? "")
+                .join("\n"),
         );
       }
     }
@@ -2416,12 +2630,24 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     this.setState({ ...this.state, active: { ...this.#active(), ...patch } });
   }
 
+  #dependencyClosures(): NonNullable<ActiveExecution["dependencyClosures"]> {
+    const active = this.#active();
+
+    return (
+      active.dependencyClosures ??
+      active.tools.flatMap((entry) =>
+        entry.sources.map((source) => ({ source, dependencies: [source] })),
+      )
+    );
+  }
+
   #storeTool(
     result: AssistantToolResult,
     turnId: string,
     invalidatedSources: Array<Pick<AssistantSource, "kind" | "id">> = [],
     memoryMutation?: AssistantMemoryMutation,
     profileMutation?: AssistantProfileMutation,
+    dependencyClosures?: ActiveExecution["dependencyClosures"],
   ): void {
     if (this.state.active?.turnId !== turnId) {
       return;
@@ -2432,6 +2658,21 @@ ${continuity} When a tool explicitly invalidates or supersedes a source, disrega
     const invalidated = new Set(invalidatedSources.map(sourceIdentity));
 
     this.#updateActive({
+      ...(active.policy.skillVersion === "assistant-skills-v9" && result.status === "succeeded"
+        ? {
+            dependencyClosures: [
+              ...new Map(
+                [
+                  ...this.#dependencyClosures().filter(
+                    (closure) => !invalidated.has(sourceIdentity(closure.source)),
+                  ),
+                  ...(dependencyClosures ??
+                    result.sources.map((source) => ({ source, dependencies: [source] }))),
+                ].map((closure) => [assistantSourceIdentity(closure.source), closure]),
+              ).values(),
+            ],
+          }
+        : {}),
       ...(memoryMutation
         ? { memoryMutations: [...(active.memoryMutations ?? []), memoryMutation] }
         : {}),

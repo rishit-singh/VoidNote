@@ -30,11 +30,16 @@ export {
 export type {
   AssistantMessage,
   AssistantSource,
+  AssistantSourceClosure,
   AssistantToolResult,
   AssistantTurn,
 } from "./records";
 export {
+  ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT,
+  ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
+  ASSISTANT_TOOL_SOURCE_LIMIT,
   assistantMessageSchema,
+  assistantSourceIdentity,
   assistantSourceSchema,
   assistantToolResultSchema,
   assistantTurnSchema,

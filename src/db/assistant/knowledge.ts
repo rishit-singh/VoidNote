@@ -306,12 +306,20 @@ export function createKnowledgeOperations(db: Database | Transaction) {
           throw new WorkspaceError("conflict", "Source-supported memory requires evidence");
         }
 
+        // The new memory itself is depth zero and consumes one source identity.
+        validationBudget.remaining -= 1;
+
+        if (validationBudget.remaining < 0) {
+          throw new WorkspaceError("conflict", "Too many source dependencies to validate");
+        }
+
         const sources = await validateSources(
           tx,
           principal,
           workspaceId,
           input.sources,
           validationBudget,
+          1,
         );
 
         await validateResearchMemorySubjects(
@@ -563,6 +571,8 @@ export function createKnowledgeOperations(db: Database | Transaction) {
 
         const budget = sourceValidationBudget();
 
+        // Validate the replacement graph underneath its retained memory root.
+        budget.remaining -= 1;
         budget.forbiddenMemoryId = id;
         const pinnedSources = await validateSources(
           tx,
@@ -570,6 +580,7 @@ export function createKnowledgeOperations(db: Database | Transaction) {
           workspaceId,
           input.sources,
           budget,
+          1,
         );
 
         await validateResearchMemorySubjects(
@@ -637,7 +648,11 @@ export function createKnowledgeOperations(db: Database | Transaction) {
 
         guardNewWrite(turn);
 
-        const sources = await validateSources(tx, principal, workspaceId, input.sources);
+        const budget = sourceValidationBudget();
+
+        // Do not commit a parent whose resulting provenance is already too deep.
+        budget.remaining -= 1;
+        const sources = await validateSources(tx, principal, workspaceId, input.sources, budget, 1);
 
         let noteId = input.noteId;
 

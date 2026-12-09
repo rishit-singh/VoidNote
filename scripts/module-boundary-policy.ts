@@ -18,8 +18,8 @@ type LegacyGroup = {
 export const moduleBoundaries: readonly ModuleBoundary[] = [
   {
     root: "src/ai/assistant",
-    // The server history reader uses a pure projection without loading the Worker runtime.
-    publicFiles: ["index.ts", "admission-history.ts"],
+    // History and publication projections can run without loading the Worker runtime.
+    publicFiles: ["index.ts", "admission-history.ts", "publication.ts"],
   },
   {
     root: "src/ai/summary",

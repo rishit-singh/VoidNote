@@ -6,6 +6,7 @@
  * Durable Object, Workflow, or retry boundaries.
  */
 import { context, trace, type SpanContext } from "@opentelemetry/api";
+import { SummaryOutputValidationError } from "../contracts/analysis";
 import { reportDiagnostic } from "./diagnostics";
 import { ensureTraceContext } from "./context";
 
@@ -333,6 +334,12 @@ async function summaryTraceWork<T>(
       ...identifiers,
       { key: "voidnote.stage", value: { stringValue: stage } },
       { key: "voidnote.outcome", value: { stringValue: outcome } },
+      ...(error instanceof SummaryOutputValidationError
+        ? [
+            { key: "error.type", value: { stringValue: "SummaryOutputValidationError" } },
+            { key: "voidnote.validation.reason", value: { stringValue: error.reason } },
+          ]
+        : []),
       {
         key: "voidnote.duration_ms",
         value: { intValue: String(Math.max(0, Date.now() - started)) },

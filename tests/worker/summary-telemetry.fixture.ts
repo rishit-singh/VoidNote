@@ -1,4 +1,5 @@
 import { emitSummaryUsage, summaryTrace, summaryTraceId } from "../../src/telemetry/summary";
+import { SummaryOutputValidationError } from "../../src/contracts/analysis";
 
 const scope = {
   workspaceId: "11111111-1111-4111-8111-111111111111",
@@ -12,6 +13,11 @@ export default {
   async fetch(request: Request, env): Promise<Response> {
     const mode = new URL(request.url).pathname.slice(1);
     try {
+      if (mode === "validation") {
+        await summaryTrace(env, scope, "workflow.publish", () => {
+          throw new SummaryOutputValidationError("compression");
+        });
+      }
       if (mode === "fail-domain") {
         const expectedError = new Error("PRIVATE provider stack and transcript content");
         try {

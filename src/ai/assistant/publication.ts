@@ -1,30 +1,83 @@
-import { z } from "zod";
-
-import { type AssistantSource, assistantSourceSchema } from "../../contracts/assistant";
+import {
+  ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT,
+  ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
+  assistantMessageSchema,
+  type AssistantSource,
+  assistantSourceIdentity,
+} from "../../contracts/assistant";
 import type { AssistantCompletion } from "./services/ports";
 
-const retrievalOnlyIntroduction =
+const historicalRetrievalIntroduction =
   /^(?:i(?:'|’)ll (?:look|check|search|review|read|find|pull)|let me (?:look|check|search|review|read|find)|i(?:'|’)m going to (?:look|check|search|review|read|find))\b[^.!?]*[.!?]?$/i;
 
+type AnswerPart = { type: string; text?: string };
+
+/** Pure selection also works after native message recovery; no callback state is needed. */
+export function finalAssistantAnswerText(parts: ReadonlyArray<AnswerPart>): string {
+  let start = 0;
+
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    if (parts[index]!.type === "step-start") {
+      start = index;
+      break;
+    }
+  }
+
+  const finalStep = parts.slice(start);
+
+  if (finalStep.some((part) => part.type.startsWith("tool-") || part.type === "dynamic-tool")) {
+    return "";
+  }
+
+  return finalStep
+    .filter((part) => part.type === "text")
+    .map((part) => part.text ?? "")
+    .join("\n");
+}
+
 function uniqueSources(sources: AssistantSource[]): AssistantSource[] {
-  return [
-    ...new Map(
-      sources.map((source) => {
-        const identity = [source.kind, source.id, source.revision ?? null];
+  return [...new Map(sources.map((source) => [assistantSourceIdentity(source), source])).values()];
+}
 
-        const key =
-          source.researchRunId || source.researchBatchId
-            ? JSON.stringify([
-                ...identity,
-                source.researchRunId ?? null,
-                source.researchBatchId ?? null,
-              ])
-            : JSON.stringify(identity);
+/** Admission must run before exposing evidence or dispatching a reserved write.
+ * The caller supplies retained root-owned closures after acknowledged invalidations.
+ * Research validation keys bound internal publication/snapshot work separately
+ * from public source identities. Publication still revalidates both live.
+ */
+export function assistantPublicationCapacity(
+  sources: readonly AssistantSource[],
+  reservedDependencies = 0,
+  validationDependencies: readonly string[] = [],
+): { fits: boolean; measured: number; limit: number; remaining: number } {
+  if (!Number.isSafeInteger(reservedDependencies) || reservedDependencies < 0) {
+    throw new RangeError("Invalid publication dependency reservation.");
+  }
 
-        return [key, source];
-      }),
-    ).values(),
-  ];
+  const measured = new Set(sources.map(assistantSourceIdentity)).size + reservedDependencies;
+
+  const researchMeasured = new Set(validationDependencies).size;
+
+  if (researchMeasured > ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT) {
+    return {
+      fits: false,
+      measured: researchMeasured,
+      limit: ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
+      remaining: 0,
+    };
+  }
+
+  return {
+    fits: measured <= ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT,
+    measured,
+    limit: ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT,
+    remaining: Math.max(
+      0,
+      Math.min(
+        ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT - measured,
+        ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT - researchMeasured,
+      ),
+    ),
+  };
 }
 
 type PublicationPreparation =
@@ -32,29 +85,38 @@ type PublicationPreparation =
   | { kind: "failure"; error: string; preferWriteFailure: boolean };
 
 export function prepareAssistantPublication(
+  // The runtime supplies only the final answer step, never narration before tool calls.
   text: string,
   { tools, memoryMutations, profileMutations }: Omit<AssistantCompletion, "text" | "sources">,
+  answerSemantics: "final-step" | "historical" = "final-step",
 ): PublicationPreparation {
-  const usedEvidenceRead = tools.some(
-    (entry) =>
-      entry.status === "succeeded" &&
-      ["notes_search", "notes_get", "artifact_get"].includes(entry.name),
-  );
+  if (!text.trim() || text.length > 100_000) {
+    return {
+      kind: "failure",
+      error: "The assistant did not produce a valid final reply.",
+      preferWriteFailure: true,
+    };
+  }
 
-  const failure =
-    !text.trim() || text.length > 100_000
-      ? "The assistant did not produce a valid final reply."
-      : usedEvidenceRead && retrievalOnlyIntroduction.test(text.trim())
-        ? "The assistant exhausted its turn without producing an evidence-based answer."
-        : null;
-
-  if (failure) {
-    return { kind: "failure", error: failure, preferWriteFailure: true };
+  if (
+    answerSemantics === "historical" &&
+    tools.some(
+      (entry) =>
+        entry.status === "succeeded" &&
+        ["notes_search", "notes_get", "artifact_get"].includes(entry.name),
+    ) &&
+    historicalRetrievalIntroduction.test(text.trim())
+  ) {
+    return {
+      kind: "failure",
+      error: "The assistant exhausted its turn without producing an evidence-based answer.",
+      preferWriteFailure: true,
+    };
   }
 
   const sources = uniqueSources(tools.flatMap((entry) => entry.sources));
 
-  if (sources.length > 100) {
+  if (!assistantPublicationCapacity(sources).fits) {
     return {
       kind: "failure",
       error: "The assistant reply exceeds its source dependency limit.",
@@ -67,7 +129,7 @@ export function prepareAssistantPublication(
     completion: {
       text,
       tools,
-      sources: z.array(assistantSourceSchema).max(100).parse(sources),
+      sources: assistantMessageSchema.shape.sources.parse(sources),
       ...(memoryMutations?.length ? { memoryMutations } : {}),
       ...(profileMutations?.length ? { profileMutations } : {}),
     },

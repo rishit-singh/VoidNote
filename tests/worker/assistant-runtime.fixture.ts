@@ -59,6 +59,7 @@ export class AssistantAgent extends ApplicationAssistantAgent {
         return records.map((record) => ({ ...record, updatedAt: new Date(record.updatedAt) }));
       },
       executeTool: (...args) => invoke("executeTool", args),
+      readDependencies: (...args) => invoke("readDependencies", args),
       admitModelRequest: (...args) => invoke("admitModelRequest", args),
     };
     if (Reflect.get(this.env, "ASSISTANT_TEST_CONTEXT_SUMMARY") === "true") {
@@ -79,6 +80,7 @@ export class AssistantAgent extends ApplicationAssistantAgent {
         const tools = reply.tools ?? (reply.tool ? [reply.tool] : []);
         const delta = tools.length
           ? {
+              ...(reply.text ? { content: reply.text } : {}),
               tool_calls: tools.map((entry, index) => ({
                 index,
                 id: entry.id ?? "fixture-tool-1",

@@ -12,7 +12,7 @@ import {
   assistantToolSchemas,
   assistantToolsForVersion,
 } from "../../src/ai/assistant/tools";
-import { readAssistantPolicy } from "../../src/config/assistant";
+import { AssistantConfigurationError, readAssistantPolicy } from "../../src/config/assistant";
 
 void test("bundled native skill source exposes real instructions and eval resources", async () => {
   const source = loadAssistantSkills("assistant-skills-v1");
@@ -46,7 +46,10 @@ void test("bundled native skill source exposes real instructions and eval resour
 
 void test("activation requires an enabled model but ignores obsolete allowance configuration", () => {
   assert.equal(readAssistantPolicy({}), null);
-  assert.equal(readAssistantPolicy({ ASSISTANT_ENABLED: "true" }), null);
+  assert.throws(
+    () => readAssistantPolicy({ ASSISTANT_ENABLED: "true" }),
+    AssistantConfigurationError,
+  );
   assert.equal(
     readAssistantPolicy({
       ASSISTANT_ENABLED: "true",
@@ -63,7 +66,7 @@ void test("activation requires an enabled model but ignores obsolete allowance c
       ASSISTANT_BUDGET_ID: "10000000-0000-4000-8000-000000000001",
       ASSISTANT_RATE_VERSION_ID: "10000000-0000-4000-8000-000000000006",
     })?.maxSteps,
-    8,
+    24,
   );
   assert.equal(
     readAssistantPolicy({
@@ -72,7 +75,7 @@ void test("activation requires an enabled model but ignores obsolete allowance c
       ASSISTANT_BUDGET_ID: "10000000-0000-4000-8000-000000000001",
       ASSISTANT_RATE_VERSION_ID: "10000000-0000-4000-8000-000000000006",
     })?.skillVersion,
-    "assistant-skills-v8",
+    "assistant-skills-v9",
   );
 });
 

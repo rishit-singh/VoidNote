@@ -64,6 +64,6 @@ void test("external services require credentials and feature configuration, not 
     isConnectorAvailable(readConnectorPolicy({ ...connector, COMPOSIO_API_KEY: "" })),
     false,
   );
-  assert.equal(readAssistantPolicy({ ASSISTANT_ENABLED: "true" }), null);
+  assert.throws(() => readAssistantPolicy({ ASSISTANT_ENABLED: "true" }), /ASSISTANT_MODEL/);
   assert.equal(readAssistantPolicy({ ASSISTANT_MODEL: "@cf/fixture/model" }), null);
 });

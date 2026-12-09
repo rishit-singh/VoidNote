@@ -4,10 +4,13 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import {
+  ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT,
+  ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
   assistantArtifactSchema,
   assistantMemorySchema,
   assistantMessageSchema,
   type AssistantSource,
+  assistantSourceIdentity,
   assistantThreadSchema,
   assistantTurnSchema,
 } from "../../contracts/assistant";
@@ -42,7 +45,7 @@ export type ThreadRow = typeof assistantThreads.$inferSelect;
 export type TurnRow = typeof assistantTurns.$inferSelect;
 export type AssistantWriteContext = { turnId: string };
 export const active = (turn: TurnRow) => turn.status === "queued" || turn.status === "running";
-export const MAX_SOURCE_DEPENDENCIES = 256;
+export const MAX_SOURCE_DEPENDENCIES = ASSISTANT_PUBLICATION_DEPENDENCY_LIMIT;
 
 export const MAX_SOURCE_DEPTH = 8;
 
@@ -61,9 +64,11 @@ export type ProfileSupersession = {
 
 export type SourceValidationBudget = {
   remaining: number;
+  researchRemaining?: number;
   research?: ResearchSourceCache;
   transcripts?: TranscriptSourceSnapshot;
   memo?: Map<string, ValidatedSource>;
+  counted?: Set<string>;
   visiting?: Set<string>;
   frames?: { depth: number; deepest: number }[];
   forbiddenMemoryId?: string;
@@ -83,7 +88,8 @@ type ValidatedSource = {
 
 export const sourceValidationBudget = (memoize = false): SourceValidationBudget => ({
   remaining: MAX_SOURCE_DEPENDENCIES,
-  ...(memoize ? { memo: new Map(), visiting: new Set(), frames: [] } : {}),
+  researchRemaining: ASSISTANT_RESEARCH_VALIDATION_DEPENDENCY_LIMIT,
+  ...(memoize ? { memo: new Map(), counted: new Set(), visiting: new Set(), frames: [] } : {}),
 });
 
 export function artifactChecksum(content: string) {
@@ -403,7 +409,7 @@ export async function validateSources(
     // supersession mode are: a successful current read must never mask a stale
     // revision or let current memory provenance use predecessor exemptions.
     const key = fingerprint({
-      source: { ...source, label: undefined },
+      source: assistantSourceIdentity(source),
       allowMemorySupersession:
         source.kind === "memory" || source.kind === "message" ? allowMemorySupersession : undefined,
       forbiddenMemoryId: budget.forbiddenMemoryId,
@@ -490,7 +496,7 @@ export async function validateSources(
 
   for (const source of sources) {
     for (const dependency of results.get(source)!) {
-      const key = fingerprint({ ...dependency, label: undefined });
+      const key = assistantSourceIdentity(dependency);
 
       if (seen.has(key)) {
         continue;
@@ -533,7 +539,14 @@ async function validateSourceBatch(
   );
 
   for (const source of ordered) {
-    budget.remaining -= 1;
+    // Validation contexts remain distinct in the memo/visiting keys. Capacity is
+    // a bound on source identities, not the number of supersession contexts.
+    const identity = assistantSourceIdentity(source);
+
+    if (!budget.counted?.has(identity)) {
+      budget.remaining -= 1;
+      budget.counted?.add(identity);
+    }
 
     if (budget.remaining < 0) {
       throw new WorkspaceError("conflict", "Too many source dependencies to validate");

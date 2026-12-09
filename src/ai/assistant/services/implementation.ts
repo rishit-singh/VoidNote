@@ -23,13 +23,15 @@ import { dispatchResearchItem } from "../../research";
 import { dispatchResearchRun } from "../../research/runs";
 import type { ResearchCommandAcknowledgement } from "../context/history";
 import { createAssistantReaders } from "../context/retrieval";
+import { readAssistantSelectedEvidence } from "../context/summary";
 import {
+  assistantNoteReadSchemaV9,
   assistantToolSchemas,
   assistantToolSchemasV3,
   assistantToolSchemasV5,
   assistantToolSchemasV6,
   resolveAssistantExecutionContract,
-} from "../tools";
+} from "../tools/index";
 import type { AssistantExecution, AssistantServices } from "./ports";
 
 function uniqueResearchSources(sources: AssistantSource[]): AssistantSource[] {
@@ -74,6 +76,8 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
       repository((repo) => repo.authorizeThread(principal, workspaceId, threadId)),
     outputThread: (principal, workspaceId, threadId) =>
       repository((repo) => repo.outputThread(principal, workspaceId, threadId)),
+    readDependencies: (principal, workspaceId, sources) =>
+      repository((repo) => repo.readDependencies(principal, workspaceId, sources)),
     beginTurn: (workspaceId, turnId) => repository((repo) => repo.beginTurn(workspaceId, turnId)),
     completeTurn: (workspaceId, turnId, completion) =>
       repository((repo) => repo.completeTurn(workspaceId, turnId, completion)),
@@ -601,7 +605,34 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
 
           let input: NoteReadInput;
 
-          if (contract.profileWrites) {
+          if (contract.summaryFirst) {
+            const parsed = assistantNoteReadSchemaV9.parse(value);
+
+            if (parsed.section !== "authored" && parsed.section !== "transcript") {
+              // Reserve room for the runtime envelope and durable source handles.
+              const result = await readAssistantSelectedEvidence(
+                env,
+                current.principal,
+                context.workspaceId,
+                parsed,
+                Math.floor(current.policy.maxToolResultBytes / 2),
+              );
+
+              return {
+                summary: `Read selected ${parsed.section}; coverage: ${result.coverage}.`,
+                data: result,
+                sources: result.sources,
+              };
+            }
+
+            input = {
+              noteId: parsed.noteId,
+              section: parsed.section,
+              ...(parsed.cursor ? { cursor: parsed.cursor } : {}),
+              offset: parsed.offset,
+              length: parsed.length,
+            };
+          } else if (contract.profileWrites) {
             const parsed = assistantToolSchemasV3.notes_get.parse(value);
 
             input = {
@@ -658,7 +689,11 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
         case "contacts_get": {
           const input = assistantToolSchemas.contacts_get.parse(value);
 
-          const result = await readers.getContacts(input.personIds, input.fieldGroups);
+          const result = await readers.getContacts(
+            input.personIds,
+            input.fieldGroups,
+            contract.summaryFirst,
+          );
 
           const currentResult = contract.current
             ? result.map(({ revision, detailsRevision, ...person }) => ({
@@ -669,7 +704,13 @@ export function createAssistantServices(env: Cloudflare.Env): AssistantServices 
             : result;
 
           return {
-            summary: `Read ${result.length} current saved contacts.${input.fieldGroups.includes("researchFacts") ? " Research findings are separate generated evidence; check their identity revisions and use research_get for full citations." : ""}`,
+            summary: `Read ${result.length} current saved contacts.${
+              input.fieldGroups.includes("researchFacts")
+                ? contract.summaryFirst
+                  ? " Research discovery contains identifiers and questions only. Use research_get to read tracked findings and exact citations."
+                  : " Research findings are separate generated evidence; check their identity revisions and use research_get for full citations."
+                : ""
+            }`,
             data: currentResult,
             sources: result.map((person) => ({
               kind: "person",

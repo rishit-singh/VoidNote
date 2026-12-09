@@ -3,6 +3,7 @@ import type {
   AssistantMessage,
   AssistantSendReceipt,
   AssistantSource,
+  AssistantSourceClosure,
   AssistantThread,
   AssistantToolResult,
   AssistantTurn,
@@ -124,6 +125,12 @@ export interface AssistantServices {
    * this is not a current profile read, a new saved message, or a memory write.
    */
   contextSummary?(workspaceId: string, threadId: string): Promise<ConversationSummary | null>;
+  /** Read-side closure for v9 admission. Publication rechecks live authority. */
+  readDependencies?(
+    principal: Principal,
+    workspaceId: string,
+    sources: AssistantSource[],
+  ): Promise<AssistantSourceClosure[]>;
   executeTool(
     name: AssistantToolName,
     input: unknown,

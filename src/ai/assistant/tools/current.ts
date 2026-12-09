@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { summaryAnalysisSchema } from "../../../contracts/analysis";
 import {
   createAssistantArtifactSchema,
   rememberAssistantMemorySchema,
@@ -100,4 +101,64 @@ export const toolDescriptionsV8 = {
     "Save explicitly requested, supported memory. Use sourceRefs returned by reads in this turn; user-stated preferences may have no sources.",
   memory_revise:
     "Revise using the exact memory revision and independent sourceRefs from this turn. Never cite the target memory itself; user-authored corrections may use no sources.",
+};
+
+export const assistantNoteReadSchemaV9 = z
+  .object({
+    noteId: z.uuid(),
+    section: z
+      .enum(["authored", "summary", "summary-evidence", "annotations", "transcript"])
+      .default("summary"),
+    summaryJobId: z.uuid().optional(),
+    summarySections: z.array(summaryAnalysisSchema.keyof()).min(1).max(13).optional(),
+    quoteIds: z.array(z.string().min(1).max(160)).max(20).optional(),
+    evidenceIds: z.array(z.uuid()).max(20).optional(),
+    offset: z.number().int().min(0).default(0),
+    limit: z.number().int().min(1).max(40).default(10),
+    length: z.number().int().min(1).max(12_000).default(12_000),
+    cursor: z.string().max(2000).optional(),
+  })
+  .strict()
+  .superRefine((input, context) => {
+    const evidence = input.section === "summary-evidence";
+
+    if (
+      evidence &&
+      (!input.summaryJobId || !(input.quoteIds?.length || input.evidenceIds?.length))
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Summary evidence requires summaryJobId and selected quoteIds or evidenceIds.",
+      });
+    }
+
+    if (input.section === "summary" && input.offset > 0 && !input.summaryJobId) {
+      context.addIssue({
+        code: "custom",
+        message: "Summary continuation requires the returned summaryJobId.",
+      });
+    }
+
+    if (
+      (!evidence && (input.quoteIds !== undefined || input.evidenceIds !== undefined)) ||
+      (input.section !== "summary" && input.summarySections !== undefined) ||
+      (!["summary", "summary-evidence"].includes(input.section) && input.summaryJobId !== undefined)
+    ) {
+      context.addIssue({ code: "custom", message: "Selection fields do not match the section." });
+    }
+
+    if (["summary", "summary-evidence", "annotations"].includes(input.section) && input.cursor) {
+      context.addIssue({ code: "custom", message: "Use nextOffset for selected saved evidence." });
+    }
+  });
+
+export const assistantToolSchemasV9 = {
+  ...assistantToolSchemasV8,
+  notes_get: assistantNoteReadSchemaV9,
+};
+
+export const toolDescriptionsV9 = {
+  ...toolDescriptionsV8,
+  notes_get:
+    "Read selected saved Summary sections first (default quickSummary). Retain summaryJobId for subsequent pages and summary-evidence reads selecting exact quoteIds or evidenceIds. Stale Summary returns metadata only with stale_summary; use current filtered transcript_read instead. annotations discovers this actor's saved annotations on the note; use artifact_get for selected content. Read authored text or filtered transcript_read only for remaining gaps. Offset/limit page selected items; follow nextOffset, respect omissions and never reread identical pages.",
 };

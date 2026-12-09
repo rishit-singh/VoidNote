@@ -963,6 +963,8 @@ void test(
   { timeout: 15_000 },
   async (t) => {
     const worker = fixture(t, { holdExport: true });
+    // Runtime startup is not part of the held SQL admission-boundary assertion.
+    await worker.inspect();
     const receipt = assistantSendReceiptSchema.parse(
       await bounded(worker.dispatch("/accept", command), "accept"),
     );

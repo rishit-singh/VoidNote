@@ -1,5 +1,6 @@
 // Compatibility for callers that import this file explicitly.
 export {
+  assistantNoteReadSchemaV9,
   assistantOperationId,
   assistantToolDescriptions,
   type AssistantToolInput,
@@ -13,6 +14,7 @@ export {
   assistantToolSchemasV6,
   assistantToolSchemasV7,
   assistantToolSchemasV8,
+  assistantToolSchemasV9,
   assistantToolsForVersion,
   resolveAssistantExecutionContract,
   resolvedSourceWriteSchemas,

@@ -832,6 +832,7 @@ for (const pause of ["authorization", "native-read"] as const) {
       const reset = await next();
       assert.ok(reset.type === "reset");
       assert.equal(reset.text, "Replacement", "the pre-reset pump must not emit its result");
+      output.wake(); // The next native append arrives while this range awaits ACK.
       await output.acknowledge({
         type: "ack",
         connectionId,
@@ -846,6 +847,194 @@ for (const pause of ["authorization", "native-read"] as const) {
     },
   );
 }
+
+void test(
+  "v2 empty wakes use one live check, applied ACKs do not poll, and producer bursts stay batched",
+  { timeout: 5_000 },
+  async (t) => {
+    let authorizations = 0;
+    let reads = 0;
+    let cursor = 10;
+    let text = "";
+    let revoked = false;
+    const output = new AssistantThreadOutput({
+      thread() {
+        authorizations++;
+        return Promise.resolve(
+          revoked ? null : { threadId, turn: { id: turnId, threadId, status: "running" as const } },
+        );
+      },
+      range(_turnId, from) {
+        reads++;
+        return Promise.resolve({
+          streamId: "native",
+          from,
+          next: cursor,
+          text: cursor > from ? text : "",
+          lastTextId: "text",
+          reset: from === 0,
+        });
+      },
+    });
+    const lease = await output.createLease({ workspaceId, threadId, actorId: workspaceId });
+    const connectionId = randomUUID().replaceAll("-", "");
+    const stream = await output.open({ workspaceId, threadId, connectionId, ticket: lease.ticket });
+    const reader = stream.getReader();
+    t.after(() => reader.cancel());
+    let delivered = false;
+    const first = reader.read().then((result) => {
+      delivered = true;
+      return result;
+    });
+    await delay(300);
+    assert.equal(delivered, false, "metadata-only segments must not occupy the one-range ACK slot");
+    assert.equal(authorizations, 3, "mint, open and one idle authorization");
+    assert.equal(reads, 1);
+
+    cursor = 100;
+    text = "Answer";
+    for (let index = 0; index < 100; index++) output.wake();
+    const frame = assistantOutputV2FrameSchema.parse(
+      JSON.parse(new TextDecoder().decode((await first).value)),
+    );
+    assert.ok(frame.type === "reset");
+    assert.equal(frame.text, "Answer");
+    assert.equal(frame.next, 100);
+    assert.equal(authorizations, 5, "one pre-read and one delivery check for the whole burst");
+    assert.equal(reads, 2);
+    const ack = { type: "ack", connectionId, streamId: frame.streamId, turnId, next: frame.next };
+    await output.acknowledge(ack);
+    await output.acknowledge(ack);
+    await delay(300);
+    assert.equal(authorizations, 5, "ACK/pull/duplicate ACK must not invent native changes");
+    assert.equal(reads, 2);
+
+    output.wake();
+    await delay(300);
+    assert.equal(authorizations, 6, "no-progress producer wake retains one live authorization");
+    assert.equal(reads, 3);
+    revoked = true;
+    output.wake();
+    assert.equal((await reader.read()).done, true, "revocation still closes before further output");
+  },
+);
+
+void test(
+  "v2 a held delivery check does not add another batch interval before queued text",
+  { timeout: 3_000 },
+  async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const entered = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    let authorizations = 0;
+    const output = new AssistantThreadOutput({
+      async thread() {
+        authorizations++;
+        if (authorizations === 4) {
+          entered.resolve();
+          await released.promise;
+        }
+        return { threadId, turn: { id: turnId, threadId, status: "running" } };
+      },
+      range(_turnId, from) {
+        return Promise.resolve({
+          streamId: "native",
+          from,
+          next: from + 1,
+          text: from === 0 ? "First" : " next",
+          lastTextId: "text",
+          reset: from === 0,
+        });
+      },
+    });
+    const lease = await output.createLease({ workspaceId, threadId, actorId: workspaceId });
+    const connectionId = randomUUID().replaceAll("-", "");
+    const stream = await output.open({ workspaceId, threadId, connectionId, ticket: lease.ticket });
+    const reader = stream.getReader();
+    t.after(async () => {
+      released.resolve();
+      await reader.cancel();
+    });
+    t.mock.timers.tick(0);
+    await entered.promise;
+    output.wake();
+    t.mock.timers.tick(400);
+    released.resolve();
+    const first = assistantOutputV2FrameSchema.parse(
+      JSON.parse(new TextDecoder().decode((await reader.read()).value)),
+    );
+    assert.ok(first.type === "reset");
+    await output.acknowledge({
+      type: "ack",
+      connectionId,
+      streamId: first.streamId,
+      turnId,
+      next: first.next,
+    });
+    t.mock.timers.tick(0);
+    const next = assistantOutputV2FrameSchema.parse(
+      JSON.parse(new TextDecoder().decode((await reader.read()).value)),
+    );
+    assert.ok(next.type === "delta");
+    assert.equal(next.text, " next");
+    assert.equal(Date.now(), 1_000_400, "queued text starts without advancing another 250 ms");
+  },
+);
+
+void test(
+  "v2 admission wake during a held empty authority read survives to the next batch",
+  { timeout: 3_000 },
+  async (t) => {
+    const entered = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    let authorizations = 0;
+    let admitted = false;
+    const output = new AssistantThreadOutput({
+      async thread() {
+        authorizations++;
+        const turn = admitted ? { id: turnId, threadId, status: "running" as const } : null;
+        if (authorizations === 3) {
+          entered.resolve();
+          await released.promise;
+        }
+        return { threadId, turn };
+      },
+      range(_turnId, from) {
+        return Promise.resolve({
+          streamId: "native",
+          from,
+          next: 1,
+          text: "Already arrived",
+          lastTextId: "text",
+          reset: true,
+        });
+      },
+    });
+    const lease = await output.createLease({ workspaceId, threadId, actorId: workspaceId });
+    const stream = await output.open({
+      workspaceId,
+      threadId,
+      connectionId: randomUUID().replaceAll("-", ""),
+      ticket: lease.ticket,
+    });
+    const reader = stream.getReader();
+    t.after(async () => {
+      released.resolve();
+      await reader.cancel();
+    });
+    await entered.promise;
+    admitted = true;
+    output.wake();
+    released.resolve();
+    const result = await reader.read();
+    const frame = assistantOutputV2FrameSchema.parse(
+      JSON.parse(new TextDecoder().decode(result.value)),
+    );
+    assert.ok(frame.type === "reset");
+    assert.equal(frame.text, "Already arrived");
+    assert.equal(authorizations, 5, "the new admission is checked again before delivery");
+  },
+);
 
 void test(
   "v2 explicit reset replaces native output and duplicate applied ACKs remain harmless",

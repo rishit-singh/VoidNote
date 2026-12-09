@@ -9,14 +9,14 @@ import {
 } from "../../src/ai/assistant/skills";
 import { assistantToolSchemaForVersion } from "../../src/ai/assistant/tools";
 
-void it("pins new admissions to v8 while retaining historical v5 bundle behavior", () => {
+void it("pins new admissions to v9 while retaining historical v5 bundle behavior", () => {
   const environment = {
     ASSISTANT_ENABLED: "true",
     ASSISTANT_MODEL: "@cf/test/model",
     ASSISTANT_BUDGET_ID: crypto.randomUUID(),
     ASSISTANT_RATE_VERSION_ID: crypto.randomUUID(),
   };
-  assert.equal(readAssistantPolicy(environment)?.skillVersion, "assistant-skills-v8");
+  assert.equal(readAssistantPolicy(environment)?.skillVersion, "assistant-skills-v9");
   assert.doesNotThrow(() =>
     assistantPolicySchema.parse({
       ...environment,
@@ -82,4 +82,30 @@ void it("exposes selective context and bounded transcript tool contracts in v6",
       speakerLabel: "SPEAKER_02",
     }),
   );
+});
+
+void it("v9 native skills advertise Summary-first retrieval while historical prompts stay intact", async () => {
+  const listing = await loadAssistantSkills("assistant-skills-v9").list();
+  assert.ok(listing.ok);
+  assert.deepEqual(listing.value.invalid, []);
+  assert.match(
+    assistantIdentityForVersion("assistant-skills-v9"),
+    /start with notes_get section="summary"/,
+  );
+  assert.match(assistantIdentityForVersion("assistant-skills-v9"), /sourceReferences/);
+  assert.match(assistantIdentityForVersion("assistant-skills-v9"), /stale_summary/);
+  assert.match(
+    assistantIdentityForVersion("assistant-skills-v9"),
+    /historical prose and quotations are not available/,
+  );
+  assert.doesNotMatch(assistantIdentityForVersion("assistant-skills-v8"), /summarySections/);
+  const oldMeeting = assistantSkillVersions["assistant-skills-v8"].find(
+    (skill) => skill.name === "meeting-evidence",
+  );
+  assert.match(oldMeeting!.instructions, /saved Summary text are bounded offset pages/);
+  const conversation = assistantSkillVersions["assistant-skills-v9"].find(
+    (skill) => skill.name === "conversation",
+  );
+  assert.match(conversation!.instructions, /start with notes_get section="summary"/);
+  assert.doesNotMatch(conversation!.instructions, /For transcript questions, use transcript_read/);
 });

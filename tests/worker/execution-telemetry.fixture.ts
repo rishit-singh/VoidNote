@@ -1,6 +1,8 @@
 import { executionTrace, tracedOperations } from "../../src/telemetry/execution";
 import { WorkspaceError } from "../../src/contracts/workspace";
 import { ResearchSourceError } from "../../src/ai/research/source-errors";
+import { SummaryOutputValidationError } from "../../src/contracts/analysis";
+import { z } from "zod";
 
 const scope = {
   workspaceId: "11111111-1111-4111-8111-111111111111",
@@ -12,6 +14,20 @@ export default {
     const mode = new URL(request.url).pathname;
     const expected = new Error("PRIVATE source content and provider credentials");
     try {
+      if (mode === "/summary-validation") {
+        await executionTrace(env, scope, "summary.workflow.publish", () =>
+          Promise.reject(new SummaryOutputValidationError("citation")),
+        );
+      }
+      if (mode === "/schema-validation") {
+        await executionTrace(env, scope, "assistant.tool.validate", () =>
+          Promise.resolve(
+            z
+              .object({ PRIVATE: z.number().int().max(5, "PRIVATE custom rejection") })
+              .parse({ PRIVATE: 6 }),
+          ),
+        );
+      }
       if (mode === "/quality") {
         const result = await executionTrace(
           env,

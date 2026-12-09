@@ -651,7 +651,7 @@ type ThreadReader = {
   terminalTurnId: string | null;
   resetRequested: boolean;
   resetAwaitingProgress: boolean;
-  wake?: () => void;
+  wake?: (changed?: boolean) => void;
 };
 
 const threadLeaseSchema = assistantOutputThreadScopeSchema.extend({
@@ -761,10 +761,13 @@ export class AssistantThreadOutput {
     this.#readers.set(reader.connectionId, reader);
     this.#armExpiry(reader);
 
-    const wake = () => {
-      reader.dirty = true;
+    const wake = (changed = true) => {
+      reader.dirty ||= changed;
 
-      if (!reader.closed && !reader.running) {
+      // Pull and applied ACK release backpressure; they do not mean that native
+      // output changed. Producer wakes coalesce while a range is outstanding.
+      // The independent idle timer still checks revocation with no ACK.
+      if (!reader.closed && !reader.running && reader.dirty && !reader.waitingForAck) {
         clearTimeout(reader.timer);
         reader.timer = setTimeout(
           () => {
@@ -782,7 +785,7 @@ export class AssistantThreadOutput {
         reader.controller = controller;
         wake();
       },
-      pull: wake,
+      pull: () => wake(false),
       cancel: () => this.#close(reader, false),
     });
 
@@ -884,13 +887,14 @@ export class AssistantThreadOutput {
       throw new Error("Assistant output acknowledgement is out of sequence.");
     }
 
-    if (reader.waitingForAck) {
-      reader.resetAwaitingProgress = false;
+    if (!reader.waitingForAck) {
+      return Promise.resolve(true);
     }
 
+    reader.resetAwaitingProgress = false;
     reader.acknowledged = ack.next;
     reader.waitingForAck = false;
-    reader.wake?.();
+    reader.wake?.(false);
 
     return Promise.resolve(true);
   }
@@ -957,7 +961,13 @@ export class AssistantThreadOutput {
     }
 
     reader.running = true;
-    reader.dirty = false;
+    reader.lastBatchAt = Date.now();
+
+    // Keep producer changes through ACK backpressure. Consume the wake before
+    // awaiting authority so a newer admission/append during that await survives.
+    if (!reader.waitingForAck) {
+      reader.dirty = false;
+    }
 
     try {
       if (reader.resetRequested) {
@@ -1024,6 +1034,21 @@ export class AssistantThreadOutput {
           ? null
           : await this.#host.range(turn.id, reader.cursor, reader.lastTextId, reader.abort.signal);
 
+      // Nothing will cross the delivery boundary. The pre-read authorization
+      // already checked idle revocation, so do not issue a second SQL lookup
+      // merely for an empty/native-unavailable wake. Before first text, leave
+      // metadata-only segments at cursor zero so the first real reset includes
+      // their exact native range without waiting behind an empty ACK.
+      if (
+        (turn.status === "queued" || turn.status === "running") &&
+        (!range ||
+          (!range.text &&
+            (reader.lastFrame === null ||
+              (range.next === reader.cursor && reader.streamId === range.streamId))))
+      ) {
+        return;
+      }
+
       // Replay and native-message cutover await storage. Recheck live authority
       // at the delivery boundary; never publish a stale turn or revoked text.
       const latest = await this.#authorizedThread(reader.scope);
@@ -1068,6 +1093,9 @@ export class AssistantThreadOutput {
           reader.cursor = range.next;
           reader.lastTextId = range.lastTextId;
           reader.waitingForAck = true;
+          // A succeeded turn still owes its terminal frame after the observer
+          // applies the final replacement. Live turns wait for producer wakes.
+          reader.dirty ||= status === "succeeded";
 
           return;
         }
@@ -1111,7 +1139,6 @@ export class AssistantThreadOutput {
       this.#close(reader);
     } finally {
       reader.running = false;
-      reader.lastBatchAt = Date.now();
 
       if (!reader.closed && !reader.timer) {
         reader.timer = setTimeout(
@@ -1119,7 +1146,9 @@ export class AssistantThreadOutput {
             reader.timer = undefined;
             void this.#pump(reader);
           },
-          reader.dirty ? batchIntervalMs : idleAuthorizationMs,
+          reader.dirty && !reader.waitingForAck
+            ? Math.max(0, reader.lastBatchAt + batchIntervalMs - Date.now())
+            : idleAuthorizationMs,
         );
       }
     }

@@ -6,6 +6,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -62,6 +63,16 @@ const turnLabels: Record<AssistantTurn["status"], string> = {
 
 const FOLLOW_BOTTOM_DISTANCE_PX = 48;
 const SCROLL_BLOCKS = "h1,h2,h3,h4,p,pre,table,li";
+const RESPONSE_MARKS = [
+  "assistant.submit",
+  "assistant.first-text.received",
+  "assistant.first-text.painted",
+] as const;
+const RESPONSE_MEASURES = [
+  "assistant.submit-to-first-text",
+  "assistant.first-text-to-paint",
+  "assistant.submit-to-first-paint",
+] as const;
 
 /** Local DOM reading state only, shared by the responsive hosts of one note. */
 export type AssistantScrollPosition = {
@@ -383,6 +394,11 @@ function ScopedAssistantPanel({
     mutationFn: (input: { threadId: string; draftGeneration: string }) =>
       recovery.prepare(input.threadId, input.draftGeneration),
   });
+  const responseTiming = useRef<{
+    submittedAt: number;
+    received: boolean;
+    paintFrame: number | null;
+  } | null>(null);
   const sendingForThread = Boolean(threadId && sending.variables?.threadId === threadId);
   const stoppingForThread = Boolean(threadId && stopping.variables?.threadId === threadId);
   const preparingForThread = Boolean(
@@ -392,24 +408,90 @@ function ScopedAssistantPanel({
   const pendingId = pending?.turnId;
   const pendingStatus = pending?.status;
   const cancellationId = cancellation?.turnId;
-  const provisionalText = useAssistantOutput({
+  const acceptedBeforeHistory =
+    sendingForThread &&
+    sending.isSuccess &&
+    !messages.some((message) => message.turnId === sending.data.id) &&
+    turn?.id !== sending.data.id;
+  const awaitingSnapshot = acceptedBeforeHistory && isAssistantTurnActive(sending.data);
+  const preparingResponse = preparingForThread && preparing.isPending;
+  const responseTurn = preparingResponse ? undefined : acceptedBeforeHistory ? sending.data : turn;
+  const responseTurnId = pending
+    ? pending.status === "pending"
+      ? pending.turnId
+      : undefined
+    : responseTurn?.id;
+  const responseStopped =
+    !!cancellation ||
+    (stoppingForThread && stopping.isPending) ||
+    (!!responseTurnId && stoppingForThread && stopping.data?.id === responseTurnId) ||
+    (!!responseTurn &&
+      responseTurn.id === responseTurnId &&
+      ["failed", "cancelled", "interrupted"].includes(responseTurn.status));
+  const savedResponse = messages.some(
+    (message) => message.turnId === responseTurnId && message.role === "assistant",
+  );
+  const { text: provisionalText, firstTextReceivedAt } = useAssistantOutput({
     workspaceId,
     noteId,
     threadId,
-    activeTurn,
-    disabled:
-      !!cancellation ||
-      (stoppingForThread && stopping.isPending) ||
-      (!!activeTurn && stoppingForThread && stopping.data?.id === activeTurn.id) ||
-      history.isError ||
-      messages.some((message) => message.turnId === activeTurn?.id && message.role === "assistant"),
+    turnId: responseTurnId,
+    disabled: responseStopped || history.isError || savedResponse,
   });
-  const awaitingSnapshot =
-    sendingForThread &&
-    sending.isSuccess &&
-    isAssistantTurnActive(sending.data) &&
-    !messages.some((message) => message.turnId === sending.data.id) &&
-    turn?.id !== sending.data.id;
+  const responding =
+    !responseStopped &&
+    !savedResponse &&
+    (preparingResponse ||
+      (sendingForThread && sending.isPending) ||
+      (pendingStatus === "pending" && !(sendingForThread && sending.error)) ||
+      active ||
+      awaitingSnapshot);
+  const stoppableTurn = isAssistantTurnActive(responseTurn) ? responseTurn : null;
+
+  useLayoutEffect(() => {
+    const timing = responseTiming.current;
+    if (
+      !timing ||
+      timing.received ||
+      firstTextReceivedAt === null ||
+      firstTextReceivedAt < timing.submittedAt ||
+      responseTurnId !== preparing.data?.turnId ||
+      responseStopped
+    ) {
+      return;
+    }
+    timing.received = true;
+    performance.mark("assistant.first-text.received", { startTime: firstTextReceivedAt });
+    performance.measure("assistant.submit-to-first-text", {
+      start: timing.submittedAt,
+      end: firstTextReceivedAt,
+    });
+    // Sample after an intervening paint opportunity, not at React render time.
+    // Subsequent deltas and the saved-message handoff do not restart this clock.
+    timing.paintFrame = requestAnimationFrame(() => {
+      timing.paintFrame = requestAnimationFrame(() => {
+        if (responseTiming.current !== timing) return;
+        const paintedAt = performance.now();
+        performance.mark("assistant.first-text.painted", { startTime: paintedAt });
+        performance.measure("assistant.first-text-to-paint", {
+          start: firstTextReceivedAt,
+          end: paintedAt,
+        });
+        performance.measure("assistant.submit-to-first-paint", {
+          start: timing.submittedAt,
+          end: paintedAt,
+        });
+        timing.paintFrame = null;
+      });
+    });
+  }, [firstTextReceivedAt, preparing.data?.turnId, responseStopped, responseTurnId]);
+  useLayoutEffect(
+    () => () => {
+      const frame = responseTiming.current?.paintFrame;
+      if (frame !== null && frame !== undefined) cancelAnimationFrame(frame);
+    },
+    [responseStopped, responseTurnId],
+  );
 
   // This resumes durable commands only. Remote reads/polling belong to the queries above.
   // Depend on command identity, not the snapshot object: typing a newer draft must not retry.
@@ -446,6 +528,13 @@ function ScopedAssistantPanel({
     !(preparingForThread && preparing.isPending) &&
     !(sendingForThread && sending.isPending);
   const prepareCurrentDraft = () => {
+    const previousFrame = responseTiming.current?.paintFrame;
+    if (previousFrame !== null && previousFrame !== undefined) cancelAnimationFrame(previousFrame);
+    for (const name of RESPONSE_MARKS) performance.clearMarks(name);
+    for (const name of RESPONSE_MEASURES) performance.clearMeasures(name);
+    const submittedAt = performance.now();
+    performance.mark("assistant.submit", { startTime: submittedAt });
+    responseTiming.current = { submittedAt, received: false, paintFrame: null };
     preparing.mutate({
       threadId: threadId || crypto.randomUUID(),
       draftGeneration: recovery.read().draft.generation,
@@ -473,7 +562,7 @@ function ScopedAssistantPanel({
             {noteId === null ? "Workspace · notes by name" : "This note"}
           </p>
         </div>
-        {turn && turn.status !== "succeeded" && (
+        {turn && !isAssistantTurnActive(turn) && turn.status !== "succeeded" && (
           <Badge variant={turn.status === "failed" ? "destructive" : "secondary"}>
             {turnLabels[turn.status]}
           </Badge>
@@ -576,8 +665,10 @@ function ScopedAssistantPanel({
                 </AlertDescription>
               </Alert>
             )}
-            {threads.isPending ||
-            (threadId && history.isPending && history.fetchStatus === "fetching") ? (
+            {!responding &&
+            !provisionalText &&
+            (threads.isPending ||
+              (threadId && history.isPending && history.fetchStatus === "fetching")) ? (
               <Skeleton className="h-36 w-full" />
             ) : (
               <>
@@ -594,55 +685,61 @@ function ScopedAssistantPanel({
                     {history.isFetchingNextPage ? "Loading…" : "Load earlier messages"}
                   </Button>
                 )}
-                {!messages.length && !pending && !readError && !rejectedAdmissions.length && (
-                  <Empty>
-                    <EmptyHeader>
-                      <EmptyTitle>Start with a question</EmptyTitle>
-                      <EmptyDescription>
-                        Ask what was decided, find related context, or request a follow-up.
-                      </EmptyDescription>
-                    </EmptyHeader>
-                  </Empty>
-                )}
+                {!messages.length &&
+                  !pending &&
+                  !responding &&
+                  !provisionalText &&
+                  !readError &&
+                  !rejectedAdmissions.length && (
+                    <Empty>
+                      <EmptyHeader>
+                        <EmptyTitle>Start with a question</EmptyTitle>
+                        <EmptyDescription>
+                          Ask what was decided, find related context, or request a follow-up.
+                        </EmptyDescription>
+                      </EmptyHeader>
+                    </Empty>
+                  )}
                 {messages.map((message) => (
                   <Message key={message.id} message={message} onArtifact={setArtifactId} />
                 ))}
-                {provisionalText && (
-                  <article
-                    data-message-id={`provisional:${activeTurn?.id}`}
-                    aria-label="Draft response — not yet saved"
-                    className="flex min-w-0 flex-col gap-2"
-                  >
-                    <h3 className="text-xs font-medium text-muted-foreground" role="status">
-                      Writing…
-                    </h3>
-                    <AssistantMarkdown content={provisionalText} />
-                  </article>
-                )}
-                {pending &&
-                  !messages.some(
-                    (message) => message.turnId === pending.turnId && message.role === "user",
-                  ) && (
-                    <article
-                      data-message-id={`pending:${pending.turnId}`}
-                      aria-label="Pending message"
-                      className="flex flex-col gap-2"
-                    >
-                      <h3 className="text-xs font-medium text-muted-foreground">
-                        You · {pending.status === "rejected" ? "Not sent" : "Awaiting confirmation"}
-                      </h3>
-                      <p className="whitespace-pre-wrap break-words text-sm leading-7">
-                        {pending.text}
-                      </p>
-                    </article>
-                  )}
               </>
             )}
+            {pending &&
+              !messages.some(
+                (message) => message.turnId === pending.turnId && message.role === "user",
+              ) && (
+                <article
+                  data-message-id={`pending:${pending.turnId}`}
+                  aria-label="Pending message"
+                  className="flex flex-col gap-2"
+                >
+                  <h3 className="text-xs font-medium text-muted-foreground">
+                    You · {pending.status === "rejected" ? "Not sent" : "Awaiting confirmation"}
+                  </h3>
+                  <p className="whitespace-pre-wrap break-words text-sm leading-7">
+                    {pending.text}
+                  </p>
+                </article>
+              )}
+            {provisionalText ? (
+              <article
+                data-message-id={`provisional:${responseTurnId}`}
+                aria-label="Draft response — not yet saved"
+                className="flex min-w-0 flex-col gap-2"
+              >
+                <AssistantMarkdown content={provisionalText} />
+              </article>
+            ) : responding ? (
+              <div role="status" aria-label="Preparing response" className="flex h-7 items-center">
+                <Skeleton
+                  aria-hidden="true"
+                  className="h-2 w-12 rounded-full motion-reduce:animate-none"
+                />
+              </div>
+            ) : null}
             <div role="status" aria-live="polite" className="text-xs text-muted-foreground">
               {local.status === "loading" ? "Restoring your saved draft…" : null}
-              {active ? "Working in the background. You can close this panel." : null}
-              {sendingForThread && sending.isPending ? "Sending your saved message…" : null}
-              {awaitingSnapshot ? "Message accepted. Checking saved progress…" : null}
               {stoppingForThread && stopping.isPending ? "Requesting stop…" : null}
               {turn?.error && !rejectedTurnIds.has(turn.id) && <p>{turn.error}</p>}
               {stoppingForThread && stopping.data?.status === "cancelled" && !active
@@ -833,13 +930,13 @@ function ScopedAssistantPanel({
             <div className="flex items-center justify-between gap-3">
               <FieldDescription>⌘ / Ctrl + Enter to send</FieldDescription>
               <div className="flex shrink-0 gap-2">
-                {active && turn && (
+                {stoppableTurn && (
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
                     disabled={stoppingForThread && stopping.isPending}
-                    onClick={() => stop({ threadId, turnId: turn.id })}
+                    onClick={() => stop({ threadId, turnId: stoppableTurn.id })}
                   >
                     <Square data-icon="inline-start" />
                     Stop

@@ -18,8 +18,13 @@ import { memorySkill as memorySkillV2 } from "./memory.v2";
 import { researchDispatchSkill } from "./research-dispatch.v1";
 import { researchDispatchSkillV6 } from "./research-dispatch.v6";
 import { selectiveAssistantIdentityV6, selectiveConversationSkillV6 } from "./selective-context.v6";
+import {
+  summaryFirstConversationInstructions,
+  summaryFirstInstructions,
+  summaryFirstMeetingSkill,
+} from "./summary-first.v9";
 
-export const assistantSkillVersions = {
+const historicalSkillVersions = {
   "assistant-skills-v1": [
     meetingEvidenceSkill,
     contactsSkill,
@@ -106,6 +111,39 @@ Use contacts_create or contacts_update only for a requested profile write. For u
   ],
 } as const;
 
+export const assistantSkillVersions = {
+  ...historicalSkillVersions,
+  "assistant-skills-v9": historicalSkillVersions["assistant-skills-v8"].map((skill) => {
+    if (skill.name === "meeting-evidence") {
+      return summaryFirstMeetingSkill;
+    }
+
+    if (skill.name === "conversation" || skill.name.startsWith("conversation-")) {
+      return {
+        ...skill,
+        version: "9.0.0",
+        allowedTools: [...skill.allowedTools, "artifact_get"],
+        instructions:
+          skill.name === "conversation"
+            ? summaryFirstConversationInstructions
+            : `${summaryFirstInstructions}\n\n${skill.instructions}`,
+        fixtures: skill.fixtures.map((fixture) => ({
+          ...fixture,
+          expectedTools: [
+            ...new Set(
+              fixture.expectedTools.map((tool) =>
+                tool === "transcript_read" ? "notes_get" : tool,
+              ),
+            ),
+          ],
+        })),
+      };
+    }
+
+    return skill;
+  }),
+} as const;
+
 export function loadAssistantSkills(version: string) {
   if (
     version !== "assistant-skills-v1" &&
@@ -115,7 +153,8 @@ export function loadAssistantSkills(version: string) {
     version !== "assistant-skills-v5" &&
     version !== "assistant-skills-v6" &&
     version !== "assistant-skills-v7" &&
-    version !== "assistant-skills-v8"
+    version !== "assistant-skills-v8" &&
+    version !== "assistant-skills-v9"
   ) {
     throw new Error("Unsupported assistant skill version.");
   }
@@ -149,6 +188,10 @@ Only application tools can read or change application state. Skills describe beh
 Be clear about drafts versus saved artifacts, historical memory versus current evidence, and queued work versus completed results. Ask one focused question when an unresolved identity or required input blocks the task.`;
 
 export function assistantIdentityForVersion(version: string): string {
+  if (version === "assistant-skills-v9") {
+    return `${assistantIdentityForVersion("assistant-skills-v8")}\n\n${summaryFirstInstructions}`;
+  }
+
   if (version === "assistant-skills-v8") {
     return `${assistantIdentityV7}
 For evidence-backed writes, choose sourceRefs from the sourceReferences entries returned by reads in this turn: match kind and ID to the actual supporting record, then copy its ref. Do not invent a ref or citation payload. For profile edits copy both revisions exactly, including zero. When a write is rejected, explain the specific reason or correct it with current evidence; never repeat unchanged rejected inputs or retry an uncertain write as a new operation.`;

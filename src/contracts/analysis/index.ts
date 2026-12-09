@@ -12,6 +12,7 @@ export {
   summaryEvidenceSchema,
   transcriptVersionSchema,
 } from "./evidence";
+export { SummaryOutputValidationError, summaryRejections } from "./rejections";
 export type { SummaryResearchStatus, SummaryResearchTargets } from "./research-targets";
 export { summaryResearchStatusSchema, summaryResearchTargetsSchema } from "./research-targets";
 export type {

@@ -127,3 +127,33 @@ activity/Ask test owners. The combined suite is not a pass.
 This branch is isolated from the concurrent server session. The PR targets
 `fix/database-domain-performance` so its diff contains only transcript export.
 Hosted acceptance and deployment are separate from local/browser-fixture evidence.
+
+## Staging integration
+
+PR #22 follow-up [CI run 48199167256](https://github.com/rishit-singh/VoidNote/actions/runs/48199167256)
+passed every gate, including the complete browser suite. This supersedes the
+original candidate's pending-CI status above; PR #22 is ready for review.
+
+The user subsequently authorized staging delivery. Cloudflare's active deployment
+was `fbd7f15e-73b0-4ecb-9f2b-9dfe48d20fb5`, from staging CI `48024090655`,
+commit `9aafdbe`. That revision contains PR #21's newer Paper UI and diverges from
+PR #22's database-performance base.
+
+`release/transcript-markdown-staging` starts at that deployed revision and applies
+only the transcript commits. The repository conflict preserves staging's existing
+transaction/lock/materialization and adds just the generation field. The module
+policy adds only the transcript public boundary. `NoteEditor` retains the deployed
+UI and gains the title prop. There are no new migrations.
+
+On this integration, all 23 transcript database tests passed in a newly created
+dedicated Postgres 17 test database. The same 1/109/1001-turn exports used 1/2/11
+pages and 6/12/66 repository statements. Prior evidence above belongs to the
+original PR #22 candidate; integrated checks and delivery are recorded separately.
+
+Integrated `bun run check`, staging build and staging packaging dry-run passed.
+The installed preview harness uses local production-shaped bindings around the
+built staging assets; it does not select bindings via `PLAYWRIGHT_WORKER_ENV` on
+this older base. All 24 Chromium transcript/Ask-layout cases passed through that
+harness. Required provider calls were mocked by the fixtures, as in the existing
+browser suite. A packaging disk-space failure was resolved by removing only this
+worktree's generated `.next/cache` and rerunning successfully.

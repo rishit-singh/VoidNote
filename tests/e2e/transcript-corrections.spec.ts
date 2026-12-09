@@ -826,7 +826,9 @@ for (const failure of ["changed", "unavailable", "repeated-cursor"] as const) {
     f.state.failNextPage = failure === "unavailable";
     f.state.repeatCursor = failure === "repeated-cursor";
     await button.click();
-    await expect(page.getByRole("alert")).toContainText(
+    await expect(
+      page.getByRole("tabpanel", { name: "Transcript" }).getByRole("alert"),
+    ).toContainText(
       failure === "changed"
         ? "transcript changed"
         : failure === "repeated-cursor"
@@ -886,5 +888,7 @@ test("empty finalized transcripts explain why there is nothing to download", asy
   f.state.items = [];
   await page.goto(`/notes/${f.note.id}`);
   await page.getByRole("button", { name: "Download transcript" }).click();
-  await expect(page.getByRole("alert")).toContainText("no speech to download");
+  await expect(page.getByRole("tabpanel", { name: "Transcript" }).getByRole("alert")).toContainText(
+    "no speech to download",
+  );
 });
